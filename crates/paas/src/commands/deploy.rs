@@ -1,42 +1,13 @@
-use std::{
-    fs::{self},
-    io::Write,
-    path::Path,
-};
-
+use crate::config::{self, write_app_id};
 use reqwest::Client;
-use serde::Deserialize;
 use shared::Application;
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize)]
-pub struct PaasConfig {
-    pub name: String,
-    pub runtime: String,
-    pub command: String,
-    pub port: Option<i32>,
-    pub id: Option<Uuid>,
-    pub env: Option<std::collections::HashMap<String, String>>,
-}
-
 pub async fn deploy_project() -> anyhow::Result<()> {
-    let filename = "paas.toml";
-    if !Path::new(filename).exists() {
-        println!("Initialize the project first. use 'paas init' for that.");
-        return Ok(());
-    }
-
-    // let _file = File::open(filename)?;
-
-    //read the wholefile into string
-    let content = std::fs::read_to_string(filename)?;
-
-    //map/ deserialize it directly into out struct
-    let app_data: PaasConfig = match toml::from_str(&content) {
-        Result::Ok(data) => data,
-        Result::Err(e) => {
-            eprintln!("Failed to parse paas.toml: {}", e);
-            eprintln!("Check for duplicate keys in your [env] section.");
+    let app_data = match config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", e);
             return Ok(());
         }
     };
@@ -51,19 +22,20 @@ pub async fn deploy_project() -> anyhow::Result<()> {
 
     println!("Deploying: {} using {}", app_data.name, app_data.command);
 
-    let current_dir = std::env::current_dir()?
-        .to_string_lossy()
-        .to_string();
+    let current_dir = std::env::current_dir()?.to_string_lossy().to_string();
 
+    let port = app_data.port_or_default();
     let request_payload = Application {
         name: app_data.name,
         command: app_data.command,
-        port: app_data.port.unwrap_or(3000),
+        port,
         status: shared::AppStatus::PENDING,
         id: None,
         working_dir: current_dir,
         pid: None,
-        env_vars: app_data.env.map(|e| serde_json::to_value(e).unwrap_or(serde_json::json!({}))),
+        env_vars: app_data
+            .env
+            .map(|e| serde_json::to_value(e).unwrap_or(serde_json::json!({}))),
     };
 
     let client = Client::new();
@@ -88,15 +60,8 @@ pub async fn deploy_project() -> anyhow::Result<()> {
                     eprintln!("Application failed to start! Check logs with `paas logs`");
                     eprintln!("Note: App ID not saved to paas.toml since it failed to start.");
                 } else {
-                    // Only write id to paas.toml if app actually started
-                    // Insert id BEFORE the [env] section to avoid it being parsed as an env var
-                    let content = fs::read_to_string("paas.toml")?;
-                    let new_content = if content.contains("[env]") {
-                        content.replace("[env]", &format!("id = \"{}\"\n\n[env]", application_id))
-                    } else {
-                        format!("{}\nid = \"{}\"\n", content, application_id)
-                    };
-                    fs::write("paas.toml", new_content)?;
+                    // Persist the id into paas.toml
+                    write_app_id(application_id)?;
 
                     let port = status_body["port"].as_i64().unwrap_or(0);
                     if port > 0 {

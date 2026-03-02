@@ -1,4 +1,5 @@
 use crate::config;
+use crate::output;
 use reqwest::Client;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -14,7 +15,7 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{}", e);
+            output::error(&e.to_string());
             return Ok(());
         }
     };
@@ -22,12 +23,13 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
     let app_id = match app_data.id {
         Some(id) => id,
         None => {
-            println!("App not deployed yet. Use 'paas deploy' first.");
+            output::warn("App not deployed yet.");
+            output::hint("Use `paas deploy` first.");
             return Ok(());
         }
     };
 
-    println!("Fetching logs for {}...", app_data.name);
+    output::info(&format!("Fetching logs for {}…", app_data.name));
 
     if follow {
         let initial_logs = fetch_logs(&app_id, 100).await.unwrap_or_default();
@@ -35,7 +37,7 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
             chrono::Utc::now().to_rfc3339()
         } else {
             for log in &initial_logs {
-                print_log(log);
+                output::print_log_line(&log.stream, &log.created_at, &log.message);
             }
             initial_logs.last().unwrap().created_at.clone()
         };
@@ -43,29 +45,29 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             match fetch_logs_since(&app_id, &last_timestamp).await {
-                Result::Ok(logs) => {
+                Ok(logs) => {
                     if !logs.is_empty() {
                         for log in &logs {
-                            print_log(log);
+                            output::print_log_line(&log.stream, &log.created_at, &log.message);
                         }
                         last_timestamp = logs.last().unwrap().created_at.clone();
                     }
                 }
-                Err(e) => eprintln!("Error fetching logs: {}", e),
+                Err(e) => output::error(&format!("Error fetching logs: {}", e)),
             }
         }
     } else {
         match fetch_logs(&app_id, 100).await {
-            Result::Ok(logs) => {
+            Ok(logs) => {
                 if logs.is_empty() {
-                    println!("No logs yet.");
+                    output::info("No logs yet.");
                 } else {
                     for log in &logs {
-                        print_log(log);
+                        output::print_log_line(&log.stream, &log.created_at, &log.message);
                     }
                 }
             }
-            Err(e) => eprintln!("Error fetching logs: {}", e),
+            Err(e) => output::error(&format!("Error fetching logs: {}", e)),
         }
     }
 
@@ -90,9 +92,4 @@ async fn fetch_logs_since(app_id: &Uuid, since: &str) -> anyhow::Result<Vec<AppL
     let res = client.get(&url).send().await?;
     let logs: Vec<AppLog> = res.json().await?;
     Ok(logs)
-}
-
-fn print_log(log: &AppLog) {
-    let prefix = if log.stream == "stderr" { "[ERR]" } else { "[OUT]" };
-    println!("{} {} {}", log.created_at, prefix, log.message);
 }

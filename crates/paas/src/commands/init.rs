@@ -1,11 +1,15 @@
+use crate::output;
 use std::{
-    fs::{self},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 fn prompt_command(runtime: &str) -> String {
-    print!("Could not auto-detect entry point for {}. Enter the run command: ", runtime);
+    print!(
+        "Could not auto-detect entry point for {}. Enter the run command: ",
+        runtime
+    );
     io::stdout().flush().unwrap();
     let mut input = String::new();
     io::stdin().read_line(&mut input).unwrap();
@@ -18,7 +22,7 @@ fn detect_go_command() -> String {
     }
 
     if Path::new("cmd").exists() {
-        let cmd_entry = std::fs::read_dir("cmd")
+        let cmd_entry = fs::read_dir("cmd")
             .ok()
             .and_then(|entries| {
                 entries
@@ -36,7 +40,7 @@ fn detect_go_command() -> String {
 }
 
 pub fn init_project() -> anyhow::Result<()> {
-    println!("initializing a project");
+    output::info("Initialising project…");
 
     let runtime = if Path::new("package.json").exists() {
         "node"
@@ -51,7 +55,7 @@ pub fn init_project() -> anyhow::Result<()> {
     };
 
     if runtime == "unknown" {
-        println!("⚠ Could not detect project type. Please create a paas.toml manually");
+        output::warn("Could not detect project type. Please create a paas.toml manually.");
         return Ok(());
     }
 
@@ -76,20 +80,16 @@ pub fn init_project() -> anyhow::Result<()> {
         let mut env_lines = String::from("[env]\n");
         for line in env_content.lines() {
             let line = line.trim();
-            // Skip empty lines and comments
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // Only process valid KEY=VALUE lines
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
-                let value = value.trim();
-                // Escape any quotes in the value
-                let value = value.trim_matches('"').trim_matches('\'');
+                let value = value.trim().trim_matches('"').trim_matches('\'');
                 env_lines.push_str(&format!("{} = \"{}\"\n", key, value));
             }
         }
-        println!("✔ Imported env vars from .env file");
+        output::success("Imported env vars from .env file.");
         env_lines
     } else {
         "[env]\n# DB_HOST = \"localhost\"\n# DB_PORT = \"5432\"\n".to_string()
@@ -101,24 +101,31 @@ pub fn init_project() -> anyhow::Result<()> {
     );
 
     if Path::new("paas.toml").exists() {
-        println!("⚠ paas.toml already exists, skipping creation.");
+        output::warn("paas.toml already exists — skipping creation.");
     } else {
         fs::write("paas.toml", config_content)?;
-        println!("✔ Created paas.toml");
+        output::success("Created paas.toml");
     }
 
-    println!("✔ Paas project initialized");
-    println!("Project name: {}", folder_name);
-    println!("Runtime: {}", runtime);
-    println!("Command: {}", command);
+    output::success("Project initialised successfully.");
     println!();
-    println!("Note: Make sure your app listens on the port specified in paas.toml.");
-    match runtime {
-        "node" => println!("  For Next.js/Vite: set port in your package.json script, e.g: \"next dev --port 3000\""),
-        "go" => println!("  For Go: make sure your app listens on the port in paas.toml, e.g: http.ListenAndServe(\":3000\", nil)"),
-        "python" => println!("  For Python: make sure your app listens on the port in paas.toml, e.g: app.run(port=3000)"),
-        "rust" => println!("  For Rust: make sure your app listens on the port in paas.toml"),
-        _ => {}
+    println!("  {BOLD}Name{RESET}     {folder_name}",
+        BOLD = "\x1b[1m", RESET = "\x1b[0m");
+    println!("  {BOLD}Runtime{RESET}  {runtime}",
+        BOLD = "\x1b[1m", RESET = "\x1b[0m");
+    println!("  {BOLD}Command{RESET}  {command}",
+        BOLD = "\x1b[1m", RESET = "\x1b[0m");
+    println!();
+
+    let port_note = match runtime {
+        "node" => "For Next.js/Vite: set port in your package.json script, e.g. `next dev --port 3000`",
+        "go" => "For Go: listen on the port in paas.toml, e.g. http.ListenAndServe(\":3000\", nil)",
+        "python" => "For Python: listen on the port in paas.toml, e.g. app.run(port=3000)",
+        "rust" => "For Rust: listen on the port in paas.toml",
+        _ => "",
+    };
+    if !port_note.is_empty() {
+        output::hint(port_note);
     }
 
     Ok(())

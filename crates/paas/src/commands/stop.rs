@@ -1,4 +1,5 @@
 use crate::config;
+use crate::output;
 use reqwest::{Client, StatusCode};
 use shared::{AppStatus, Application, PatchApplication};
 
@@ -6,7 +7,7 @@ pub async fn stop_application() -> anyhow::Result<()> {
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{}", e);
+            output::error(&e.to_string());
             return Ok(());
         }
     };
@@ -14,36 +15,34 @@ pub async fn stop_application() -> anyhow::Result<()> {
     let app_id = match app_data.id {
         Some(id) => id,
         None => {
-            println!("Project not deployed.");
-            println!("Run `paas deploy`");
+            output::warn("Project not deployed.");
+            output::hint("Run `paas deploy`");
             return Ok(());
         }
     };
-
-    println!("Fetching application from server...");
 
     let client = Client::new();
     let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
 
     let res = match client.get(&url).send().await {
-        Result::Ok(res) => res,
-        Result::Err(_) => {
-            eprintln!("Cannot connect to server");
+        Ok(res) => res,
+        Err(_) => {
+            output::error("Cannot connect to server.");
             return Ok(());
         }
     };
 
     match res.status() {
         StatusCode::NOT_FOUND => {
-            eprintln!("Application not found on server");
+            output::error("Application not found on server.");
             return Ok(());
         }
         StatusCode::INTERNAL_SERVER_ERROR => {
-            eprintln!("Server error");
+            output::error("Server error.");
             return Ok(());
         }
         s if !s.is_success() => {
-            eprintln!("Failed to fetch application: {}", s);
+            output::error(&format!("Failed to fetch application: {}", s));
             return Ok(());
         }
         _ => {}
@@ -53,14 +52,14 @@ pub async fn stop_application() -> anyhow::Result<()> {
 
     match application_infos.status {
         AppStatus::STOPPED => {
-            println!("Application already stopped.");
+            output::warn("Application is already stopped.");
             return Ok(());
         }
         AppStatus::RUNNING | AppStatus::PENDING => {
-            println!("Stopping application...");
+            output::info("Stopping application…");
 
             let request_payload = PatchApplication {
-                status: Option::Some(AppStatus::STOPPED),
+                status: Some(AppStatus::STOPPED),
                 name: None,
                 command: None,
                 port: None,
@@ -70,25 +69,25 @@ pub async fn stop_application() -> anyhow::Result<()> {
             };
 
             let res = match client.patch(&url).json(&request_payload).send().await {
-                Result::Ok(res) => res,
-                Result::Err(_) => {
-                    eprintln!("Cannot connect to server");
+                Ok(res) => res,
+                Err(_) => {
+                    output::error("Cannot connect to server.");
                     return Ok(());
                 }
             };
 
             match res.status() {
                 StatusCode::OK => {
-                    println!("Application stopped successfully.");
-                    println!("Run `paas redeploy` to start it again.");
+                    output::success("Application stopped successfully.");
+                    output::hint("Run `paas redeploy` to start it again.");
                 }
-                StatusCode::NOT_FOUND => eprintln!("Application not found on server."),
-                StatusCode::INTERNAL_SERVER_ERROR => eprintln!("Server error."),
-                s => eprintln!("Failed to stop application: {}", s),
+                StatusCode::NOT_FOUND => output::error("Application not found on server."),
+                StatusCode::INTERNAL_SERVER_ERROR => output::error("Server error."),
+                s => output::error(&format!("Failed to stop application: {}", s)),
             }
         }
         _ => {
-            println!("Application is not running.");
+            output::warn("Application is not currently running.");
         }
     }
 

@@ -9,6 +9,7 @@ use crate::{
 mod cli;
 mod commands;
 mod config;
+mod output;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

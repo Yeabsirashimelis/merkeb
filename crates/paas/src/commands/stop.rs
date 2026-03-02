@@ -1,39 +1,26 @@
-use std::{fs::read_to_string, path::Path};
-
-use anyhow::Ok;
+use crate::config;
 use reqwest::{Client, StatusCode};
 use shared::{AppStatus, Application, PatchApplication};
 
-use crate::commands::deploy::PaasConfig;
-
 pub async fn stop_application() -> anyhow::Result<()> {
-    let filename = "paas.toml";
-
-    if !Path::new(filename).exists() {
-        println!("can not find paas.toml config file. run `paas init` to initialize a project.");
-        return Ok(());
-    }
-
-    let config_file_content = read_to_string(filename)?;
-
-    let app_data: PaasConfig = match toml::from_str(&config_file_content) {
-        Result::Ok(data) => data,
-        Result::Err(e) => {
-            eprintln!("Failed to parse paas.toml: {}", e);
-            eprintln!("Check for duplicate keys in your [env] section.");
+    let app_data = match config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", e);
             return Ok(());
         }
     };
 
-    if app_data.id.is_none() {
-        println!("Project not deployed");
-        println!("Run `paas deploy`");
-        return Ok(());
-    }
+    let app_id = match app_data.id {
+        Some(id) => id,
+        None => {
+            println!("Project not deployed.");
+            println!("Run `paas deploy`");
+            return Ok(());
+        }
+    };
 
-    let app_id = app_data.id.unwrap();
-
-    println!("Fetching application from server");
+    println!("Fetching application from server...");
 
     let client = Client::new();
     let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
@@ -52,11 +39,11 @@ pub async fn stop_application() -> anyhow::Result<()> {
             return Ok(());
         }
         StatusCode::INTERNAL_SERVER_ERROR => {
-            eprintln!("Server Error");
+            eprintln!("Server error");
             return Ok(());
         }
         s if !s.is_success() => {
-            eprintln!("Failed to fetch status: {}", res.status());
+            eprintln!("Failed to fetch application: {}", s);
             return Ok(());
         }
         _ => {}
@@ -71,16 +58,15 @@ pub async fn stop_application() -> anyhow::Result<()> {
         }
         AppStatus::RUNNING | AppStatus::PENDING => {
             println!("Stopping application...");
-            let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
 
             let request_payload = PatchApplication {
                 status: Option::Some(AppStatus::STOPPED),
-                name: Option::None,
-                command: Option::None,
-                port: Option::None,
-                working_dir: Option::None,
-                pid: Option::None,
-                env_vars: Option::None,
+                name: None,
+                command: None,
+                port: None,
+                working_dir: None,
+                pid: None,
+                env_vars: None,
             };
 
             let res = match client.patch(&url).json(&request_payload).send().await {
@@ -96,20 +82,13 @@ pub async fn stop_application() -> anyhow::Result<()> {
                     println!("Application stopped successfully.");
                     println!("Run `paas redeploy` to start it again.");
                 }
-                StatusCode::NOT_FOUND => {
-                    eprintln!("Application not found on server.");
-                }
-                StatusCode::INTERNAL_SERVER_ERROR => {
-                    eprintln!("Server error.");
-                }
-                s => {
-                    eprintln!(" Failed to stop application: {}", s);
-                }
+                StatusCode::NOT_FOUND => eprintln!("Application not found on server."),
+                StatusCode::INTERNAL_SERVER_ERROR => eprintln!("Server error."),
+                s => eprintln!("Failed to stop application: {}", s),
             }
         }
         _ => {
             println!("Application is not running.");
-            return Ok(());
         }
     }
 

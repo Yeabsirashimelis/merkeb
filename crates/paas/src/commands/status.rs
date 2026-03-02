@@ -1,41 +1,29 @@
-use serde::Deserialize;
-use std::{fs::read_to_string, path::Path};
-use uuid::Uuid;
-
-use anyhow::Ok;
+use crate::config;
 use reqwest::Client;
 
-#[derive(Debug, Deserialize)]
-pub struct PaasConfig {
-    pub id: Option<Uuid>,
-}
-
 pub async fn check_status() -> anyhow::Result<()> {
-    let filename = "paas.toml";
+    let app_data = match config::load_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", e);
+            return Ok(());
+        }
+    };
 
-    if !Path::new(filename).exists() {
-        println!("can not find paas.toml config file. run `paas init` to initialize a project.");
-        return Ok(());
-    }
+    let app_id = match app_data.id {
+        Some(id) => id,
+        None => {
+            println!("Project not deployed.");
+            println!("Run `paas deploy`");
+            return Ok(());
+        }
+    };
 
-    let config_file_content = read_to_string(filename)?;
-
-    let app_data: PaasConfig = toml::from_str(&config_file_content)?;
-
-    if app_data.id.is_none() {
-        println!("Project not deployed.");
-        println!("Run `paas deploy`");
-        return Ok(());
-    }
-
-    println!(
-        "getting the status of your application (id: {:?}",
-        app_data.id
-    );
+    println!("Getting the status of your application (id: {})...", app_id);
     println!();
 
     let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}/status", app_data.id.unwrap());
+    let url = format!("http://127.0.0.1:8080/apps/{}/status", app_id);
 
     let res = client.get(&url).send().await?;
 
@@ -51,7 +39,10 @@ pub async fn check_status() -> anyhow::Result<()> {
         info["name"].as_str().unwrap_or("unknown"),
         info["id"].as_str().unwrap_or("unknown"),
         info["status"].as_str().unwrap_or("unknown"),
-        info["pid"].as_i64().map(|p: i64| p.to_string()).unwrap_or("none".into()),
+        info["pid"]
+            .as_i64()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".into()),
         info["port"].as_i64().unwrap_or(0),
         info["command"].as_str().unwrap_or("unknown"),
     );

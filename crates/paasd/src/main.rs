@@ -8,7 +8,7 @@ use std::env;
 
 use crate::handlers::app_handlers::{delete_program, get_live_status, get_program, get_programs, patch_program, post_program, redeploy_program};
 use crate::handlers::auth_handlers::{login, register};
-use crate::handlers::internal_handlers::internal_patch_app;
+use crate::handlers::internal_handlers::{internal_get_app, internal_patch_app};
 use crate::handlers::log_handlers::{get_app_logs, post_log};
 use crate::middleware::AuthMiddleware;
 use crate::repository::app_repo::mark_stale_apps_stopped;
@@ -59,6 +59,7 @@ async fn main() -> std::io::Result<()> {
             .route("/auth/register", web::post().to(register))
             .route("/auth/login", web::post().to(login))
             // Internal routes for agent (no authentication required)
+            .route("/internal/apps/{app_id}", web::get().to(internal_get_app))
             .route("/internal/apps/{app_id}", web::patch().to(internal_patch_app))
             .route("/internal/apps/{app_id}/logs", web::post().to(post_log))
             // App routes (authentication required)

@@ -65,6 +65,16 @@ pub async fn get_application(pool: &PgPool, app_id: Uuid, user_id: Uuid) -> Resu
     Ok(app)
 }
 
+/// Internal get without user_id check (for agent use only)
+pub async fn get_application_internal(pool: &PgPool, app_id: Uuid) -> Result<Application, Error> {
+    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE id = $1"#)
+        .bind(app_id)
+        .fetch_one(pool)
+        .await?;
+
+    Ok(app)
+}
+
 pub async fn clear_pid(pool: &PgPool, app_id: Uuid) -> Result<(), Error> {
     sqlx::query("UPDATE apps SET pid = NULL WHERE id = $1")
         .bind(app_id)

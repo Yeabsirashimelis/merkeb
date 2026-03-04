@@ -1,3 +1,4 @@
+pub mod auth_cmd;
 pub mod deploy;
 pub mod env_cmd;
 pub mod init;

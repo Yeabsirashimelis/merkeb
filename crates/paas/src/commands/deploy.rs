@@ -1,10 +1,18 @@
 use crate::config::{self, write_app_id};
+use crate::http_client::AuthClient;
 use crate::output;
-use reqwest::Client;
 use shared::Application;
 use uuid::Uuid;
 
 pub async fn deploy_project() -> anyhow::Result<()> {
+    let client = match AuthClient::new() {
+        Ok(c) => c,
+        Err(e) => {
+            output::error(&e.to_string());
+            return Ok(());
+        }
+    };
+
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -40,10 +48,7 @@ pub async fn deploy_project() -> anyhow::Result<()> {
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::json!({}))),
     };
 
-    let client = Client::new();
-    let url = "http://127.0.0.1:8080/apps";
-
-    let res = client.post(url).json(&request_payload).send().await?;
+    let res = client.post("/apps", &request_payload).await?;
 
     if res.status().is_success() {
         let body: serde_json::Value = res.json().await?;
@@ -53,8 +58,8 @@ pub async fn deploy_project() -> anyhow::Result<()> {
         output::info("Waiting for application to start…");
         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-        let status_url = format!("http://127.0.0.1:8080/apps/{}/status", application_id);
-        if let Ok(status_res) = Client::new().get(&status_url).send().await {
+        let status_path = format!("/apps/{}/status", application_id);
+        if let Ok(status_res) = client.get(&status_path).await {
             if let Ok(status_body) = status_res.json::<serde_json::Value>().await {
                 let status = status_body["status"].as_str().unwrap_or("UNKNOWN");
                 if status == "STOPPED" || status == "CRASHED" {
@@ -72,6 +77,9 @@ pub async fn deploy_project() -> anyhow::Result<()> {
         let body = res.text().await.unwrap_or_default();
         output::error(&format!("Deployment failed: {}", body));
         output::hint("Change the port in paas.toml and try again.");
+    } else if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        output::error("Authentication failed. Check your API token.");
+        output::hint("Run `paas login --token <your-token>` to authenticate.");
     } else {
         output::error(&format!("Deployment failed with status: {}", res.status()));
     }

@@ -1,11 +1,16 @@
+mod auth;
 mod handlers;
+mod middleware;
 mod models;
 mod repository;
 
 use std::env;
 
 use crate::handlers::app_handlers::{delete_program, get_live_status, get_program, get_programs, patch_program, post_program, redeploy_program};
+use crate::handlers::auth_handlers::{login, register};
+use crate::handlers::internal_handlers::internal_patch_app;
 use crate::handlers::log_handlers::{get_app_logs, post_log};
+use crate::middleware::AuthMiddleware;
 use crate::repository::app_repo::mark_stale_apps_stopped;
 use crate::repository::log_repo::cleanup_logs;
 use actix_web::{App, HttpServer, web};
@@ -45,10 +50,18 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    println!("app is bound to http://{}:{}", addr.0, addr.1);
+    println!("paasd is bound to http://{}:{}", addr.0, addr.1);
     HttpServer::new(move || {
         App::new()
+            .wrap(AuthMiddleware)
             .app_data(web::Data::new(pool.clone()))
+            // Auth routes (no authentication required)
+            .route("/auth/register", web::post().to(register))
+            .route("/auth/login", web::post().to(login))
+            // Internal routes for agent (no authentication required)
+            .route("/internal/apps/{app_id}", web::patch().to(internal_patch_app))
+            .route("/internal/apps/{app_id}/logs", web::post().to(post_log))
+            // App routes (authentication required)
             .route("/apps", web::post().to(post_program))
             .route("/apps", web::get().to(get_programs))
             .route("/apps/{app_id}", web::get().to(get_program))

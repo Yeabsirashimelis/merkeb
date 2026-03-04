@@ -123,7 +123,7 @@ fn detect_port(line: &str) -> Option<i32> {
 
 async fn update_status(app_id: uuid::Uuid, status: &str) {
     let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
+    let url = format!("http://127.0.0.1:8080/internal/apps/{}", app_id);
     let _ = client
         .patch(&url)
         .json(&serde_json::json!({ "status": status }))
@@ -133,7 +133,7 @@ async fn update_status(app_id: uuid::Uuid, status: &str) {
 
 async fn send_log(log: NewAppLog) {
     let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}/logs", log.app_id);
+    let url = format!("http://127.0.0.1:8080/internal/apps/{}/logs", log.app_id);
     if let Err(e) = client.post(&url).json(&log).send().await {
         eprintln!("Failed to send log to paasd: {}", e);
     }
@@ -196,7 +196,7 @@ async fn spawn_app(app: Application, attempt: u32) {
 
     // Send PID and update status to RUNNING
     let client_pid = Client::new();
-    let patch_url = format!("http://127.0.0.1:8080/apps/{}", app_id);
+    let patch_url = format!("http://127.0.0.1:8080/internal/apps/{}", app_id);
     let patch_body = serde_json::json!({ "pid": pid as i32, "status": "RUNNING" });
     if let Err(e) = client_pid.patch(&patch_url).json(&patch_body).send().await {
         eprintln!("Failed to update PID and status: {}", e);
@@ -216,7 +216,7 @@ async fn spawn_app(app: Application, attempt: u32) {
                 if let Some(port) = detect_port(&line) {
                     println!("Detected app running on port {}", port);
                     let client = Client::new();
-                    let url = format!("http://127.0.0.1:8080/apps/{}", app_id_stdout);
+                    let url = format!("http://127.0.0.1:8080/internal/apps/{}", app_id_stdout);
                     let _ = client
                         .patch(&url)
                         .json(&serde_json::json!({ "port": port }))
@@ -242,7 +242,7 @@ async fn spawn_app(app: Application, attempt: u32) {
                 if let Some(port) = detect_port(&line) {
                     println!("Detected app running on port {}", port);
                     let client = Client::new();
-                    let url = format!("http://127.0.0.1:8080/apps/{}", app_id_stderr);
+                    let url = format!("http://127.0.0.1:8080/internal/apps/{}", app_id_stderr);
                     let _ = client
                         .patch(&url)
                         .json(&serde_json::json!({ "port": port }))
@@ -269,7 +269,7 @@ async fn spawn_app(app: Application, attempt: u32) {
         _ => {
             // Check if the app was intentionally stopped before restarting
             let client = Client::new();
-            let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
+            let url = format!("http://127.0.0.1:8080/internal/apps/{}", app_id);
             let is_intentionally_stopped = if let Ok(res) = client.get(&url).send().await {
                 if let Ok(body) = res.json::<serde_json::Value>().await {
                     body["status"].as_str().unwrap_or("") == "STOPPED"

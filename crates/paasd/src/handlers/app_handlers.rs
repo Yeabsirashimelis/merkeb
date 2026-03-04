@@ -1,9 +1,10 @@
+use crate::middleware::RequestExt;
 use crate::models::{Application, AppStatus, PatchApplication};
 use crate::repository::app_repo::{
     clear_pid, delete_application, get_application, get_applications, insert_application,
     is_port_in_use, patch_application,
 };
-use actix_web::{HttpResponse, Responder, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use reqwest::Client;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -33,7 +34,16 @@ async fn start_app(app: Application) {
     }
 }
 
-pub async fn post_program(pool: web::Data<PgPool>, app: web::Json<Application>) -> impl Responder {
+pub async fn post_program(
+    req: HttpRequest,
+    pool: web::Data<PgPool>,
+    app: web::Json<Application>,
+) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     println!("{:?}", app);
 
     // Check for port conflicts
@@ -52,7 +62,7 @@ pub async fn post_program(pool: web::Data<PgPool>, app: web::Json<Application>) 
         Ok(false) => {} // Port is free, continue
     }
 
-    match insert_application(pool.get_ref(), &app).await {
+    match insert_application(pool.get_ref(), &app, user_id).await {
         Ok(app_id) => {
             println!("Application saved. Starting agent...");
 
@@ -95,8 +105,13 @@ pub async fn post_program(pool: web::Data<PgPool>, app: web::Json<Application>) 
     }
 }
 
-pub async fn get_programs(pool: web::Data<PgPool>) -> impl Responder {
-    match get_applications(pool.get_ref()).await {
+pub async fn get_programs(req: HttpRequest, pool: web::Data<PgPool>) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
+    match get_applications(pool.get_ref(), user_id).await {
         Ok(apps) => HttpResponse::Ok().json(apps),
         Err(error) => {
             eprintln!("DB Error: {}", error);
@@ -105,10 +120,19 @@ pub async fn get_programs(pool: web::Data<PgPool>) -> impl Responder {
     }
 }
 
-pub async fn get_program(pool: web::Data<PgPool>, path: web::Path<Uuid>) -> impl Responder {
+pub async fn get_program(
+    req: HttpRequest,
+    pool: web::Data<PgPool>,
+    path: web::Path<Uuid>,
+) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     let app_id = path.into_inner();
     println!("app id: {}", app_id);
-    match get_application(pool.get_ref(), app_id).await {
+    match get_application(pool.get_ref(), app_id, user_id).await {
         Ok(app) => HttpResponse::Ok().json(app),
         Err(error) => match error {
             sqlx::Error::RowNotFound => HttpResponse::NotFound().finish(),
@@ -121,17 +145,23 @@ pub async fn get_program(pool: web::Data<PgPool>, path: web::Path<Uuid>) -> impl
 }
 
 pub async fn patch_program(
+    req: HttpRequest,
     pool: web::Data<PgPool>,
     path: web::Path<Uuid>,
     edited_app_info: web::Json<PatchApplication>,
 ) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     let app_id = path.into_inner();
     println!("patch app id: {}", app_id);
 
     // If stopping, update DB to STOPPED FIRST, then kill the process
     // This prevents the agent from restarting the app after kill
     if matches!(edited_app_info.status, Some(AppStatus::STOPPED)) {
-        match get_application(pool.get_ref(), app_id).await {
+        match get_application(pool.get_ref(), app_id, user_id).await {
             Ok(app) => {
                 // Update DB to STOPPED before killing so agent sees STOPPED status
                 if let Err(e) = patch_application(pool.get_ref(), app_id, &edited_app_info).await {
@@ -173,11 +203,17 @@ pub async fn patch_program(
 }
 
 pub async fn delete_program(
+    req: HttpRequest,
     pool: web::Data<PgPool>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     let app_id = path.into_inner();
-    match delete_application(pool.get_ref(), app_id).await {
+    match delete_application(pool.get_ref(), app_id, user_id).await {
         Ok(_) => HttpResponse::Ok().body(format!("Application {} deleted", app_id)),
         Err(e) => {
             eprintln!("DB Error: {}", e);
@@ -187,12 +223,18 @@ pub async fn delete_program(
 }
 
 pub async fn get_live_status(
+    req: HttpRequest,
     pool: web::Data<PgPool>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     let app_id = path.into_inner();
 
-    let app = match get_application(pool.get_ref(), app_id).await {
+    let app = match get_application(pool.get_ref(), app_id, user_id).await {
         Ok(app) => app,
         Err(_) => return HttpResponse::NotFound().body("Application not found"),
     };
@@ -240,14 +282,20 @@ pub async fn get_live_status(
 }
 
 pub async fn redeploy_program(
+    req: HttpRequest,
     pool: web::Data<PgPool>,
     path: web::Path<Uuid>,
     body: web::Json<serde_json::Value>,
 ) -> impl Responder {
+    let user_id = match req.get_user_id() {
+        Some(id) => id,
+        None => return HttpResponse::Unauthorized().body("User not authenticated"),
+    };
+
     let app_id = path.into_inner();
     println!("Redeploying app: {}", app_id);
 
-    let mut app = match get_application(pool.get_ref(), app_id).await {
+    let mut app = match get_application(pool.get_ref(), app_id, user_id).await {
         Ok(app) => app,
         Err(e) => {
             eprintln!("DB Error: {}", e);

@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find:*)",
+      "Bash(cargo check:*)",
+      "Bash(cargo build:*)",
+      "Bash(powershell -Command \"$env:PAAS_API_TOKEN=''test-secret-token-123''; Start-Process -FilePath ''C:\\\\Users\\\\hp\\\\Desktop\\\\rust-projects\\\\oxide-paas\\\\target\\\\release\\\\paasd.exe'' -NoNewWindow -RedirectStandardOutput ''C:\\\\Users\\\\hp\\\\Desktop\\\\rust-projects\\\\oxide-paas\\\\paasd.log'' -RedirectStandardError ''C:\\\\Users\\\\hp\\\\Desktop\\\\rust-projects\\\\oxide-paas\\\\paasd_err.log''\")",
+      "Bash(set PAAS_API_TOKEN=test-secret-token-123)",
+      "Bash(start \"\" targetreleaseagent.exe)",
+      "Bash(start \"\" \"target/release/agent.exe\")",
+      "Bash(start \"\" \"target/release/paasd.exe\")",
+      "Bash(tasklist:*)",
+      "Bash(findstr:*)",
+      "Bash(\"target/release/paasd.exe\")",
+      "Bash(timeout /t 2)",
+      "Bash(\"target/release/paas.exe\" login --token test-secret-token-123)",
+      "Bash(\"C:\\\\Users\\\\hp\\\\Desktop\\\\rust-projects\\\\oxide-paas\\\\target\\\\release\\\\paas.exe\" deploy)"
+    ]
+  }
+}

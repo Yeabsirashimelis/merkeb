@@ -1,6 +1,6 @@
 use crate::config;
+use crate::http_client::AuthClient;
 use crate::output;
-use reqwest::Client;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -12,6 +12,14 @@ struct AppLog {
 }
 
 pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
+    let client = match AuthClient::new() {
+        Ok(c) => c,
+        Err(e) => {
+            output::error(&e.to_string());
+            return Ok(());
+        }
+    };
+
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -32,7 +40,7 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
     output::info(&format!("Fetching logs for {}…", app_data.name));
 
     if follow {
-        let initial_logs = fetch_logs(&app_id, 100).await.unwrap_or_default();
+        let initial_logs = fetch_logs(&client, &app_id, 100).await.unwrap_or_default();
         let mut last_timestamp = if initial_logs.is_empty() {
             chrono::Utc::now().to_rfc3339()
         } else {
@@ -44,7 +52,7 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
 
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-            match fetch_logs_since(&app_id, &last_timestamp).await {
+            match fetch_logs_since(&client, &app_id, &last_timestamp).await {
                 Ok(logs) => {
                     if !logs.is_empty() {
                         for log in &logs {
@@ -57,7 +65,7 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
             }
         }
     } else {
-        match fetch_logs(&app_id, 100).await {
+        match fetch_logs(&client, &app_id, 100).await {
             Ok(logs) => {
                 if logs.is_empty() {
                     output::info("No logs yet.");
@@ -74,22 +82,27 @@ pub async fn show_logs(follow: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn fetch_logs(app_id: &Uuid, limit: i64) -> anyhow::Result<Vec<AppLog>> {
-    let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}/logs?limit={}", app_id, limit);
-    let res = client.get(&url).send().await?;
+async fn fetch_logs(client: &AuthClient, app_id: &Uuid, limit: i64) -> anyhow::Result<Vec<AppLog>> {
+    let path = format!("/apps/{}/logs?limit={}", app_id, limit);
+    let res = client.get(&path).await?;
+
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("Authentication failed. Run `paas login --token <your-token>`");
+    }
+
     let logs: Vec<AppLog> = res.json().await?;
     Ok(logs)
 }
 
-async fn fetch_logs_since(app_id: &Uuid, since: &str) -> anyhow::Result<Vec<AppLog>> {
-    let client = Client::new();
+async fn fetch_logs_since(client: &AuthClient, app_id: &Uuid, since: &str) -> anyhow::Result<Vec<AppLog>> {
     let since_encoded = urlencoding::encode(since);
-    let url = format!(
-        "http://127.0.0.1:8080/apps/{}/logs?since={}",
-        app_id, since_encoded
-    );
-    let res = client.get(&url).send().await?;
+    let path = format!("/apps/{}/logs?since={}", app_id, since_encoded);
+    let res = client.get(&path).await?;
+
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("Authentication failed. Run `paas login --token <your-token>`");
+    }
+
     let logs: Vec<AppLog> = res.json().await?;
     Ok(logs)
 }

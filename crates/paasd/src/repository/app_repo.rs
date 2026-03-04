@@ -2,9 +2,10 @@ use crate::models::{Application, PatchApplication};
 use sqlx::{Error, PgPool, Row};
 use uuid::Uuid;
 
-pub async fn delete_application(pool: &PgPool, app_id: Uuid) -> Result<(), Error> {
-    sqlx::query("DELETE FROM apps WHERE id = $1")
+pub async fn delete_application(pool: &PgPool, app_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+    sqlx::query("DELETE FROM apps WHERE id = $1 AND user_id = $2")
         .bind(app_id)
+        .bind(user_id)
         .execute(pool)
         .await?;
     Ok(())
@@ -28,9 +29,9 @@ pub async fn is_port_in_use(pool: &PgPool, port: i32) -> Result<bool, Error> {
     Ok(row.0 > 0)
 }
 
-pub async fn insert_application(pool: &PgPool, app: &Application) -> Result<Uuid, Error> {
+pub async fn insert_application(pool: &PgPool, app: &Application, user_id: Uuid) -> Result<Uuid, Error> {
     let query =
-        "INSERT INTO apps (name, command, status, port, working_dir, env_vars) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id";
+        "INSERT INTO apps (name, command, status, port, working_dir, env_vars, user_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
 
     let row = sqlx::query(query)
         .bind(&app.name)
@@ -39,22 +40,25 @@ pub async fn insert_application(pool: &PgPool, app: &Application) -> Result<Uuid
         .bind(&app.port)
         .bind(&app.working_dir)
         .bind(serde_json::to_value(&app.env_vars).unwrap_or(serde_json::json!({})))
+        .bind(user_id)
         .fetch_one(pool)
         .await?;
 
     Ok(row.get("id"))
 }
 
-pub async fn get_applications(pool: &PgPool) -> Result<Vec<Application>, Error> {
-    let apps = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps"#)
+pub async fn get_applications(pool: &PgPool, user_id: Uuid) -> Result<Vec<Application>, Error> {
+    let apps = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE user_id = $1"#)
+        .bind(user_id)
         .fetch_all(pool)
         .await?;
     Ok(apps)
 }
 
-pub async fn get_application(pool: &PgPool, app_id: Uuid) -> Result<Application, Error> {
-    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps where id = $1"#)
+pub async fn get_application(pool: &PgPool, app_id: Uuid, user_id: Uuid) -> Result<Application, Error> {
+    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE id = $1 AND user_id = $2"#)
         .bind(app_id)
+        .bind(user_id)
         .fetch_one(pool)
         .await?;
 

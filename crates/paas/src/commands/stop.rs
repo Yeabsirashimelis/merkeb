@@ -1,9 +1,18 @@
 use crate::config;
+use crate::http_client::AuthClient;
 use crate::output;
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use shared::{AppStatus, Application, PatchApplication};
 
 pub async fn stop_application() -> anyhow::Result<()> {
+    let client = match AuthClient::new() {
+        Ok(c) => c,
+        Err(e) => {
+            output::error(&e.to_string());
+            return Ok(());
+        }
+    };
+
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -21,10 +30,9 @@ pub async fn stop_application() -> anyhow::Result<()> {
         }
     };
 
-    let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}", app_id);
+    let path = format!("/apps/{}", app_id);
 
-    let res = match client.get(&url).send().await {
+    let res = match client.get(&path).await {
         Ok(res) => res,
         Err(_) => {
             output::error("Cannot connect to server.");
@@ -33,6 +41,11 @@ pub async fn stop_application() -> anyhow::Result<()> {
     };
 
     match res.status() {
+        StatusCode::UNAUTHORIZED => {
+            output::error("Authentication failed. Check your API token.");
+            output::hint("Run `paas login --token <your-token>` to authenticate.");
+            return Ok(());
+        }
         StatusCode::NOT_FOUND => {
             output::error("Application not found on server.");
             return Ok(());
@@ -68,7 +81,7 @@ pub async fn stop_application() -> anyhow::Result<()> {
                 env_vars: None,
             };
 
-            let res = match client.patch(&url).json(&request_payload).send().await {
+            let res = match client.patch(&path, &request_payload).await {
                 Ok(res) => res,
                 Err(_) => {
                     output::error("Cannot connect to server.");
@@ -80,6 +93,10 @@ pub async fn stop_application() -> anyhow::Result<()> {
                 StatusCode::OK => {
                     output::success("Application stopped successfully.");
                     output::hint("Run `paas redeploy` to start it again.");
+                }
+                StatusCode::UNAUTHORIZED => {
+                    output::error("Authentication failed. Check your API token.");
+                    output::hint("Run `paas login --token <your-token>` to authenticate.");
                 }
                 StatusCode::NOT_FOUND => output::error("Application not found on server."),
                 StatusCode::INTERNAL_SERVER_ERROR => output::error("Server error."),

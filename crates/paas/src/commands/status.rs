@@ -1,8 +1,16 @@
 use crate::config;
+use crate::http_client::AuthClient;
 use crate::output;
-use reqwest::Client;
 
 pub async fn check_status() -> anyhow::Result<()> {
+    let client = match AuthClient::new() {
+        Ok(c) => c,
+        Err(e) => {
+            output::error(&e.to_string());
+            return Ok(());
+        }
+    };
+
     let app_data = match config::load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -20,9 +28,14 @@ pub async fn check_status() -> anyhow::Result<()> {
         }
     };
 
-    let client = Client::new();
-    let url = format!("http://127.0.0.1:8080/apps/{}/status", app_id);
-    let res = client.get(&url).send().await?;
+    let path = format!("/apps/{}/status", app_id);
+    let res = client.get(&path).await?;
+
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        output::error("Authentication failed. Check your API token.");
+        output::hint("Run `paas login --token <your-token>` to authenticate.");
+        return Ok(());
+    }
 
     if !res.status().is_success() {
         output::error(&format!("Failed to fetch status: {}", res.status()));

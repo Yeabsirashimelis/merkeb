@@ -37,23 +37,49 @@ pub enum Commands {
     /// Initialize a new project
     Init,
     /// Deploy the project
-    Deploy,
+    Deploy {
+        /// Deploy to remote server
+        #[arg(short, long)]
+        remote: bool,
+    },
     /// Redeploy a running project
-    Redeploy,
+    Redeploy {
+        /// Redeploy on remote server
+        #[arg(short, long)]
+        remote: bool,
+    },
     /// Show application status
-    Status,
+    Status {
+        /// Check status on remote server
+        #[arg(short, long)]
+        remote: bool,
+    },
     /// Show application logs
     Logs {
         #[arg(short, long)]
         follow: bool,
+        /// Get logs from remote server
+        #[arg(long)]
+        remote: bool,
     },
     /// Stop the application
-    Stop,
+    Stop {
+        /// Stop on remote server
+        #[arg(short, long)]
+        remote: bool,
+    },
     /// Manage environment variables
     Env {
         #[command(subcommand)]
         action: EnvAction,
     },
+    /// Manage remote server configuration
+    Remote {
+        #[command(subcommand)]
+        action: RemoteAction,
+    },
+    /// Setup paasd on remote server
+    SetupServer,
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,6 +87,32 @@ pub enum EnvAction {
     Set { key_value: String },
     List,
     Remove { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteAction {
+    /// Add/configure a remote server
+    Add {
+        /// Server IP or hostname
+        #[arg(short = 'H', long)]
+        host: String,
+        /// SSH username
+        #[arg(short, long)]
+        user: String,
+        /// SSH password
+        #[arg(short, long)]
+        password: String,
+        /// SSH port (default: 22)
+        #[arg(short = 'P', long)]
+        port: Option<u16>,
+        /// Remote deploy path (default: /home/deploy/apps)
+        #[arg(short, long)]
+        deploy_path: Option<String>,
+    },
+    /// Remove remote server configuration
+    Remove,
+    /// Show current remote server configuration
+    Show,
 }
 
 pub fn parse_cli() -> Cli {

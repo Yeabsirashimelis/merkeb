@@ -1,8 +1,9 @@
 use crate::{
-    cli::{Commands, EnvAction, parse_cli},
+    cli::{Commands, EnvAction, RemoteAction, parse_cli},
     commands::{
         auth_cmd, deploy::deploy_project, init::init_project, logs::show_logs,
-        redeploy::redeploy_project, status::check_status, stop::stop_application,
+        redeploy::redeploy_project, remote_cmd, remote_deploy, status::check_status,
+        stop::stop_application,
     },
 };
 
@@ -12,6 +13,7 @@ mod commands;
 mod config;
 mod http_client;
 mod output;
+mod remote;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,15 +28,53 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Logout => auth_cmd::logout(),
         Commands::Init => init_project(),
-        Commands::Deploy => deploy_project().await,
-        Commands::Redeploy => redeploy_project().await,
-        Commands::Status => check_status().await,
-        Commands::Logs { follow } => show_logs(follow).await,
-        Commands::Stop => stop_application().await,
+        Commands::Deploy { remote } => {
+            if remote {
+                remote_deploy::deploy_remote().await
+            } else {
+                deploy_project().await
+            }
+        }
+        Commands::Redeploy { remote } => {
+            if remote {
+                remote_deploy::redeploy_remote().await
+            } else {
+                redeploy_project().await
+            }
+        }
+        Commands::Status { remote } => {
+            if remote {
+                remote_deploy::status_remote().await
+            } else {
+                check_status().await
+            }
+        }
+        Commands::Logs { follow, remote } => {
+            if remote {
+                remote_deploy::logs_remote(follow).await
+            } else {
+                show_logs(follow).await
+            }
+        }
+        Commands::Stop { remote } => {
+            if remote {
+                remote_deploy::stop_remote().await
+            } else {
+                stop_application().await
+            }
+        }
         Commands::Env { action } => match action {
             EnvAction::Set { key_value } => commands::env_cmd::env_set(key_value),
             EnvAction::List => commands::env_cmd::env_list(),
             EnvAction::Remove { key } => commands::env_cmd::env_remove(key),
         },
+        Commands::Remote { action } => match action {
+            RemoteAction::Add { host, user, password, port, deploy_path } => {
+                remote_cmd::remote_add(host, user, password, port, deploy_path)
+            }
+            RemoteAction::Remove => remote_cmd::remote_remove(),
+            RemoteAction::Show => remote_cmd::remote_show(),
+        },
+        Commands::SetupServer => remote_cmd::setup_server().await,
     }
 }

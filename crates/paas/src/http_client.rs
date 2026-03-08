@@ -2,7 +2,7 @@ use anyhow::Result;
 use reqwest::{Client, RequestBuilder, Response};
 use serde::Serialize;
 
-use crate::auth::{get_server, get_token};
+use crate::auth::{get_accept_invalid_certs, get_server, get_token};
 
 /// Authenticated HTTP client wrapper
 #[allow(dead_code)]
@@ -18,9 +18,14 @@ impl AuthClient {
     pub fn new() -> Result<Self> {
         let token = get_token()?;
         let base_url = get_server();
+        let accept_invalid_certs = get_accept_invalid_certs();
+
+        let client = Client::builder()
+            .danger_accept_invalid_certs(accept_invalid_certs)
+            .build()?;
 
         Ok(Self {
-            client: Client::new(),
+            client,
             token,
             base_url,
         })

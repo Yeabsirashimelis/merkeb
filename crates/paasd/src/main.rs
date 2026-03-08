@@ -3,6 +3,7 @@ mod handlers;
 mod middleware;
 mod models;
 mod repository;
+mod tls;
 
 use std::env;
 
@@ -13,6 +14,7 @@ use crate::handlers::log_handlers::{get_app_logs, post_log};
 use crate::middleware::AuthMiddleware;
 use crate::repository::app_repo::mark_stale_apps_stopped;
 use crate::repository::log_repo::cleanup_logs;
+use crate::tls::TlsConfig;
 use actix_web::{App, HttpServer, web};
 use sqlx::PgPool;
 
@@ -50,8 +52,11 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    println!("paasd is bound to http://{}:{}", addr.0, addr.1);
-    HttpServer::new(move || {
+    // Load TLS configuration
+    let tls_config = TlsConfig::from_env()
+        .expect("Failed to load TLS configuration");
+
+    let server = HttpServer::new(move || {
         App::new()
             .wrap(AuthMiddleware)
             .app_data(web::Data::new(pool.clone()))
@@ -72,8 +77,15 @@ async fn main() -> std::io::Result<()> {
             .route("/apps/{app_id}/redeploy", web::post().to(redeploy_program))
             .route("/apps/{app_id}/logs", web::post().to(post_log))
             .route("/apps/{app_id}/logs", web::get().to(get_app_logs))
-    })
-    .bind(addr)?
-    .run()
-    .await
+    });
+
+    if tls_config.enabled {
+        let tls_server_config = tls_config.server_config
+            .expect("TLS config missing when TLS is enabled");
+        println!("paasd is bound to https://{}:{}", addr.0, addr.1);
+        server.bind_rustls_0_23(addr, tls_server_config)?.run().await
+    } else {
+        println!("paasd is bound to http://{}:{}", addr.0, addr.1);
+        server.bind(addr)?.run().await
+    }
 }

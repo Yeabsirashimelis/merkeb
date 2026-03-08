@@ -19,6 +19,9 @@ pub enum Commands {
         /// Server URL (default: http://127.0.0.1:8080)
         #[arg(short, long)]
         server: Option<String>,
+        /// Accept invalid TLS certificates (for self-signed certs)
+        #[arg(short, long)]
+        insecure: bool,
     },
     /// Login to your account
     Login {
@@ -31,6 +34,9 @@ pub enum Commands {
         /// Server URL (default: http://127.0.0.1:8080)
         #[arg(short, long)]
         server: Option<String>,
+        /// Accept invalid TLS certificates (for self-signed certs)
+        #[arg(short, long)]
+        insecure: bool,
     },
     /// Remove stored credentials
     Logout,

@@ -23,7 +23,7 @@ struct ErrorResponse {
 }
 
 /// Handle the register command
-pub async fn register(username: String, password: String, server: Option<String>) -> anyhow::Result<()> {
+pub async fn register(username: String, password: String, server: Option<String>, insecure: bool) -> anyhow::Result<()> {
     let server_url = server.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
 
     if username.is_empty() {
@@ -38,7 +38,9 @@ pub async fn register(username: String, password: String, server: Option<String>
 
     output::info("Registering account…");
 
-    let client = Client::new();
+    let client = Client::builder()
+        .danger_accept_invalid_certs(insecure)
+        .build()?;
     let url = format!("{}/auth/register", server_url);
 
     let res = match client
@@ -61,6 +63,7 @@ pub async fn register(username: String, password: String, server: Option<String>
             token: Some(auth_res.token),
             server: Some(server_url),
             username: Some(auth_res.username),
+            accept_invalid_certs: Some(insecure),
         };
 
         save_credentials(&creds)?;
@@ -81,7 +84,7 @@ pub async fn register(username: String, password: String, server: Option<String>
 }
 
 /// Handle the login command
-pub async fn login(username: String, password: String, server: Option<String>) -> anyhow::Result<()> {
+pub async fn login(username: String, password: String, server: Option<String>, insecure: bool) -> anyhow::Result<()> {
     let server_url = server.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
 
     if username.is_empty() {
@@ -91,7 +94,9 @@ pub async fn login(username: String, password: String, server: Option<String>) -
 
     output::info("Logging in…");
 
-    let client = Client::new();
+    let client = Client::builder()
+        .danger_accept_invalid_certs(insecure)
+        .build()?;
     let url = format!("{}/auth/login", server_url);
 
     let res = match client
@@ -114,6 +119,7 @@ pub async fn login(username: String, password: String, server: Option<String>) -
             token: Some(auth_res.token),
             server: Some(server_url),
             username: Some(auth_res.username),
+            accept_invalid_certs: Some(insecure),
         };
 
         save_credentials(&creds)?;

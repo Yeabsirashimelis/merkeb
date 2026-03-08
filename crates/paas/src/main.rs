@@ -20,11 +20,11 @@ async fn main() -> anyhow::Result<()> {
     let args = parse_cli();
 
     match args.command {
-        Commands::Register { username, password, server } => {
-            auth_cmd::register(username, password, server).await
+        Commands::Register { username, password, server, insecure } => {
+            auth_cmd::register(username, password, server, insecure).await
         }
-        Commands::Login { username, password, server } => {
-            auth_cmd::login(username, password, server).await
+        Commands::Login { username, password, server, insecure } => {
+            auth_cmd::login(username, password, server, insecure).await
         }
         Commands::Logout => auth_cmd::logout(),
         Commands::Init => init_project(),

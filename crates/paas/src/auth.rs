@@ -9,6 +9,7 @@ pub struct Credentials {
     pub token: Option<String>,
     pub server: Option<String>,
     pub username: Option<String>,
+    pub accept_invalid_certs: Option<bool>,
 }
 
 /// Get the path to the credentials file (~/.paas/credentials.toml)
@@ -65,6 +66,14 @@ pub fn get_server() -> String {
         .ok()
         .and_then(|c| c.server)
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+}
+
+/// Get the accept_invalid_certs setting, defaulting to false
+pub fn get_accept_invalid_certs() -> bool {
+    load_credentials()
+        .ok()
+        .and_then(|c| c.accept_invalid_certs)
+        .unwrap_or(false)
 }
 
 /// Delete the credentials file (logout)

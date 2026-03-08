@@ -47,6 +47,9 @@ pub enum Commands {
         /// Deploy to remote server
         #[arg(short, long)]
         remote: bool,
+        /// Deploy to a specific agent (by name or ID)
+        #[arg(short, long)]
+        agent: Option<String>,
     },
     /// Redeploy a running project
     Redeploy {
@@ -86,6 +89,13 @@ pub enum Commands {
     },
     /// Setup paasd on remote server
     SetupServer,
+    /// Manage agents
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// List all agents
+    Agents,
 }
 
 #[derive(Debug, Subcommand)]
@@ -119,6 +129,26 @@ pub enum RemoteAction {
     Remove,
     /// Show current remote server configuration
     Show,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentAction {
+    /// Create an API key for a new agent
+    CreateKey {
+        /// Name for the agent (must be unique)
+        #[arg(short, long)]
+        name: String,
+    },
+    /// Show agent details
+    Show {
+        /// Agent name or ID
+        name_or_id: String,
+    },
+    /// Remove an agent
+    Remove {
+        /// Agent name or ID
+        name_or_id: String,
+    },
 }
 
 pub fn parse_cli() -> Cli {

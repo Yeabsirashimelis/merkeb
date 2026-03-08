@@ -79,6 +79,7 @@ pub async fn stop_application() -> anyhow::Result<()> {
                 working_dir: None,
                 pid: None,
                 env_vars: None,
+                agent_id: None,
             };
 
             let res = match client.patch(&path, &request_payload).await {

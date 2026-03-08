@@ -31,7 +31,7 @@ pub async fn is_port_in_use(pool: &PgPool, port: i32) -> Result<bool, Error> {
 
 pub async fn insert_application(pool: &PgPool, app: &Application, user_id: Uuid) -> Result<Uuid, Error> {
     let query =
-        "INSERT INTO apps (name, command, status, port, working_dir, env_vars, user_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
+        "INSERT INTO apps (name, command, status, port, working_dir, env_vars, user_id, agent_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id";
 
     let row = sqlx::query(query)
         .bind(&app.name)
@@ -41,6 +41,7 @@ pub async fn insert_application(pool: &PgPool, app: &Application, user_id: Uuid)
         .bind(&app.working_dir)
         .bind(serde_json::to_value(&app.env_vars).unwrap_or(serde_json::json!({})))
         .bind(user_id)
+        .bind(&app.agent_id)
         .fetch_one(pool)
         .await?;
 
@@ -48,7 +49,7 @@ pub async fn insert_application(pool: &PgPool, app: &Application, user_id: Uuid)
 }
 
 pub async fn get_applications(pool: &PgPool, user_id: Uuid) -> Result<Vec<Application>, Error> {
-    let apps = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE user_id = $1"#)
+    let apps = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars, agent_id FROM apps WHERE user_id = $1"#)
         .bind(user_id)
         .fetch_all(pool)
         .await?;
@@ -56,7 +57,7 @@ pub async fn get_applications(pool: &PgPool, user_id: Uuid) -> Result<Vec<Applic
 }
 
 pub async fn get_application(pool: &PgPool, app_id: Uuid, user_id: Uuid) -> Result<Application, Error> {
-    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE id = $1 AND user_id = $2"#)
+    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars, agent_id FROM apps WHERE id = $1 AND user_id = $2"#)
         .bind(app_id)
         .bind(user_id)
         .fetch_one(pool)
@@ -67,7 +68,7 @@ pub async fn get_application(pool: &PgPool, app_id: Uuid, user_id: Uuid) -> Resu
 
 /// Internal get without user_id check (for agent use only)
 pub async fn get_application_internal(pool: &PgPool, app_id: Uuid) -> Result<Application, Error> {
-    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars FROM apps WHERE id = $1"#)
+    let app = sqlx::query_as(r#"SELECT id, name, command, status, port, working_dir, pid, env_vars, agent_id FROM apps WHERE id = $1"#)
         .bind(app_id)
         .fetch_one(pool)
         .await?;
@@ -119,6 +120,10 @@ pub async fn patch_application(
         fields.push(format!("env_vars = ${}", fields.len() + 1));
     }
 
+    if app.agent_id.is_some() {
+        fields.push(format!("agent_id = ${}", fields.len() + 1));
+    }
+
     if fields.is_empty() {
         return Ok(());
     }
@@ -154,6 +159,10 @@ pub async fn patch_application(
 
     if let Some(env_vars) = &app.env_vars {
         sql = sql.bind(env_vars);
+    }
+
+    if let Some(agent_id) = &app.agent_id {
+        sql = sql.bind(agent_id);
     }
 
     sql = sql.bind(app_id);

@@ -1,19 +1,46 @@
 use crate::middleware::RequestExt;
 use crate::models::{Application, AppStatus, PatchApplication};
+use crate::repository::agent_repo::get_agent_by_id;
 use crate::repository::app_repo::{
     clear_pid, delete_application, get_application, get_applications, insert_application,
     is_port_in_use, patch_application,
 };
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use reqwest::Client;
+use shared::AgentStatus;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn kill_app(pid: i32) {
+/// Get the base URL for an agent by ID, or fall back to local agent
+async fn get_agent_url(pool: &PgPool, agent_id: Option<Uuid>) -> Result<String, String> {
+    match agent_id {
+        Some(id) => {
+            match get_agent_by_id(pool, id).await {
+                Ok(agent) => {
+                    if agent.status != AgentStatus::ONLINE {
+                        return Err(format!("Agent '{}' is not online", agent.name));
+                    }
+                    Ok(format!("http://{}:{}", agent.host, agent.port))
+                }
+                Err(_) => {
+                    // Fall back to local agent
+                    Ok("http://127.0.0.1:8001".to_string())
+                }
+            }
+        }
+        None => {
+            // No agent specified, use local
+            Ok("http://127.0.0.1:8001".to_string())
+        }
+    }
+}
+
+
+async fn kill_app(pid: i32, agent_url: &str) {
     let client = Client::new();
     let body = serde_json::json!({ "pid": pid });
     if let Err(e) = client
-        .post("http://127.0.0.1:8001/stop")
+        .post(format!("{}/stop", agent_url))
         .json(&body)
         .send()
         .await
@@ -22,10 +49,10 @@ async fn kill_app(pid: i32) {
     }
 }
 
-async fn start_app(app: Application) {
+async fn start_app(app: Application, agent_url: &str) {
     let client = Client::new();
     if let Err(e) = client
-        .post("http://127.0.0.1:8001/run")
+        .post(format!("{}/run", agent_url))
         .json(&app)
         .send()
         .await
@@ -62,19 +89,27 @@ pub async fn post_program(
         Ok(false) => {} // Port is free, continue
     }
 
+    // Get the agent URL for this deployment
+    let agent_base_url = match get_agent_url(pool.get_ref(), app.agent_id).await {
+        Ok(url) => url,
+        Err(e) => {
+            return HttpResponse::BadRequest().body(e);
+        }
+    };
+
     match insert_application(pool.get_ref(), &app, user_id).await {
         Ok(app_id) => {
-            println!("Application saved. Starting agent...");
+            println!("Application saved. Starting agent at {}...", agent_base_url);
 
             let client = Client::new();
 
-            let agent_url = "http://127.0.0.1:8001/run";
+            let agent_url = format!("{}/run", agent_base_url);
 
             // Send full application data to agent
             let mut app_with_id = app.into_inner();
             app_with_id.id = Some(app_id);
 
-            let agent_response = client.post(agent_url).json(&app_with_id).send().await;
+            let agent_response = client.post(&agent_url).json(&app_with_id).send().await;
 
             match agent_response {
                 Ok(res) if res.status().is_success() => {
@@ -92,7 +127,7 @@ pub async fn post_program(
                 }
 
                 Err(_) => {
-                    eprintln!("Cannot reach agent.");
+                    eprintln!("Cannot reach agent at {}", agent_url);
                     HttpResponse::InternalServerError()
                         .body("Application saved but agent unavailable")
                 }
@@ -171,10 +206,13 @@ pub async fn patch_program(
 
                 // Now kill the process
                 if let Some(pid) = app.pid {
+                    let agent_base_url = get_agent_url(pool.get_ref(), app.agent_id)
+                        .await
+                        .unwrap_or_else(|_| "http://127.0.0.1:8001".to_string());
                     let client = Client::new();
-                    let agent_url = "http://127.0.0.1:8001/stop";
+                    let agent_url = format!("{}/stop", agent_base_url);
                     let body = serde_json::json!({ "pid": pid });
-                    if let Err(e) = client.post(agent_url).json(&body).send().await {
+                    if let Err(e) = client.post(&agent_url).json(&body).send().await {
                         eprintln!("Failed to contact agent to kill process: {}", e);
                     }
                 }
@@ -239,10 +277,14 @@ pub async fn get_live_status(
         Err(_) => return HttpResponse::NotFound().body("Application not found"),
     };
 
+    let agent_base_url = get_agent_url(pool.get_ref(), app.agent_id)
+        .await
+        .unwrap_or_else(|_| "http://127.0.0.1:8001".to_string());
+
     let live_status = match app.pid {
         Some(pid) => {
             let client = Client::new();
-            let agent_url = format!("http://127.0.0.1:8001/status/{}", pid);
+            let agent_url = format!("{}/status/{}", agent_base_url, pid);
             match client.get(&agent_url).send().await {
                 Ok(res) if res.status().is_success() => {
                     let body: serde_json::Value = res.json().await.unwrap_or_default();
@@ -267,6 +309,7 @@ pub async fn get_live_status(
             status: Some(AppStatus::STOPPED),
             pid: None,
             env_vars: None,
+            agent_id: None,
         };
         let _ = patch_application(pool.get_ref(), app_id, &patch).await;
     }
@@ -303,9 +346,17 @@ pub async fn redeploy_program(
         }
     };
 
+    // Get agent URL for this app
+    let agent_base_url = match get_agent_url(pool.get_ref(), app.agent_id).await {
+        Ok(url) => url,
+        Err(e) => {
+            return HttpResponse::BadRequest().body(e);
+        }
+    };
+
     // Kill the old process if running
     if let Some(pid) = app.pid {
-        kill_app(pid).await;
+        kill_app(pid, &agent_base_url).await;
     }
 
     // Update port from paas.toml if provided
@@ -327,6 +378,7 @@ pub async fn redeploy_program(
         status: Some(AppStatus::PENDING),
         pid: None,
         env_vars: None,
+        agent_id: None,
     };
     if let Err(e) = patch_application(pool.get_ref(), app_id, &patch).await {
         eprintln!("Failed to reset app status: {}", e);
@@ -335,7 +387,7 @@ pub async fn redeploy_program(
 
     // Start fresh process
     let port = app.port;
-    start_app(app.clone()).await;
+    start_app(app.clone(), &agent_base_url).await;
 
     HttpResponse::Ok().json(serde_json::json!({
         "port": port,

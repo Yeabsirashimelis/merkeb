@@ -54,9 +54,13 @@ where
         let service = Rc::clone(&self.service);
 
         Box::pin(async move {
-            // Skip authentication for auth routes and internal agent routes
+            // Skip authentication for auth routes, internal agent routes, and agent API key routes
             let path = req.path();
-            if path.starts_with("/auth/") || path.starts_with("/internal/") {
+            if path.starts_with("/auth/")
+                || path.starts_with("/internal/")
+                || path == "/agents/register"
+                || (path.starts_with("/agents/") && path.ends_with("/heartbeat"))
+            {
                 let res = service.call(req).await?;
                 return Ok(res.map_into_left_body());
             }

@@ -4,7 +4,29 @@ use crate::output;
 use shared::Application;
 use uuid::Uuid;
 
-pub async fn deploy_project() -> anyhow::Result<()> {
+/// Resolve agent name to agent_id by looking up the agent
+async fn resolve_agent_id(client: &AuthClient, agent_name: &str) -> Option<Uuid> {
+    // Try parsing as UUID first
+    if let Ok(uuid) = Uuid::parse_str(agent_name) {
+        return Some(uuid);
+    }
+
+    // Otherwise look up by name
+    let path = format!("/agents/{}", agent_name);
+    if let Ok(res) = client.get(&path).await {
+        if res.status().is_success() {
+            if let Ok(body) = res.json::<serde_json::Value>().await {
+                if let Some(id_str) = body["id"].as_str() {
+                    return Uuid::parse_str(id_str).ok();
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub async fn deploy_project(agent: Option<String>) -> anyhow::Result<()> {
     let client = match AuthClient::new() {
         Ok(c) => c,
         Err(e) => {
@@ -26,6 +48,27 @@ pub async fn deploy_project() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Resolve agent name to ID if specified
+    let agent_id = if let Some(ref agent_name) = agent {
+        if agent_name == "local" {
+            None // Use local agent (agent_id = None)
+        } else {
+            match resolve_agent_id(&client, agent_name).await {
+                Some(id) => {
+                    output::info(&format!("Deploying to agent '{}'", agent_name));
+                    Some(id)
+                }
+                None => {
+                    output::error(&format!("Agent '{}' not found", agent_name));
+                    output::hint("List available agents with `paas agents`");
+                    return Ok(());
+                }
+            }
+        }
+    } else {
+        None // Use local agent by default
+    };
+
     output::info(&format!(
         "Deploying {} using `{}`",
         app_data.name, app_data.command
@@ -46,6 +89,7 @@ pub async fn deploy_project() -> anyhow::Result<()> {
         env_vars: app_data
             .env
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::json!({}))),
+        agent_id,
     };
 
     let res = client.post("/apps", &request_payload).await?;

@@ -1,0 +1,20 @@
+# Example agent configuration file
+# Copy this to agent.toml and configure for your agent
+
+# Agent name (must match the name used in `paas agent create-key --name`)
+name = "server-1"
+
+# API key from `paas agent create-key` command
+api_key = "paas_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+# paasd server URL
+server = "http://127.0.0.1:8080"
+
+# Agent listen host (use 0.0.0.0 to accept connections from all interfaces)
+host = "127.0.0.1"
+
+# Agent listen port
+port = 8001
+
+# Heartbeat interval in seconds
+heartbeat_interval = 30

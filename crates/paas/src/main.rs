@@ -1,7 +1,7 @@
 use crate::{
-    cli::{Commands, EnvAction, RemoteAction, parse_cli},
+    cli::{AgentAction, Commands, EnvAction, RemoteAction, parse_cli},
     commands::{
-        auth_cmd, deploy::deploy_project, init::init_project, logs::show_logs,
+        agent_cmd, auth_cmd, deploy::deploy_project, init::init_project, logs::show_logs,
         redeploy::redeploy_project, remote_cmd, remote_deploy, status::check_status,
         stop::stop_application,
     },
@@ -28,11 +28,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Logout => auth_cmd::logout(),
         Commands::Init => init_project(),
-        Commands::Deploy { remote } => {
+        Commands::Deploy { remote, agent } => {
             if remote {
                 remote_deploy::deploy_remote().await
             } else {
-                deploy_project().await
+                deploy_project(agent).await
             }
         }
         Commands::Redeploy { remote } => {
@@ -76,5 +76,11 @@ async fn main() -> anyhow::Result<()> {
             RemoteAction::Show => remote_cmd::remote_show(),
         },
         Commands::SetupServer => remote_cmd::setup_server().await,
+        Commands::Agent { action } => match action {
+            AgentAction::CreateKey { name } => agent_cmd::create_agent_key(&name).await,
+            AgentAction::Show { name_or_id } => agent_cmd::show_agent(&name_or_id).await,
+            AgentAction::Remove { name_or_id } => agent_cmd::remove_agent(&name_or_id).await,
+        },
+        Commands::Agents => agent_cmd::list_agents().await,
     }
 }

@@ -1,20 +1,18 @@
-# Example agent configuration file
-# Copy this to agent.toml and configure for your agent
+# Example agent configuration.
+#
+# `paas server add` writes this file for you at /etc/oxide-paas/agent.toml.
+# To run an agent by hand, copy it to agent.toml next to the binary, or pass
+# the same values as flags: paas-agent --server <url> --api-key <key>
 
-# Agent name (must match the name used in `paas agent create-key --name`)
-name = "server-1"
-
-# API key from `paas agent create-key` command
-api_key = "paas_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-# paasd server URL
+# URL of the paasd server the agent takes its instructions from.
 server = "http://127.0.0.1:8080"
 
-# Agent listen host (use 0.0.0.0 to accept connections from all interfaces)
-host = "127.0.0.1"
+# API key printed by `paas server create <name>`.
+api_key = "paas_agent_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
-# Agent listen port
-port = 8001
+# Where downloaded releases are unpacked and built.
+# Defaults to ~/.oxide-paas-agent
+# data_dir = "/var/lib/oxide-paas/agent"
 
-# Heartbeat interval in seconds
-heartbeat_interval = 30
+# Certificate to trust when the server uses a private (self-signed) certificate.
+# ca_cert = "/etc/oxide-paas/server.crt"

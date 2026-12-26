@@ -51,10 +51,10 @@ Linux and macOS:
 curl -fsSL https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.sh | sh
 ```
 
-Windows (PowerShell):
+Windows (works from PowerShell, cmd, Nushell and Git Bash):
 
-```powershell
-irm https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.ps1 | iex
+```sh
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.ps1 | iex"
 ```
 
 **2. Set up your server**

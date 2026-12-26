@@ -1,6 +1,6 @@
 # Installs the `paas` command on Windows.
 #
-#   irm https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.ps1 | iex
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.ps1 | iex"
 #
 # Settings (environment variables):
 #   PAAS_INSTALL_DIR   where to put the program

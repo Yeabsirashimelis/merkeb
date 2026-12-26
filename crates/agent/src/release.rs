@@ -142,7 +142,7 @@ impl Releases {
                 Some((modified, e.path()))
             })
             .collect();
-        old.sort_by(|a, b| b.0.cmp(&a.0));
+        old.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         for (_, path) in old.into_iter().skip(KEEP_OLD_RELEASES) {
             let _ = fs::remove_dir_all(path);

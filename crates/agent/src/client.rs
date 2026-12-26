@@ -1,0 +1,112 @@
+use crate::config::AgentConfig;
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use reqwest::{Client, RequestBuilder, Response};
+use shared::{AGENT_KEY_HEADER, AgentReport, ErrorBody, LogLine, SpecResponse};
+use std::path::Path;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+/// HTTP client for the agent side of the paasd API.
+#[derive(Clone)]
+pub struct ServerClient {
+    http: Client,
+    base: String,
+    api_key: String,
+}
+
+impl ServerClient {
+    pub fn new(config: &AgentConfig) -> Result<Self> {
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .danger_accept_invalid_certs(config.insecure);
+
+        if let Some(path) = &config.ca_cert {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("Failed to read CA certificate {}", path.display()))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .with_context(|| format!("Invalid CA certificate {}", path.display()))?;
+            builder = builder.add_root_certificate(cert);
+        }
+
+        Ok(Self {
+            http: builder.build().context("Failed to build HTTP client")?,
+            base: config.server.clone(),
+            api_key: config.api_key.clone(),
+        })
+    }
+
+    fn request(&self, builder: RequestBuilder) -> RequestBuilder {
+        builder.header(AGENT_KEY_HEADER, &self.api_key)
+    }
+
+    /// Turn a non-success response into an error carrying the server's message.
+    async fn check(response: Response) -> Result<Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status();
+        let message = match response.json::<ErrorBody>().await {
+            Ok(body) => body.error,
+            Err(_) => "no details".to_string(),
+        };
+        bail!("server answered {status}: {message}")
+    }
+
+    /// Fetch what this agent should run. With a `revision` the server holds
+    /// the request open for up to `wait_secs` until something changes.
+    pub async fn spec(&self, revision: Option<u64>, wait_secs: u64) -> Result<SpecResponse> {
+        let mut url = format!("{}/agent/spec?wait={wait_secs}", self.base);
+        if let Some(revision) = revision {
+            url.push_str(&format!("&revision={revision}"));
+        }
+        let response = self
+            .request(self.http.get(url))
+            .timeout(Duration::from_secs(wait_secs + 15))
+            .send()
+            .await?;
+        Ok(Self::check(response).await?.json().await?)
+    }
+
+    pub async fn report(&self, report: &AgentReport) -> Result<()> {
+        let response = self
+            .request(self.http.post(format!("{}/agent/report", self.base)))
+            .timeout(Duration::from_secs(20))
+            .json(report)
+            .send()
+            .await?;
+        Self::check(response).await?;
+        Ok(())
+    }
+
+    pub async fn push_logs(&self, lines: &[LogLine]) -> Result<()> {
+        let response = self
+            .request(self.http.post(format!("{}/agent/logs", self.base)))
+            .timeout(Duration::from_secs(20))
+            .json(lines)
+            .send()
+            .await?;
+        Self::check(response).await?;
+        Ok(())
+    }
+
+    /// Download a release archive to `dest`.
+    pub async fn download_release(&self, release_id: Uuid, dest: &Path) -> Result<u64> {
+        let url = format!("{}/agent/releases/{release_id}/artifact", self.base);
+        let response = Self::check(self.request(self.http.get(url)).send().await?).await?;
+
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .with_context(|| format!("Failed to create {}", dest.display()))?;
+        let mut stream = response.bytes_stream();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("Download interrupted")?;
+            size += chunk.len() as u64;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(size)
+    }
+}

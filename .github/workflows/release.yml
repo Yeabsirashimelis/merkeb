@@ -1,0 +1,88 @@
+name: Release
+
+# Pushing a tag like v1.0.0 builds every platform and publishes a GitHub
+# release that the install scripts, `paas upgrade` and `paas setup` download.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the crate version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for crate in paas paasd agent; do
+            crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "crates/$crate/Cargo.toml" | head -n 1)"
+            if [ "$crate_version" != "$version" ]; then
+              echo "::error::crates/$crate is version $crate_version but the tag is $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+          echo "$version" > version.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            version.txt install.sh install.ps1
+
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Static Linux builds run on any distribution, whatever its libc.
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p paas -p paasd -p paas-agent
+      - name: Package and upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="oxide-paas-${{ matrix.name }}.tar.gz"
+          cd "target/${{ matrix.target }}/release"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            tar -czf "$asset" paas.exe paasd.exe paas-agent.exe
+          else
+            tar -czf "$asset" paas paasd paas-agent
+          fi
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --clobber --repo "$GITHUB_REPOSITORY"

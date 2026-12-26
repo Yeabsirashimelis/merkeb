@@ -1,6 +1,19 @@
-/target
+﻿/target
+.claude
+
+# local configuration and secrets
+.env
+*.env
+paas.toml
+agent.toml
+
+# local server data
+/data
+*.db
+*.db-shm
+*.db-wal
+*.pem
+
+# personal notes
 mini-paas-build-steps.md
 curl requests.txt
-paas.toml
-FEATURES.MD
-.claude

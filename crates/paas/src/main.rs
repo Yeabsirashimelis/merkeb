@@ -1,86 +1,94 @@
-use crate::{
-    cli::{AgentAction, Commands, EnvAction, RemoteAction, parse_cli},
-    commands::{
-        agent_cmd, auth_cmd, deploy::deploy_project, init::init_project, logs::show_logs,
-        redeploy::redeploy_project, remote_cmd, remote_deploy, status::check_status,
-        stop::stop_application,
-    },
-};
-
+mod api;
 mod auth;
 mod cli;
 mod commands;
 mod config;
-mod http_client;
 mod output;
-mod remote;
+mod pack;
+mod releases;
+mod ssh;
+
+use crate::api::ApiFailure;
+use crate::cli::{
+    Commands, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
+};
+use crate::commands::{
+    app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
+    server_cmd, upgrade_cmd, user_cmd,
+};
+use reqwest::StatusCode;
+
+async fn run(command: Commands) -> anyhow::Result<()> {
+    match command {
+        Commands::Setup(args) => install_cmd::setup(args).await,
+        Commands::Version => upgrade_cmd::version().await,
+        Commands::Upgrade { force } => upgrade_cmd::upgrade(force).await,
+        Commands::Register(args) => auth_cmd::register(args).await,
+        Commands::Login(args) => auth_cmd::login(args).await,
+        Commands::Logout => auth_cmd::logout(),
+        Commands::Whoami => auth_cmd::whoami().await,
+
+        Commands::Init => init::init_project(),
+        Commands::Deploy { server, no_wait } => deploy::deploy_project(server, no_wait).await,
+        Commands::Status => app_cmd::status().await,
+        Commands::Apps => app_cmd::list().await,
+        Commands::Logs { follow, lines } => logs::show_logs(follow, lines).await,
+        Commands::Start => app_cmd::start().await,
+        Commands::Stop => app_cmd::stop().await,
+        Commands::Restart => app_cmd::restart().await,
+        Commands::Releases => app_cmd::releases().await,
+        Commands::Rollback { version } => app_cmd::rollback(version).await,
+        Commands::Delete { yes } => app_cmd::delete(yes).await,
+
+        Commands::Env { action } => match action {
+            EnvAction::Set { key_value } => env_cmd::env_set(key_value),
+            EnvAction::List => env_cmd::env_list(),
+            EnvAction::Remove { key } => env_cmd::env_remove(key),
+        },
+        Commands::Secret { action } => match action {
+            SecretAction::Set {
+                assignment,
+                no_restart,
+            } => secret_cmd::set(assignment, no_restart).await,
+            SecretAction::List => secret_cmd::list().await,
+            SecretAction::Remove { name, no_restart } => secret_cmd::remove(name, no_restart).await,
+        },
+        Commands::Domain { action } => match action {
+            DomainAction::Add { domain } => domain_cmd::add(domain).await,
+            DomainAction::List => domain_cmd::list().await,
+            DomainAction::Remove { domain } => domain_cmd::remove(domain).await,
+        },
+        Commands::Server { action } => match action {
+            ServerAction::Add {
+                name,
+                install,
+                server_url,
+                reinstall,
+            } => install_cmd::add_server(name, install, server_url, reinstall).await,
+            ServerAction::Upgrade(install) => install_cmd::upgrade_server(install).await,
+            ServerAction::Create { name } => server_cmd::create(name).await,
+            ServerAction::List => server_cmd::list().await,
+            ServerAction::Remove { name, force } => server_cmd::remove(name, force).await,
+        },
+        Commands::User { action } => match action {
+            UserAction::Add { username, password } => user_cmd::add(username, password).await,
+            UserAction::List => user_cmd::list().await,
+        },
+    }
+}
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
     let args = parse_cli();
 
-    match args.command {
-        Commands::Register { username, password, server, insecure } => {
-            auth_cmd::register(username, password, server, insecure).await
+    if let Err(e) = run(args.command).await {
+        output::error(&format!("{e:#}"));
+        // An expired or missing login is the one error with a standard fix.
+        if e.downcast_ref::<ApiFailure>()
+            .is_some_and(|f| f.status == StatusCode::UNAUTHORIZED)
+        {
+            output::hint("Run `paas login` to log in again.");
         }
-        Commands::Login { username, password, server, insecure } => {
-            auth_cmd::login(username, password, server, insecure).await
-        }
-        Commands::Logout => auth_cmd::logout(),
-        Commands::Init => init_project(),
-        Commands::Deploy { remote, agent } => {
-            if remote {
-                remote_deploy::deploy_remote().await
-            } else {
-                deploy_project(agent).await
-            }
-        }
-        Commands::Redeploy { remote } => {
-            if remote {
-                remote_deploy::redeploy_remote().await
-            } else {
-                redeploy_project().await
-            }
-        }
-        Commands::Status { remote } => {
-            if remote {
-                remote_deploy::status_remote().await
-            } else {
-                check_status().await
-            }
-        }
-        Commands::Logs { follow, remote } => {
-            if remote {
-                remote_deploy::logs_remote(follow).await
-            } else {
-                show_logs(follow).await
-            }
-        }
-        Commands::Stop { remote } => {
-            if remote {
-                remote_deploy::stop_remote().await
-            } else {
-                stop_application().await
-            }
-        }
-        Commands::Env { action } => match action {
-            EnvAction::Set { key_value } => commands::env_cmd::env_set(key_value),
-            EnvAction::List => commands::env_cmd::env_list(),
-            EnvAction::Remove { key } => commands::env_cmd::env_remove(key),
-        },
-        Commands::Remote { action } => match action {
-            RemoteAction::Add { host, user, password, port, deploy_path } => {
-                remote_cmd::remote_add(host, user, password, port, deploy_path)
-            }
-            RemoteAction::Remove => remote_cmd::remote_remove(),
-            RemoteAction::Show => remote_cmd::remote_show(),
-        },
-        Commands::SetupServer => remote_cmd::setup_server().await,
-        Commands::Agent { action } => match action {
-            AgentAction::CreateKey { name } => agent_cmd::create_agent_key(&name).await,
-            AgentAction::Show { name_or_id } => agent_cmd::show_agent(&name_or_id).await,
-            AgentAction::Remove { name_or_id } => agent_cmd::remove_agent(&name_or_id).await,
-        },
-        Commands::Agents => agent_cmd::list_agents().await,
+        std::process::exit(1);
     }
 }

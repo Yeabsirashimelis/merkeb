@@ -1,0 +1,663 @@
+use super::{domains, parse_column};
+use crate::db::Db;
+use chrono::Utc;
+use shared::{AgentStatus, AppInfo, AppReport, AppSpec, DesiredState, ReleaseConfig};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Error, Row};
+use uuid::Uuid;
+
+const APP_QUERY: &str =
+    "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health,
+            a.generation, a.reported_generation, a.created_at, a.updated_at,
+            ag.name AS server_name, ag.status AS server_status,
+            r.version AS release_version, r.port AS release_port, r.command AS release_command
+     FROM apps a
+     LEFT JOIN agents ag ON ag.id = a.agent_id
+     LEFT JOIN releases r ON r.id = a.current_release_id";
+
+fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
+    let server_status: Option<String> = row.try_get("server_status")?;
+    let server_online = match server_status {
+        Some(status) => parse_column::<AgentStatus>(status)? == AgentStatus::ONLINE,
+        None => false,
+    };
+
+    Ok(AppInfo {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        server: row.try_get("server_name")?,
+        server_online,
+        desired: parse_column(row.try_get("desired")?)?,
+        status: parse_column(row.try_get("status")?)?,
+        message: row.try_get("message")?,
+        pid: row.try_get("pid")?,
+        port: row.try_get("release_port")?,
+        command: row.try_get("release_command")?,
+        release: row.try_get("release_version")?,
+        restarts: row.try_get("restarts")?,
+        health: row.try_get("health")?,
+        domains: Vec::new(),
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+pub async fn create(db: &Db, user_id: Uuid, name: &str, agent_id: Uuid) -> Result<Uuid, Error> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO apps (id, user_id, agent_id, name, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(agent_id)
+    .bind(name)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
+/// Fetch one app. Returns `RowNotFound` when it does not exist or belongs to
+/// someone else, so callers cannot tell the two apart.
+pub async fn get(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<AppInfo, Error> {
+    let row = sqlx::query(&format!("{APP_QUERY} WHERE a.id = $1 AND a.user_id = $2"))
+        .bind(app_id)
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    let mut app = app_from_row(&row)?;
+    app.domains = domains::list(db, app.id).await?;
+    Ok(app)
+}
+
+pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<AppInfo>, Error> {
+    let rows = sqlx::query(&format!(
+        "{APP_QUERY} WHERE a.user_id = $1 ORDER BY a.created_at ASC"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    let mut apps: Vec<AppInfo> = rows.iter().map(app_from_row).collect::<Result<_, _>>()?;
+    for app in &mut apps {
+        app.domains = domains::list(db, app.id).await?;
+    }
+    Ok(apps)
+}
+
+pub async fn name_taken(db: &Db, user_id: Uuid, name: &str) -> Result<bool, Error> {
+    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM apps WHERE user_id = $1 AND name = $2")
+        .bind(user_id)
+        .bind(name)
+        .fetch_one(db)
+        .await?;
+    Ok(row.0 > 0)
+}
+
+/// The agent an app is assigned to, if the app belongs to `user_id`.
+pub async fn agent_of(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<Option<Uuid>, Error> {
+    let row = sqlx::query("SELECT agent_id FROM apps WHERE id = $1 AND user_id = $2")
+        .bind(app_id)
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    row.try_get("agent_id")
+}
+
+pub async fn delete(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<u64, Error> {
+    let result = sqlx::query("DELETE FROM apps WHERE id = $1 AND user_id = $2")
+        .bind(app_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Name of another running app on the same agent that already uses `port`.
+pub async fn port_conflict(
+    db: &Db,
+    agent_id: Uuid,
+    port: i64,
+    except_app: Uuid,
+) -> Result<Option<String>, Error> {
+    let row = sqlx::query(
+        "SELECT a.name FROM apps a
+         JOIN releases r ON r.id = a.current_release_id
+         WHERE a.agent_id = $1 AND r.port = $2 AND a.id != $3 AND a.desired = 'RUNNING'
+         LIMIT 1",
+    )
+    .bind(agent_id)
+    .bind(port)
+    .bind(except_app)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| row.try_get("name")).transpose()
+}
+
+/// Make `release_id` the release that should run, and ask for it to be started.
+pub async fn activate_release(db: &Db, app_id: Uuid, release_id: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE apps SET current_release_id = $2, desired = 'RUNNING', generation = generation + 1,
+                status = 'PENDING', pid = NULL, restarts = 0, health = NULL, message = 'waiting for server',
+                updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(app_id)
+    .bind(release_id)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Start, stop or restart an app the user owns. Bumping the generation makes
+/// the agent replace the running process. Returns the number of apps changed.
+pub async fn set_desired(
+    db: &Db,
+    app_id: Uuid,
+    user_id: Uuid,
+    desired: DesiredState,
+) -> Result<u64, Error> {
+    let result = match desired {
+        DesiredState::Running => {
+            sqlx::query(
+                "UPDATE apps SET desired = 'RUNNING', generation = generation + 1, status = 'PENDING',
+                        pid = NULL, restarts = 0, health = NULL, message = 'waiting for server', updated_at = $3
+                 WHERE id = $1 AND user_id = $2 AND current_release_id IS NOT NULL",
+            )
+            .bind(app_id)
+            .bind(user_id)
+            .bind(Utc::now())
+            .execute(db)
+            .await?
+        }
+        // An app with no server has nothing to stop it, so it is stopped here.
+        DesiredState::Stopped => {
+            sqlx::query(
+                "UPDATE apps SET desired = 'STOPPED', generation = generation + 1, updated_at = $3,
+                        status = CASE WHEN agent_id IS NULL THEN 'STOPPED' ELSE status END,
+                        pid = CASE WHEN agent_id IS NULL THEN NULL ELSE pid END
+                 WHERE id = $1 AND user_id = $2",
+            )
+            .bind(app_id)
+            .bind(user_id)
+            .bind(Utc::now())
+            .execute(db)
+            .await?
+        }
+    };
+    Ok(result.rows_affected())
+}
+
+/// Replace the process of an app that is meant to be running, so that a
+/// changed secret takes effect. Returns 0 when the app is stopped or has
+/// never been deployed.
+pub async fn restart_if_running(db: &Db, app_id: Uuid) -> Result<u64, Error> {
+    let result = sqlx::query(
+        "UPDATE apps SET generation = generation + 1, status = 'PENDING', pid = NULL, restarts = 0,
+                health = NULL, message = 'waiting for server', updated_at = $2
+         WHERE id = $1 AND desired = 'RUNNING' AND current_release_id IS NOT NULL",
+    )
+    .bind(app_id)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Store an agent's observation of one app. Reports about an older generation,
+/// or about an app that is not assigned to this agent, are ignored.
+pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result<u64, Error> {
+    let result = sqlx::query(
+        "UPDATE apps SET status = $3, pid = $4, restarts = $5, health = $6, message = $7,
+                reported_generation = $8, updated_at = $9
+         WHERE id = $1 AND agent_id = $2 AND generation = $8",
+    )
+    .bind(report.app_id)
+    .bind(agent_id)
+    .bind(report.status.as_str())
+    .bind(report.pid)
+    .bind(report.restarts)
+    .bind(&report.health)
+    .bind(&report.message)
+    .bind(report.generation)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Everything `agent_id` should be running or keeping stopped.
+pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Error> {
+    let rows = sqlx::query(
+        "SELECT a.id, a.name, a.generation, a.desired,
+                r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
+                r.health_path, r.stop_timeout
+         FROM apps a
+         JOIN releases r ON r.id = a.current_release_id
+         WHERE a.agent_id = $1 AND r.ready = 1
+         ORDER BY a.created_at ASC",
+    )
+    .bind(agent_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut specs: Vec<AppSpec> = rows
+        .iter()
+        .map(|row| {
+            let env: String = row.try_get("env")?;
+            Ok(AppSpec {
+                app_id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                generation: row.try_get("generation")?,
+                desired: parse_column(row.try_get("desired")?)?,
+                release_id: row.try_get("release_id")?,
+                release_version: row.try_get("version")?,
+                config: ReleaseConfig {
+                    command: row.try_get("command")?,
+                    build: row.try_get("build")?,
+                    port: row.try_get("port")?,
+                    env: serde_json::from_str(&env).unwrap_or_default(),
+                    health_path: row.try_get("health_path")?,
+                    stop_timeout: row.try_get("stop_timeout")?,
+                },
+                domains: Vec::new(),
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    for spec in &mut specs {
+        spec.domains = domains::list(db, spec.app_id).await?;
+    }
+    Ok(specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::connect_in_memory;
+    use crate::repo::{agents, releases, users};
+    use shared::AppStatus;
+    use std::collections::BTreeMap;
+
+    fn config(port: i64) -> ReleaseConfig {
+        ReleaseConfig {
+            command: "node server.js".to_string(),
+            build: Some("npm install".to_string()),
+            port,
+            env: BTreeMap::from([("KEY".to_string(), "value".to_string())]),
+            health_path: None,
+            stop_timeout: None,
+        }
+    }
+
+    /// A user, a server and an app with one live release.
+    async fn deployed(db: &Db, user: &str, app: &str, port: i64) -> (Uuid, Uuid, Uuid) {
+        let user_id = match users::find_by_username(db, user).await.unwrap() {
+            Some(existing) => existing.id,
+            None => users::create(db, user, "hash", false).await.unwrap(),
+        };
+        let agent_id = match agents::find_by_name(db, "vps").await.unwrap() {
+            Some(existing) => existing.id,
+            None => agents::create(db, "vps", "key-hash").await.unwrap(),
+        };
+        let app_id = create(db, user_id, app, agent_id).await.unwrap();
+        let (release_id, _) = releases::create(db, app_id, &config(port)).await.unwrap();
+        releases::mark_ready(db, release_id, 10).await.unwrap();
+        activate_release(db, app_id, release_id).await.unwrap();
+        (user_id, agent_id, app_id)
+    }
+
+    fn report(app_id: Uuid, generation: i64, status: AppStatus) -> AppReport {
+        AppReport {
+            app_id,
+            generation,
+            status,
+            pid: Some(4242),
+            restarts: 0,
+            health: None,
+            message: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn deploying_asks_the_agent_to_run_the_release() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        let app = get(&db, app_id, user_id).await.unwrap();
+        assert_eq!(app.desired, DesiredState::Running);
+        assert_eq!(app.status, AppStatus::PENDING);
+        assert_eq!(app.release, Some(1));
+        assert_eq!(app.port, Some(3000));
+        assert_eq!(app.server.as_deref(), Some("vps"));
+
+        let specs = specs_for_agent(&db, agent_id).await.unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].app_id, app_id);
+        assert_eq!(specs[0].generation, 1);
+        assert_eq!(specs[0].config.command, "node server.js");
+        assert_eq!(specs[0].config.env["KEY"], "value");
+    }
+
+    #[tokio::test]
+    async fn apps_are_invisible_to_other_users() {
+        let db = connect_in_memory().await;
+        let (alice, _, app_id) = deployed(&db, "alice", "web", 3000).await;
+        let bob = users::create(&db, "bob", "hash", false).await.unwrap();
+
+        assert!(matches!(
+            get(&db, app_id, bob).await,
+            Err(Error::RowNotFound)
+        ));
+        assert!(list(&db, bob).await.unwrap().is_empty());
+        assert_eq!(
+            set_desired(&db, app_id, bob, DesiredState::Stopped)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(delete(&db, app_id, bob).await.unwrap(), 0);
+
+        assert_eq!(
+            get(&db, app_id, alice).await.unwrap().desired,
+            DesiredState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_apply_only_to_the_current_generation_and_owner_agent() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        assert_eq!(
+            apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING))
+                .await
+                .unwrap(),
+            1
+        );
+        let app = get(&db, app_id, user_id).await.unwrap();
+        assert_eq!(app.status, AppStatus::RUNNING);
+        assert_eq!(app.pid, Some(4242));
+
+        // A restart bumps the generation; a late report about the old process is dropped.
+        set_desired(&db, app_id, user_id, DesiredState::Running)
+            .await
+            .unwrap();
+        assert_eq!(
+            apply_report(&db, agent_id, &report(app_id, 1, AppStatus::CRASHED))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            get(&db, app_id, user_id).await.unwrap().status,
+            AppStatus::PENDING
+        );
+
+        // Another agent cannot report on this app.
+        let other = agents::create(&db, "other", "other-hash").await.unwrap();
+        assert_eq!(
+            apply_report(&db, other, &report(app_id, 2, AppStatus::CRASHED))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_keeps_the_spec_so_the_agent_can_stop_the_process() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        set_desired(&db, app_id, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
+        let specs = specs_for_agent(&db, agent_id).await.unwrap();
+        assert_eq!(specs[0].desired, DesiredState::Stopped);
+        assert_eq!(specs[0].generation, 2);
+    }
+
+    #[tokio::test]
+    async fn port_conflicts_are_per_server_and_ignore_stopped_apps() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, first) = deployed(&db, "alice", "web", 3000).await;
+        let (_, _, second) = deployed(&db, "alice", "api", 4000).await;
+
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, second)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("web")
+        );
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, first).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            port_conflict(&db, agent_id, 5000, second).await.unwrap(),
+            None
+        );
+
+        let other_server = agents::create(&db, "other", "other-hash").await.unwrap();
+        assert_eq!(
+            port_conflict(&db, other_server, 3000, second)
+                .await
+                .unwrap(),
+            None
+        );
+
+        set_desired(&db, first, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, second).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_picks_the_previous_release_and_pruning_spares_the_current() {
+        let db = connect_in_memory().await;
+        let (user_id, _, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        assert!(
+            releases::rollback_target(&db, app_id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for _ in 0..3 {
+            let (id, _) = releases::create(&db, app_id, &config(3000)).await.unwrap();
+            releases::mark_ready(&db, id, 10).await.unwrap();
+            activate_release(&db, app_id, id).await.unwrap();
+        }
+        assert_eq!(get(&db, app_id, user_id).await.unwrap().release, Some(4));
+
+        let (target, version) = releases::rollback_target(&db, app_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(version, 3);
+        activate_release(&db, app_id, target).await.unwrap();
+        assert_eq!(get(&db, app_id, user_id).await.unwrap().release, Some(3));
+
+        let (_, version) = releases::rollback_target(&db, app_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(version, 1);
+        assert!(
+            releases::rollback_target(&db, app_id, Some(99))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Keep two: the current release (v3) plus the newest other one (v4).
+        let removed = releases::prune(&db, app_id, 2).await.unwrap();
+        assert_eq!(removed.len(), 2);
+        let left: Vec<i64> = releases::list(&db, app_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(left, vec![4, 3]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_server_orphans_its_apps_without_deleting_them() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        agents::delete(&db, agent_id).await.unwrap();
+        let app = get(&db, app_id, user_id).await.unwrap();
+        assert_eq!(app.server, None);
+        assert!(!app.server_online);
+        assert_eq!(agent_of(&db, app_id, user_id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn domains_are_unique_across_apps_and_reach_the_agent() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, web) = deployed(&db, "alice", "web", 3000).await;
+        let (_, _, api) = deployed(&db, "bob", "api", 4000).await;
+
+        assert!(domains::add(&db, web, "example.com").await.unwrap());
+        assert!(domains::add(&db, web, "www.example.com").await.unwrap());
+        // Taken, whether by the same app or someone else's.
+        assert!(!domains::add(&db, web, "example.com").await.unwrap());
+        assert!(!domains::add(&db, api, "example.com").await.unwrap());
+        assert!(domains::belongs_to(&db, web, "example.com").await.unwrap());
+        assert!(!domains::belongs_to(&db, api, "example.com").await.unwrap());
+
+        let app = get(&db, web, user_id).await.unwrap();
+        assert_eq!(app.domains, vec!["example.com", "www.example.com"]);
+        let specs = specs_for_agent(&db, agent_id).await.unwrap();
+        let spec = specs.iter().find(|s| s.app_id == web).unwrap();
+        assert_eq!(spec.domains, vec!["example.com", "www.example.com"]);
+
+        // Another app cannot remove it; deleting the app frees it.
+        assert_eq!(domains::remove(&db, api, "example.com").await.unwrap(), 0);
+        delete(&db, web, user_id).await.unwrap();
+        assert!(domains::add(&db, api, "example.com").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn secrets_are_stored_sealed_and_changing_one_restarts_a_running_app() {
+        use crate::repo::secrets;
+        use crate::vault::Vault;
+
+        let db = connect_in_memory().await;
+        let vault = Vault::for_tests();
+        let (user_id, _, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        secrets::set(&db, app_id, "API_KEY", &vault.seal("first"))
+            .await
+            .unwrap();
+        secrets::set(&db, app_id, "API_KEY", &vault.seal("second"))
+            .await
+            .unwrap();
+        secrets::set(&db, app_id, "DB_URL", &vault.seal("postgres://x"))
+            .await
+            .unwrap();
+
+        let names: Vec<String> = secrets::list(&db, app_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["API_KEY", "DB_URL"]);
+
+        let sealed = secrets::sealed_for_app(&db, app_id).await.unwrap();
+        assert_eq!(vault.unseal(&sealed[0].1).unwrap(), "second");
+        assert!(!String::from_utf8_lossy(&sealed[1].1).contains("postgres"));
+
+        // Running app: a new generation. Stopped app: left alone.
+        assert_eq!(restart_if_running(&db, app_id).await.unwrap(), 1);
+        assert_eq!(specs_generation(&db, app_id).await, 2);
+        set_desired(&db, app_id, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
+        assert_eq!(restart_if_running(&db, app_id).await.unwrap(), 0);
+
+        assert_eq!(secrets::remove(&db, app_id, "API_KEY").await.unwrap(), 1);
+        assert_eq!(secrets::remove(&db, app_id, "API_KEY").await.unwrap(), 0);
+    }
+
+    async fn specs_generation(db: &Db, app_id: Uuid) -> i64 {
+        let row: (i64,) = sqlx::query_as("SELECT generation FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        row.0
+    }
+
+    /// Deploys and agents write at the same time. With a database on disk
+    /// (several connections), none of them may fail because of the others.
+    #[tokio::test]
+    async fn releases_and_logs_can_be_written_concurrently() {
+        use crate::repo::logs;
+        use shared::LogLine;
+
+        let dir = std::env::temp_dir().join(format!("paasd-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::connect(&dir.join("paas.db")).await.unwrap();
+        let (_, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..15 {
+                    releases::create(&db, app_id, &config(3000)).await.unwrap();
+                }
+            }));
+        }
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                // A line for an unknown app first: it stores nothing, which
+                // is the case that used to start the transaction as a reader.
+                let lines = vec![
+                    LogLine {
+                        app_id: Uuid::new_v4(),
+                        stream: "stdout".to_string(),
+                        message: "ignored".to_string(),
+                    },
+                    LogLine {
+                        app_id,
+                        stream: "stdout".to_string(),
+                        message: "kept".to_string(),
+                    },
+                ];
+                for _ in 0..15 {
+                    assert_eq!(logs::insert_batch(&db, agent_id, &lines).await.unwrap(), 1);
+                    apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING))
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        // 1 from setup plus 8 x 15, each with its own version number.
+        let versions: Vec<i64> = releases::list(&db, app_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions.len(), 121);
+        assert_eq!(versions.iter().max(), Some(&121));
+
+        db.close().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

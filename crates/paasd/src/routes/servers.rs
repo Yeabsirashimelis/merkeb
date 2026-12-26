@@ -1,0 +1,115 @@
+use crate::auth::{AdminUser, AuthUser, generate_agent_key, hash_agent_key};
+use crate::error::{ApiError, ApiResult};
+use crate::repo::agents;
+use crate::state::AppState;
+use actix_web::{HttpResponse, web};
+use serde::Deserialize;
+use shared::{CreateServer, ServerKey};
+
+/// Names are used in commands and file paths, so keep them simple.
+pub fn validate_name(kind: &str, name: &str) -> ApiResult<String> {
+    let name = name.trim().to_string();
+    let valid = !name.is_empty()
+        && name.len() <= 48
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+
+    if valid {
+        Ok(name)
+    } else {
+        Err(ApiError::bad_request(format!(
+            "{kind} name must be 1 to 48 characters: lowercase letters, digits, '-' or '_', starting with a letter or digit"
+        )))
+    }
+}
+
+/// `POST /servers` — register a server and return the key its agent will use.
+pub async fn create_server(
+    state: web::Data<AppState>,
+    _admin: AdminUser,
+    body: web::Json<CreateServer>,
+) -> ApiResult<HttpResponse> {
+    let name = validate_name("Server", &body.name)?;
+    if agents::find_by_name(&state.db, &name).await?.is_some() {
+        return Err(ApiError::conflict(format!("Server '{name}' already exists")));
+    }
+
+    let api_key = generate_agent_key();
+    let id = agents::create(&state.db, &name, &hash_agent_key(&api_key)).await?;
+
+    Ok(HttpResponse::Created().json(ServerKey { id, name, api_key }))
+}
+
+/// `POST /servers/{name}/key` — issue a new key, invalidating the old one.
+pub async fn rotate_key(
+    state: web::Data<AppState>,
+    _admin: AdminUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let name = path.into_inner();
+    let server = agents::find_by_name(&state.db, &name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Server '{name}' not found")))?;
+
+    let api_key = generate_agent_key();
+    agents::set_key(&state.db, server.id, &hash_agent_key(&api_key)).await?;
+
+    Ok(HttpResponse::Ok().json(ServerKey {
+        id: server.id,
+        name: server.name,
+        api_key,
+    }))
+}
+
+/// `GET /servers`
+pub async fn list_servers(state: web::Data<AppState>, _user: AuthUser) -> ApiResult<HttpResponse> {
+    Ok(HttpResponse::Ok().json(agents::list(&state.db).await?))
+}
+
+#[derive(Deserialize)]
+pub struct RemoveQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+/// `DELETE /servers/{name}` — refuses while apps are assigned unless forced.
+pub async fn remove_server(
+    state: web::Data<AppState>,
+    _admin: AdminUser,
+    path: web::Path<String>,
+    query: web::Query<RemoveQuery>,
+) -> ApiResult<HttpResponse> {
+    let name = path.into_inner();
+    let server = agents::find_by_name(&state.db, &name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Server '{name}' not found")))?;
+
+    if server.apps > 0 && !query.force {
+        return Err(ApiError::conflict(format!(
+            "Server '{name}' still has {} app(s). Delete them first, or remove the server with --force.",
+            server.apps
+        )));
+    }
+
+    agents::delete(&state.db, server.id).await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "removed": name })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_restricted() {
+        assert!(validate_name("Server", "vps-1").is_ok());
+        assert!(validate_name("Server", "my_app2").is_ok());
+        assert!(validate_name("Server", "").is_err());
+        assert!(validate_name("Server", "-leading").is_err());
+        assert!(validate_name("Server", "Has Space").is_err());
+        assert!(validate_name("Server", "../etc").is_err());
+        assert!(validate_name("Server", &"a".repeat(49)).is_err());
+    }
+}

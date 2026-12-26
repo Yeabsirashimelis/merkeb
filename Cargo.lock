@@ -1801,14 +1801,15 @@ dependencies = [
  "dotenvy",
  "futures",
  "jsonwebtoken",
- "reqwest",
  "rustls 0.23.37",
  "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
+ "sha2",
  "shared",
  "sqlx",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

@@ -5,16 +5,22 @@ use std::path::{Path, PathBuf};
 
 /// Runtime configuration for `paasd`, read from the environment.
 ///
-/// | Variable        | Default            | Meaning                                  |
-/// |-----------------|--------------------|------------------------------------------|
-/// | `PAAS_BIND`     | `127.0.0.1:8080`   | Address the API listens on               |
-/// | `PAAS_DATA_DIR` | `~/.oxide-paas`    | Database, secrets and release artifacts  |
-/// | `JWT_SECRET`    | generated on disk  | Signing key for login tokens             |
+/// | Variable                 | Default           | Meaning                                    |
+/// |--------------------------|-------------------|--------------------------------------------|
+/// | `PAAS_BIND`              | `127.0.0.1:8080`  | Address the API listens on                 |
+/// | `PAAS_DATA_DIR`          | `~/.oxide-paas`   | Database, secrets and release archives     |
+/// | `JWT_SECRET`             | generated on disk | Signing key for login tokens               |
+/// | `PAAS_OPEN_REGISTRATION` | `false`           | Let anyone register, not just the first user |
+/// | `PAAS_MAX_UPLOAD_MB`     | `512`             | Largest release archive accepted           |
+/// | `PAAS_KEEP_RELEASES`     | `10`              | Release archives kept per app              |
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
     pub data_dir: PathBuf,
     pub jwt_secret: String,
+    pub open_registration: bool,
+    pub max_upload_bytes: u64,
+    pub keep_releases: i64,
 }
 
 impl Config {
@@ -38,6 +44,9 @@ impl Config {
             bind,
             data_dir,
             jwt_secret,
+            open_registration: env_flag("PAAS_OPEN_REGISTRATION"),
+            max_upload_bytes: env_number("PAAS_MAX_UPLOAD_MB", 512) * 1024 * 1024,
+            keep_releases: env_number("PAAS_KEEP_RELEASES", 10).max(2) as i64,
         })
     }
 
@@ -46,8 +55,22 @@ impl Config {
     }
 }
 
+fn env_flag(name: &str) -> bool {
+    matches!(
+        env::var(name).unwrap_or_default().to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_number(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// Read a secret from `path`, creating a random one on first use. There is no
-/// built-in default: every installation signs tokens with its own key.
+/// built-in default: every installation gets its own key.
 pub fn load_or_create_secret(path: &Path) -> io::Result<String> {
     if let Ok(existing) = fs::read_to_string(path) {
         let existing = existing.trim().to_string();

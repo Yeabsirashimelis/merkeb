@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 /// Environment variables that belong to the agent and must not leak into apps.
-const AGENT_ONLY_ENV: &[&str] = &["PAAS_AGENT_KEY", "PAAS_SERVER", "PAAS_AGENT_DATA"];
+const AGENT_ONLY_ENV: &[&str] = &["MERKEB_AGENT_KEY", "MERKEB_SERVER", "MERKEB_AGENT_DATA"];
 
 /// A running command and its process tree. Dropping it kills the tree, so a
 /// cancelled build or a panicking supervisor never leaves orphans behind.
@@ -252,18 +252,18 @@ mod tests {
     /// A directory that belongs to one test alone, so it is safe to delete.
     #[cfg(unix)]
     fn own_dir() -> std::path::PathBuf {
-        let dir = temp_dir().join(format!("paas-agent-process-{}", uuid::Uuid::new_v4()));
+        let dir = temp_dir().join(format!("merkeb-agent-process-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[tokio::test]
     async fn runs_through_the_shell_with_extra_env() {
-        let env = BTreeMap::from([("PAAS_TEST_VALUE".to_string(), "hello world".to_string())]);
+        let env = BTreeMap::from([("MERKEB_TEST_VALUE".to_string(), "hello world".to_string())]);
         #[cfg(unix)]
-        let command = "echo \"$PAAS_TEST_VALUE\" && echo second";
+        let command = "echo \"$MERKEB_TEST_VALUE\" && echo second";
         #[cfg(windows)]
-        let command = "echo %PAAS_TEST_VALUE% && echo second";
+        let command = "echo %MERKEB_TEST_VALUE% && echo second";
 
         let mut tree = ProcessTree::spawn(command, &temp_dir(), &env).unwrap();
         let mut stdout = tree.take_stdout().unwrap();

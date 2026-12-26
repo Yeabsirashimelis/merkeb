@@ -1,0 +1,147 @@
+mod auth;
+mod config;
+mod db;
+mod error;
+mod repo;
+mod routes;
+mod state;
+mod tls;
+mod vault;
+
+use crate::config::Config;
+use crate::state::AppState;
+use crate::tls::TlsMode;
+use actix_web::{App, HttpServer, web};
+use std::time::Duration;
+
+/// An agent is considered offline after this long without contact. Agents
+/// check in at least every 30 seconds.
+const AGENT_TIMEOUT_SECS: i64 = 90;
+
+const HELP: &str = "\
+merkebd, the merkeb control server
+
+Usage: merkebd [--version] [--help]
+
+merkebd takes its settings from environment variables (or a .env file in the
+working directory):
+
+  MERKEB_BIND               address to listen on (default 127.0.0.1:8080)
+  MERKEB_DATA_DIR           database, releases and keys (default ~/.merkebd)
+  MERKEB_TLS                off, auto (self-signed certificate) or on
+  MERKEB_TLS_HOSTS          names and addresses for the auto certificate
+  TLS_CERT_PATH             certificate file for MERKEB_TLS=on
+  TLS_KEY_PATH              private key file for MERKEB_TLS=on
+  JWT_SECRET                signing key for login tokens (generated when unset)
+  MERKEB_MASTER_KEY         64 hex characters that encrypt secrets (generated when unset)
+  MERKEB_OPEN_REGISTRATION  let anyone register an account
+  MERKEB_MAX_UPLOAD_MB      largest release archive (default 512)
+  MERKEB_KEEP_RELEASES      releases kept per app (default 10)
+";
+
+/// merkebd has no options beyond these; anything else is a mistake worth
+/// reporting instead of silently starting a server.
+fn handle_arguments() {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version" | "-V") => {
+            println!("merkebd {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Some("--help" | "-h") => {
+            print!("{HELP}");
+            std::process::exit(0);
+        }
+        Some(other) => {
+            eprintln!("error: unexpected argument '{other}'. Run merkebd --help.");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    handle_arguments();
+    dotenvy::dotenv().ok();
+    // One TLS backend for the whole process, chosen explicitly.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let config = Config::from_env().expect("Failed to load configuration");
+    auth::init_jwt_secret(config.jwt_secret.clone());
+
+    let db = db::connect(&config.database_path())
+        .await
+        .expect("Failed to open the database");
+    println!("Data directory: {}", config.data_dir.display());
+
+    // Nothing has been heard from any agent yet in this process.
+    if let Err(e) = repo::agents::mark_stale_offline(&db, AGENT_TIMEOUT_SECS).await {
+        eprintln!("Startup: could not refresh server status: {e}");
+    }
+    repo::logs::cleanup(&db).await;
+
+    let cleanup_db = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            repo::logs::cleanup(&cleanup_db).await;
+        }
+    });
+
+    let health_db = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            match repo::agents::mark_stale_offline(&health_db, AGENT_TIMEOUT_SECS).await {
+                Ok(count) if count > 0 => println!("Marked {count} server(s) offline"),
+                Ok(_) => {}
+                Err(e) => eprintln!("Server health check failed: {e}"),
+            }
+        }
+    });
+
+    let tls = TlsMode::from_env()
+        .and_then(|mode| {
+            let server_config = mode.server_config(&config.data_dir)?;
+            if matches!(mode, TlsMode::Auto { .. }) {
+                println!(
+                    "Certificate for clients: {}",
+                    tls::self_signed_cert_path(&config.data_dir).display()
+                );
+            }
+            Ok(server_config)
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("error: TLS configuration: {e}");
+            std::process::exit(2);
+        });
+    let vault = vault::Vault::open(&config.data_dir).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    let bind = config.bind.clone();
+    let state = web::Data::new(AppState::new(db, config, vault));
+
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(state.clone())
+            .app_data(web::JsonConfig::default().limit(8 * 1024 * 1024))
+            .configure(routes::configure)
+    })
+    // Agents hold spec requests open; do not cut them off on shutdown for long.
+    .shutdown_timeout(5);
+
+    match tls {
+        Some(tls_server_config) => {
+            println!("merkebd is listening on https://{bind}");
+            server
+                .bind_rustls_0_23(bind.as_str(), tls_server_config)?
+                .run()
+                .await
+        }
+        None => {
+            println!("merkebd is listening on http://{bind}");
+            server.bind(bind.as_str())?.run().await
+        }
+    }
+}

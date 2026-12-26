@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Installs, reconfigures or upgrades oxide-paas on a Linux server with systemd.
+# Installs, reconfigures or upgrades merkeb on a Linux server with systemd.
 #
-# `paas setup`, `paas server add` and `paas server upgrade` send this script
+# `merkeb setup`, `merkeb server add` and `merkeb server upgrade` send this script
 # over SSH with the settings below placed in front of it. It can also be run
 # by hand as root:
 #
-#   ROLE=agent SERVER_URL=https://paas.example.com:8443 API_KEY=... \
-#     DOWNLOAD_URL=https://.../oxide-paas-linux-x86_64.tar.gz bash server-install.sh
+#   ROLE=agent SERVER_URL=https://merkeb.example.com:8443 API_KEY=... \
+#     DOWNLOAD_URL=https://.../merkeb-linux-x86_64.tar.gz bash server-install.sh
 #
 # Running it again is safe: it replaces binaries and configuration in place.
 set -euo pipefail
@@ -15,16 +15,16 @@ ROLE="${ROLE:-}"                  # control | agent | upgrade
 BIN_DIR="${BIN_DIR:-}"            # directory holding already uploaded binaries, or
 DOWNLOAD_URL="${DOWNLOAD_URL:-}"  # archive to download them from
 PUBLIC_HOST="${PUBLIC_HOST:-}"    # control: name or address clients connect to
-API_PORT="${API_PORT:-8443}"      # control: port paasd listens on
-SERVER_URL="${SERVER_URL:-}"      # agent: where paasd is
-API_KEY="${API_KEY:-}"            # agent: key from `paas server create`
-CA_CERT="${CA_CERT:-}"            # agent: certificate of paasd, when self-signed
+API_PORT="${API_PORT:-8443}"      # control: port merkebd listens on
+SERVER_URL="${SERVER_URL:-}"      # agent: where merkebd is
+API_KEY="${API_KEY:-}"            # agent: key from `merkeb server create`
+CA_CERT="${CA_CERT:-}"            # agent: certificate of merkebd, when self-signed
 WITH_PROXY="${WITH_PROXY:-yes}"   # agent: install Caddy so apps can have domains
 
 PREFIX=/usr/local/bin
-ETC=/etc/oxide-paas
-DATA=/var/lib/oxide-paas
-RUN_USER=oxide-paas
+ETC=/etc/merkeb
+DATA=/var/lib/merkeb
+RUN_USER=merkeb
 CADDY_DIR="$ETC/caddy"
 
 say() { echo "==> $*"; }
@@ -42,7 +42,7 @@ install_binaries() {
     if [ -n "$BIN_DIR" ]; then
         src="$BIN_DIR"
     elif [ -n "$DOWNLOAD_URL" ]; then
-        command -v curl >/dev/null || fail "curl is needed to download oxide-paas"
+        command -v curl >/dev/null || fail "curl is needed to download merkeb"
         say "Downloading $DOWNLOAD_URL"
         curl -fsSL --retry 3 "$DOWNLOAD_URL" -o "$work/release.tar.gz" \
             || fail "could not download $DOWNLOAD_URL"
@@ -63,7 +63,7 @@ install_binaries() {
     rm -rf "$work"
     # Only ever delete the upload directory the CLI created.
     case "$BIN_DIR" in
-        /tmp/oxide-paas-*) rm -rf "$BIN_DIR" ;;
+        /tmp/merkeb-*) rm -rf "$BIN_DIR" ;;
     esac
 }
 
@@ -91,29 +91,29 @@ wait_for_port() {
 install_control() {
     [ -n "$PUBLIC_HOST" ] || fail "PUBLIC_HOST is required for the control server"
     ensure_user
-    install_binaries paasd
+    install_binaries merkebd
 
-    cat > "$ETC/paasd.env" <<EOF
-# Written by the oxide-paas installer.
-PAAS_BIND=0.0.0.0:$API_PORT
-PAAS_DATA_DIR=$DATA/server
-PAAS_TLS=auto
-PAAS_TLS_HOSTS=$PUBLIC_HOST
+    cat > "$ETC/merkebd.env" <<EOF
+# Written by the merkeb installer.
+MERKEB_BIND=0.0.0.0:$API_PORT
+MERKEB_DATA_DIR=$DATA/server
+MERKEB_TLS=auto
+MERKEB_TLS_HOSTS=$PUBLIC_HOST
 EOF
-    chown "root:$RUN_USER" "$ETC/paasd.env"
-    chmod 640 "$ETC/paasd.env"
+    chown "root:$RUN_USER" "$ETC/merkebd.env"
+    chmod 640 "$ETC/merkebd.env"
 
-    cat > /etc/systemd/system/oxide-paasd.service <<EOF
+    cat > /etc/systemd/system/merkebd.service <<EOF
 [Unit]
-Description=oxide-paas control server
+Description=merkeb control server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=$RUN_USER
 WorkingDirectory=$DATA
-EnvironmentFile=$ETC/paasd.env
-ExecStart=$PREFIX/paasd
+EnvironmentFile=$ETC/merkebd.env
+ExecStart=$PREFIX/merkebd
 Restart=always
 RestartSec=2
 
@@ -122,18 +122,18 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --quiet oxide-paasd
-    systemctl restart oxide-paasd
+    systemctl enable --quiet merkebd
+    systemctl restart merkebd
     if ! wait_for_port "$API_PORT"; then
-        journalctl -u oxide-paasd -n 20 --no-pager >&2 || true
-        fail "paasd did not start"
+        journalctl -u merkebd -n 20 --no-pager >&2 || true
+        fail "merkebd did not start"
     fi
-    say "paasd is running on port $API_PORT"
+    say "merkebd is running on port $API_PORT"
 
     # The client pins this certificate, so hand it back.
-    echo "-----OXIDE-PAAS-CERTIFICATE-----"
+    echo "-----MERKEB-CERTIFICATE-----"
     cat "$DATA/server/tls/server.crt"
-    echo "-----OXIDE-PAAS-CERTIFICATE-END-----"
+    echo "-----MERKEB-CERTIFICATE-END-----"
 }
 
 # Install Caddy and make it load the site files the agent writes.
@@ -164,7 +164,7 @@ setup_proxy() {
     # Keep whatever the server already serves and add our sites to it.
     local import_line="import $CADDY_DIR/*.caddy"
     if ! grep -qF "$import_line" /etc/caddy/Caddyfile 2>/dev/null; then
-        printf '\n# Sites of apps deployed with oxide-paas.\n%s\n' "$import_line" >> /etc/caddy/Caddyfile
+        printf '\n# Sites of apps deployed with merkeb.\n%s\n' "$import_line" >> /etc/caddy/Caddyfile
     fi
 
     systemctl enable --quiet caddy 2>/dev/null || true
@@ -176,7 +176,7 @@ install_agent() {
     [ -n "$SERVER_URL" ] || fail "SERVER_URL is required for the agent"
     [ -n "$API_KEY" ] || fail "API_KEY is required for the agent"
     ensure_user
-    install_binaries paas-agent
+    install_binaries merkeb-agent
 
     local proxy_lines=""
     if [ "$WITH_PROXY" = "yes" ] && setup_proxy; then
@@ -191,7 +191,7 @@ install_agent() {
     fi
 
     cat > "$ETC/agent.toml" <<EOF
-# Written by the oxide-paas installer.
+# Written by the merkeb installer.
 server = "$SERVER_URL"
 api_key = "$API_KEY"
 data_dir = "$DATA/agent"
@@ -203,10 +203,10 @@ EOF
 
     # KillMode=mixed: the agent gets SIGTERM and stops its apps gracefully;
     # anything still alive after the timeout is killed.
-    cat > /etc/systemd/system/oxide-paas-agent.service <<EOF
+    cat > /etc/systemd/system/merkeb-agent.service <<EOF
 [Unit]
-Description=oxide-paas agent (runs deployed apps)
-After=network-online.target oxide-paasd.service
+Description=merkeb agent (runs deployed apps)
+After=network-online.target merkebd.service
 Wants=network-online.target
 
 [Service]
@@ -214,7 +214,7 @@ User=$RUN_USER
 WorkingDirectory=$DATA
 Environment=HOME=$DATA
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=$PREFIX/paas-agent --config $ETC/agent.toml
+ExecStart=$PREFIX/merkeb-agent --config $ETC/agent.toml
 Restart=always
 RestartSec=2
 KillMode=mixed
@@ -225,11 +225,11 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --quiet oxide-paas-agent
-    systemctl restart oxide-paas-agent
+    systemctl enable --quiet merkeb-agent
+    systemctl restart merkeb-agent
     sleep 1
-    if ! systemctl is-active --quiet oxide-paas-agent; then
-        journalctl -u oxide-paas-agent -n 20 --no-pager >&2 || true
+    if ! systemctl is-active --quiet merkeb-agent; then
+        journalctl -u merkeb-agent -n 20 --no-pager >&2 || true
         fail "the agent did not start"
     fi
     say "The agent is running"
@@ -238,28 +238,28 @@ EOF
 # Replace the binaries of whatever is installed here and restart it.
 upgrade() {
     local found=0
-    if [ -f /etc/systemd/system/oxide-paasd.service ]; then
+    if [ -f /etc/systemd/system/merkebd.service ]; then
         found=1
-        if [ -f /etc/systemd/system/oxide-paas-agent.service ]; then
+        if [ -f /etc/systemd/system/merkeb-agent.service ]; then
             # Both live here: install both before the upload directory is removed.
-            install_binaries paasd paas-agent
-            systemctl restart oxide-paasd
-            wait_for_port "$(sed -n 's/^PAAS_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/paasd.env")" || fail "paasd did not come back"
-            systemctl restart oxide-paas-agent
-            say "Upgraded paasd and the agent"
+            install_binaries merkebd merkeb-agent
+            systemctl restart merkebd
+            wait_for_port "$(sed -n 's/^MERKEB_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/merkebd.env")" || fail "merkebd did not come back"
+            systemctl restart merkeb-agent
+            say "Upgraded merkebd and the agent"
             return
         fi
-        install_binaries paasd
-        systemctl restart oxide-paasd
-        say "Upgraded paasd"
+        install_binaries merkebd
+        systemctl restart merkebd
+        say "Upgraded merkebd"
     fi
-    if [ -f /etc/systemd/system/oxide-paas-agent.service ]; then
+    if [ -f /etc/systemd/system/merkeb-agent.service ]; then
         found=1
-        install_binaries paas-agent
-        systemctl restart oxide-paas-agent
+        install_binaries merkeb-agent
+        systemctl restart merkeb-agent
         say "Upgraded the agent"
     fi
-    [ "$found" = "1" ] || fail "oxide-paas is not installed on this server"
+    [ "$found" = "1" ] || fail "merkeb is not installed on this server"
 }
 
 case "$ROLE" in
@@ -269,4 +269,4 @@ case "$ROLE" in
     *) fail "ROLE must be control, agent or upgrade" ;;
 esac
 
-echo "-----OXIDE-PAAS-DONE-----"
+echo "-----MERKEB-DONE-----"

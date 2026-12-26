@@ -1,7 +1,7 @@
 name: Release
 
 # Pushing a tag like v1.0.0 builds every platform and publishes a GitHub
-# release that the install scripts, `paas upgrade` and `paas setup` download.
+# release that the install scripts, `merkeb upgrade` and `merkeb setup` download.
 on:
   push:
     tags: ["v*"]
@@ -20,7 +20,7 @@ jobs:
       - name: Check that the tag matches the crate version
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for crate in paas paasd agent; do
+          for crate in merkeb merkebd agent; do
             crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "crates/$crate/Cargo.toml" | head -n 1)"
             if [ "$crate_version" != "$version" ]; then
               echo "::error::crates/$crate is version $crate_version but the tag is $GITHUB_REF_NAME"
@@ -67,18 +67,18 @@ jobs:
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p paas -p paasd -p paas-agent
+        run: cargo build --release --locked --target ${{ matrix.target }} -p merkeb -p merkebd -p merkeb-agent
       - name: Package and upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          asset="oxide-paas-${{ matrix.name }}.tar.gz"
+          asset="merkeb-${{ matrix.name }}.tar.gz"
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            tar -czf "$asset" paas.exe paasd.exe paas-agent.exe
+            tar -czf "$asset" merkeb.exe merkebd.exe merkeb-agent.exe
           else
-            tar -czf "$asset" paas paasd paas-agent
+            tar -czf "$asset" merkeb merkebd merkeb-agent
           fi
           if command -v sha256sum >/dev/null; then
             sha256sum "$asset" > "$asset.sha256"

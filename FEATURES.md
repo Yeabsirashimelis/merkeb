@@ -1,16 +1,16 @@
 # Feature status
 
-What oxide-paas does today, and what is planned next. The README explains how
+What merkeb does today, and what is planned next. The README explains how
 to use the features listed as done.
 
 ## Done
 
 ### Deploying
-- [x] `paas deploy` packs the project, uploads it, builds it and starts it
+- [x] `merkeb deploy` packs the project, uploads it, builds it and starts it
 - [x] `build` step run on the server before the first start of a release
-- [x] `paas init` detects Node.js, Python, Go and Rust projects
-- [x] `.gitignore` and `.paasignore` respected when packing
-- [x] Releases kept on the server; `paas releases`, `paas rollback [version]`
+- [x] `merkeb init` detects Node.js, Python, Go and Rust projects
+- [x] `.gitignore` and `.merkebignore` respected when packing
+- [x] Releases kept on the server; `merkeb releases`, `merkeb rollback [version]`
 - [x] Port conflicts between apps on the same server are refused
 
 ### Running
@@ -18,23 +18,23 @@ to use the features listed as done.
       crashes in a row, reset the count after a stable run
 - [x] Apps come back after the agent or the server restarts
 - [x] Graceful stop on Linux and macOS: SIGTERM, then SIGKILL after `stop_timeout`
-- [x] HTTP health checks (`health_path`), shown in `paas status`, with restart
+- [x] HTTP health checks (`health_path`), shown in `merkeb status`, with restart
       after 3 failures in a row
 - [x] `start`, `stop`, `restart`, `delete`
-- [x] Logs stored on the server; `paas logs`, `paas logs -f`
+- [x] Logs stored on the server; `merkeb logs`, `merkeb logs -f`
 
 ### Configuration
-- [x] Environment variables in `paas.toml` (`paas env`)
-- [x] Encrypted secrets stored on the server (`paas secret`)
+- [x] Environment variables in `merkeb.toml` (`merkeb env`)
+- [x] Encrypted secrets stored on the server (`merkeb secret`)
 
 ### Reaching apps
-- [x] Custom domains (`paas domain`)
+- [x] Custom domains (`merkeb domain`)
 - [x] Automatic HTTPS through Caddy, managed by the agent
 
 ### Servers
-- [x] `paas setup user@host`: one-command install of the first server
-- [x] `paas server add name user@host`: add more servers
-- [x] `paas server upgrade user@host`
+- [x] `merkeb setup user@host`: one-command install of the first server
+- [x] `merkeb server add name user@host`: add more servers
+- [x] `merkeb server upgrade user@host`
 - [x] systemd services, started at boot
 - [x] Agents connect out to the control server; they have no listening port
 
@@ -50,7 +50,7 @@ to use the features listed as done.
 - [x] Install scripts for Linux, macOS and Windows
 - [x] Release builds for Linux (x86_64, aarch64), macOS (x86_64, aarch64) and
       Windows (x86_64)
-- [x] `paas upgrade`, `paas version`
+- [x] `merkeb upgrade`, `merkeb version`
 - [x] CI on Linux, Windows and macOS, with an end-to-end test
 
 ## Planned

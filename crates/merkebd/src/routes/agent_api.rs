@@ -1,0 +1,122 @@
+//! Endpoints called by agents. Every handler takes an [`AgentAuth`], so each
+//! request must carry a valid agent key and can only touch that agent's apps.
+
+use crate::auth::AgentAuth;
+use crate::error::{ApiError, ApiResult};
+use crate::repo::{agents, apps, logs, releases, secrets};
+use crate::state::AppState;
+use actix_web::{HttpResponse, web};
+use serde::Deserialize;
+use shared::{AgentReport, LogLine, SpecResponse};
+use std::time::Duration;
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+/// Longest a spec request is held open waiting for a change.
+const MAX_WAIT_SECS: u64 = 30;
+/// Longest log line stored; longer lines are cut.
+const MAX_LOG_LINE: usize = 8 * 1024;
+
+#[derive(Deserialize)]
+pub struct SpecQuery {
+    revision: Option<u64>,
+    wait: Option<u64>,
+}
+
+/// `GET /agent/spec?revision=N&wait=S` — what this agent should be running.
+///
+/// When the caller already holds the current revision, the request is held
+/// open until something changes or `wait` seconds pass, so agents react to a
+/// deploy at once without polling in a tight loop.
+pub async fn spec(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    query: web::Query<SpecQuery>,
+) -> ApiResult<HttpResponse> {
+    agents::touch(&state.db, agent.id).await?;
+
+    let mut changes = state.subscribe();
+    let current = *changes.borrow_and_update();
+    if query.revision == Some(current) {
+        let wait = query.wait.unwrap_or(25).min(MAX_WAIT_SECS);
+        let _ = tokio::time::timeout(Duration::from_secs(wait), changes.changed()).await;
+    }
+    let revision = *changes.borrow();
+
+    let mut apps = apps::specs_for_agent(&state.db, agent.id).await?;
+    // Secrets join the environment here, and win over merkeb.toml on a clash.
+    for app in &mut apps {
+        for (name, sealed) in secrets::sealed_for_app(&state.db, app.app_id).await? {
+            match state.vault.unseal(&sealed) {
+                Ok(value) => {
+                    app.config.env.insert(name, value);
+                }
+                Err(e) => eprintln!("Secret {name} of app '{}' was skipped: {e}", app.name),
+            }
+        }
+    }
+    Ok(HttpResponse::Ok().json(SpecResponse { revision, apps }))
+}
+
+/// `POST /agent/report` — the agent's view of itself and its apps.
+pub async fn report(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    body: web::Json<AgentReport>,
+) -> ApiResult<HttpResponse> {
+    agents::update_info(&state.db, agent.id, &body).await?;
+
+    let mut applied = 0;
+    for app in &body.apps {
+        applied += apps::apply_report(&state.db, agent.id, app).await?;
+    }
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "applied": applied })))
+}
+
+/// `POST /agent/logs` — a batch of output lines from the agent's apps.
+pub async fn push_logs(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    body: web::Json<Vec<LogLine>>,
+) -> ApiResult<HttpResponse> {
+    let mut lines = body.into_inner();
+    for line in &mut lines {
+        if line.message.len() > MAX_LOG_LINE {
+            let mut cut = MAX_LOG_LINE;
+            while !line.message.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            line.message.truncate(cut);
+            line.message.push_str(" …[truncated]");
+        }
+        if line.stream != "stderr" && line.stream != "system" {
+            line.stream = "stdout".to_string();
+        }
+    }
+
+    let stored = logs::insert_batch(&state.db, agent.id, &lines).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "stored": stored })))
+}
+
+/// `GET /agent/releases/{id}/artifact` — download a release archive. Only the
+/// agent the app is assigned to may fetch it.
+pub async fn download_artifact(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let release_id = path.into_inner();
+    let app_id = releases::app_for_agent(&state.db, release_id, agent.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Release not found"))?;
+
+    let file = tokio::fs::File::open(state.artifact_path(app_id, release_id))
+        .await
+        .map_err(|_| ApiError::not_found("Release archive is no longer stored"))?;
+    let size = file.metadata().await?.len();
+
+    Ok(HttpResponse::Ok()
+        .content_type("application/gzip")
+        .insert_header(("X-Archive-Size", size.to_string()))
+        .streaming(ReaderStream::new(file)))
+}

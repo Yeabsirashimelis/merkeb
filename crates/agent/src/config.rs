@@ -4,25 +4,25 @@ use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 
-/// Runs on each server: fetches what should run there from paasd, builds and
+/// Runs on each server: fetches what should run there from merkebd, builds and
 /// supervises the apps, and reports their state and output back.
 #[derive(Parser, Debug)]
-#[command(name = "paas-agent", version, about)]
+#[command(name = "merkeb-agent", version, about)]
 pub struct Args {
     /// Path to the config file
-    #[arg(short, long, env = "PAAS_AGENT_CONFIG")]
+    #[arg(short, long, env = "MERKEB_AGENT_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// URL of the paasd server, e.g. https://paas.example.com:8080
-    #[arg(long, env = "PAAS_SERVER")]
+    /// URL of the merkebd server, e.g. https://merkeb.example.com:8080
+    #[arg(long, env = "MERKEB_SERVER")]
     pub server: Option<String>,
 
-    /// API key issued by `paas server add` or `paas server create`
-    #[arg(long, env = "PAAS_AGENT_KEY", hide_env_values = true)]
+    /// API key issued by `merkeb server add` or `merkeb server create`
+    #[arg(long, env = "MERKEB_AGENT_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
 
     /// Directory for downloaded releases
-    #[arg(long, env = "PAAS_AGENT_DATA")]
+    #[arg(long, env = "MERKEB_AGENT_DATA")]
     pub data_dir: Option<PathBuf>,
 
     /// PEM certificate to trust when the server uses a private certificate
@@ -35,11 +35,11 @@ pub struct Args {
 
     /// Directory Caddy imports site files from. Setting it makes the agent
     /// route app domains through Caddy.
-    #[arg(long, env = "PAAS_CADDY_DIR")]
+    #[arg(long, env = "MERKEB_CADDY_DIR")]
     pub caddy_dir: Option<PathBuf>,
 
     /// Command that makes Caddy reload its configuration
-    #[arg(long, env = "PAAS_CADDY_RELOAD")]
+    #[arg(long, env = "MERKEB_CADDY_RELOAD")]
     pub caddy_reload: Option<String>,
 }
 
@@ -70,7 +70,7 @@ pub struct AgentConfig {
 fn default_config_paths() -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::from("agent.toml")];
     if cfg!(unix) {
-        paths.push(PathBuf::from("/etc/oxide-paas/agent.toml"));
+        paths.push(PathBuf::from("/etc/merkeb/agent.toml"));
     }
     paths
 }
@@ -114,7 +114,7 @@ pub fn load(args: Args) -> Result<AgentConfig> {
 
     let data_dir = args.data_dir.or(file.data_dir).unwrap_or_else(|| {
         dirs::home_dir()
-            .map(|home| home.join(".oxide-paas-agent"))
+            .map(|home| home.join(".merkeb-agent"))
             .unwrap_or_else(|| PathBuf::from("agent-data"))
     });
 

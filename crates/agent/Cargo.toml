@@ -1,10 +1,10 @@
 [package]
-name = "paas-agent"
-version = "1.0.0"
+name = "merkeb-agent"
+version = "1.1.0"
 edition = "2024"
 
 [[bin]]
-name = "paas-agent"
+name = "merkeb-agent"
 path = "src/main.rs"
 
 [dependencies]

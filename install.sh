@@ -1,15 +1,15 @@
 #!/bin/sh
-# Installs the `paas` command on Linux or macOS.
+# Installs the `merkeb` command on Linux or macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Yeabsirashimelis/oxide-paas/master/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Yeabsirashimelis/merkeb/master/install.sh | sh
 #
 # Settings (environment variables):
-#   PAAS_INSTALL_DIR   where to put the program (default: /usr/local/bin when
+#   MERKEB_INSTALL_DIR   where to put the program (default: /usr/local/bin when
 #                      writable, otherwise ~/.local/bin)
-#   PAAS_RELEASES_URL  download from a mirror of the GitHub releases
+#   MERKEB_RELEASES_URL  download from a mirror of the GitHub releases
 set -eu
 
-BASE="${PAAS_RELEASES_URL:-https://github.com/Yeabsirashimelis/oxide-paas/releases}"
+BASE="${MERKEB_RELEASES_URL:-https://github.com/Yeabsirashimelis/merkeb/releases}"
 BASE="${BASE%/}"
 
 fail() {
@@ -27,10 +27,10 @@ case "$(uname -m)" in
     aarch64 | arm64) arch=aarch64 ;;
     *) fail "no build for processor type $(uname -m)" ;;
 esac
-asset="oxide-paas-$os-$arch.tar.gz"
+asset="merkeb-$os-$arch.tar.gz"
 
-if [ -n "${PAAS_INSTALL_DIR:-}" ]; then
-    dir="$PAAS_INSTALL_DIR"
+if [ -n "${MERKEB_INSTALL_DIR:-}" ]; then
+    dir="$MERKEB_INSTALL_DIR"
 elif [ -w /usr/local/bin ]; then
     dir=/usr/local/bin
 else
@@ -48,12 +48,12 @@ echo "Downloading $asset"
 curl -fsSL --retry 3 "$BASE/latest/download/$asset" -o "$tmp/$asset" \
     || fail "could not download $BASE/latest/download/$asset"
 tar -xzf "$tmp/$asset" -C "$tmp"
-[ -f "$tmp/paas" ] || fail "the downloaded archive does not contain paas"
+[ -f "$tmp/merkeb" ] || fail "the downloaded archive does not contain merkeb"
 
-chmod 755 "$tmp/paas"
-mv -f "$tmp/paas" "$dir/paas" || fail "cannot write to $dir"
+chmod 755 "$tmp/merkeb"
+mv -f "$tmp/merkeb" "$dir/merkeb" || fail "cannot write to $dir"
 
-echo "Installed $("$dir/paas" --version) to $dir/paas"
+echo "Installed $("$dir/merkeb" --version) to $dir/merkeb"
 case ":$PATH:" in
     *":$dir:"*) ;;
     *)
@@ -63,4 +63,4 @@ case ":$PATH:" in
         ;;
 esac
 echo
-echo "Next: paas setup root@your-server   (installs oxide-paas on your server)"
+echo "Next: merkeb setup root@your-server   (installs merkeb on your server)"

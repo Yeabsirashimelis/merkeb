@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Written into a release directory once it is unpacked and built.
-const READY_MARKER: &str = ".paas-ready";
+const READY_MARKER: &str = ".merkeb-ready";
 /// Old release directories kept per app besides the current one.
 const KEEP_OLD_RELEASES: usize = 2;
 
@@ -189,7 +189,7 @@ mod tests {
     use std::io::Write;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("paas-agent-test-{name}-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("merkeb-agent-test-{name}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

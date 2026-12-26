@@ -5,18 +5,22 @@ mod commands;
 mod config;
 mod output;
 mod pack;
+mod releases;
+mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
     Commands, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, logs, secret_cmd, server_cmd, user_cmd,
+    app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
+    server_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
 async fn run(command: Commands) -> anyhow::Result<()> {
     match command {
+        Commands::Setup(args) => install_cmd::setup(args).await,
         Commands::Register(args) => auth_cmd::register(args).await,
         Commands::Login(args) => auth_cmd::login(args).await,
         Commands::Logout => auth_cmd::logout(),
@@ -53,6 +57,13 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             DomainAction::Remove { domain } => domain_cmd::remove(domain).await,
         },
         Commands::Server { action } => match action {
+            ServerAction::Add {
+                name,
+                install,
+                server_url,
+                reinstall,
+            } => install_cmd::add_server(name, install, server_url, reinstall).await,
+            ServerAction::Upgrade(install) => install_cmd::upgrade_server(install).await,
             ServerAction::Create { name } => server_cmd::create(name).await,
             ServerAction::List => server_cmd::list().await,
             ServerAction::Remove { name, force } => server_cmd::remove(name, force).await,

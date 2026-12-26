@@ -27,8 +27,51 @@ pub struct LoginArgs {
     pub insecure: bool,
 }
 
+/// How to reach a server over SSH, and where its programs come from.
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// SSH destination, e.g. root@203.0.113.10
+    #[arg(value_name = "USER@HOST")]
+    pub target: String,
+    /// SSH port, when it is not 22
+    #[arg(long)]
+    pub ssh_port: Option<u16>,
+    /// SSH private key file
+    #[arg(short, long, value_name = "FILE")]
+    pub identity: Option<std::path::PathBuf>,
+    /// Upload Linux builds from this directory instead of downloading the release
+    #[arg(long, value_name = "DIR")]
+    pub from: Option<std::path::PathBuf>,
+    /// Do not install Caddy (apps will have no domains or HTTPS)
+    #[arg(long)]
+    pub no_proxy: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    #[command(flatten)]
+    pub install: InstallArgs,
+    /// Name for this first server
+    #[arg(long, default_value = "main")]
+    pub name: String,
+    /// Address the CLI and other servers use to reach it. Defaults to the SSH host.
+    #[arg(long)]
+    pub address: Option<String>,
+    /// Port for the control server
+    #[arg(long, default_value_t = 8443)]
+    pub api_port: u16,
+    /// Administrator username. Prompted for when omitted.
+    #[arg(short, long)]
+    pub username: Option<String>,
+    /// Administrator password. Prompted for when omitted.
+    #[arg(short, long, env = "PAAS_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Install oxide-paas on your first server over SSH and log in to it
+    Setup(SetupArgs),
     /// Create the first (administrator) account on a server
     Register(LoginArgs),
     /// Log in to a server
@@ -151,7 +194,22 @@ pub enum DomainAction {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerAction {
-    /// Register a server and print the key for its agent
+    /// Install the agent on another Linux server over SSH and connect it
+    Add {
+        /// Name for the server
+        name: String,
+        #[command(flatten)]
+        install: InstallArgs,
+        /// Address the new server uses to reach the control server
+        #[arg(long)]
+        server_url: Option<String>,
+        /// The server exists already: install again with a new key
+        #[arg(long)]
+        reinstall: bool,
+    },
+    /// Upgrade the oxide-paas programs on a server to this CLI's version
+    Upgrade(InstallArgs),
+    /// Register a server by hand and print the key for its agent
     Create {
         /// Name for the server
         name: String,

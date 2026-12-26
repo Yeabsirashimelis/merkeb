@@ -185,7 +185,9 @@ pub fn print_apps(apps: &[AppInfo]) {
 pub fn print_servers(servers: &[ServerInfo]) {
     if servers.is_empty() {
         info("No servers yet.");
-        hint("Add one with `paas server add <name> --host <address> --user <ssh user>`.");
+        hint(
+            "Set one up with `paas setup user@host`, or add another with `paas server add <name> user@host`.",
+        );
         return;
     }
 
@@ -196,14 +198,16 @@ pub fn print_servers(servers: &[ServerInfo]) {
         .unwrap_or(4)
         .max(4);
     println!(
-        "  {} {} {} {} {}",
+        "  {} {} {} {} {} {} {}",
         bold(&pad("NAME", name_width)),
         bold(&pad("STATUS", 8)),
         bold(&pad("APPS", 5)),
+        bold(&pad("DOMAINS", 8)),
+        bold(&pad("VERSION", 8)),
         bold(&pad("SYSTEM", 16)),
         bold("HOSTNAME")
     );
-    rule(name_width + 50);
+    rule(name_width + 68);
     for server in servers {
         let status = pad(server.status.as_str(), 8);
         let status = match server.status {
@@ -215,10 +219,20 @@ pub fn print_servers(servers: &[ServerInfo]) {
             (Some(os), Some(arch)) => format!("{os}/{arch}"),
             _ => "-".to_string(),
         };
+        // Domains need the reverse proxy that the installer sets up.
+        let domains = if server.os.is_none() {
+            "-"
+        } else if server.proxy {
+            "yes"
+        } else {
+            "no"
+        };
         println!(
-            "  {} {status} {} {} {}",
+            "  {} {status} {} {} {} {} {}",
             pad(&server.name, name_width),
             pad(&server.apps.to_string(), 5),
+            pad(domains, 8),
+            pad(server.version.as_deref().unwrap_or("-"), 8),
             pad(&system, 16),
             server.hostname.as_deref().unwrap_or("-"),
         );

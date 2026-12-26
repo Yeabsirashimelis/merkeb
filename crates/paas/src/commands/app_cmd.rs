@@ -3,7 +3,7 @@ use crate::commands::deploy::{print_running, wait_until_running};
 use crate::config;
 use crate::output;
 use anyhow::{Result, bail};
-use shared::{AppInfo, AppStatus, LogEntry};
+use shared::{AppInfo, AppStatus, LogEntry, ReleaseInfo, RollbackRequest};
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -127,5 +127,40 @@ pub async fn delete(yes: bool) -> Result<()> {
 
     output::success(&format!("{} deleted.", config.name));
     output::hint("paas.toml is kept, so `paas deploy` creates it again.");
+    Ok(())
+}
+
+pub async fn releases() -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let app_id = config::load_config()?.require_id()?;
+
+    let releases: Vec<ReleaseInfo> = client.get(&format!("/apps/{app_id}/releases")).await?;
+    output::print_releases(&releases);
+    Ok(())
+}
+
+pub async fn rollback(version: Option<i64>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let app_id = config::load_config()?.require_id()?;
+    let after = newest_log(&client, app_id).await;
+
+    let app: AppInfo = client
+        .post(
+            &format!("/apps/{app_id}/rollback"),
+            &RollbackRequest { version },
+        )
+        .await?;
+    match app.release {
+        Some(release) => output::info(&format!("Rolling back to release v{release}…")),
+        None => output::info("Rolling back…"),
+    }
+
+    let app = wait_until_running(&client, app_id, after).await?;
+    if app.status == AppStatus::RUNNING {
+        print_running(&app);
+        output::hint(
+            "paas.toml was not changed. The next `paas deploy` uploads this directory again.",
+        );
+    }
     Ok(())
 }

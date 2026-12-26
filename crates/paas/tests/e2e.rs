@@ -308,6 +308,26 @@ fn deploy_lifecycle_through_the_cli() {
         Some("goodbye from the app")
     );
 
+    // ── Releases and rollback ───────────────────────────────────────────────
+    let releases = platform.ok(&app_dir, &["releases"]);
+    assert!(
+        releases.contains("* v2") && releases.contains("  v1"),
+        "{releases}"
+    );
+
+    platform.ok(&app_dir, &["rollback"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("hello from the app")
+    );
+    let out = platform.paas(&app_dir, &["rollback"]);
+    assert!(!out.status.success(), "there is nothing before v1");
+    platform.ok(&app_dir, &["rollback", "2"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
     // ── Crash recovery ──────────────────────────────────────────────────────
     http_get(app_port, "/crash");
     wait_for(

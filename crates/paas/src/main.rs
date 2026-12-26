@@ -26,6 +26,8 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Start => app_cmd::start().await,
         Commands::Stop => app_cmd::stop().await,
         Commands::Restart => app_cmd::restart().await,
+        Commands::Releases => app_cmd::releases().await,
+        Commands::Rollback { version } => app_cmd::rollback(version).await,
         Commands::Delete { yes } => app_cmd::delete(yes).await,
 
         Commands::Env { action } => match action {

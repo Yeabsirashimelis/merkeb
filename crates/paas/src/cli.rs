@@ -68,6 +68,13 @@ pub enum Commands {
     Stop,
     /// Restart the app without uploading new code
     Restart,
+    /// List the releases kept on the server
+    Releases,
+    /// Go back to an earlier release without uploading anything
+    Rollback {
+        /// Release number to go back to, e.g. 3. Defaults to the previous one.
+        version: Option<i64>,
+    },
     /// Stop the app and delete it from the server
     Delete {
         /// Do not ask for confirmation

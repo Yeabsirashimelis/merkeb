@@ -1,7 +1,7 @@
 //! Terminal output helpers. Colours are plain ANSI codes and are dropped when
 //! output is not a terminal or `NO_COLOR` is set, so piped output stays clean.
 
-use shared::{AppInfo, AppStatus, LogEntry, ServerInfo};
+use shared::{AppInfo, AppStatus, LogEntry, ReleaseInfo, ServerInfo};
 use std::io::IsTerminal;
 use std::sync::OnceLock;
 
@@ -251,4 +251,36 @@ pub fn print_env_table(env: &std::collections::BTreeMap<String, String>) {
         println!("  {} = {value}", cyan(&bold(key)));
     }
     rule(40);
+}
+
+pub fn print_releases(releases: &[ReleaseInfo]) {
+    if releases.is_empty() {
+        info("No releases yet. Run `paas deploy`.");
+        return;
+    }
+    println!(
+        "  {:<9} {:<18} {:>9}  COMMAND",
+        "RELEASE", "CREATED", "SIZE"
+    );
+    rule(60);
+    for release in releases {
+        let marker = if release.current { "*" } else { " " };
+        let state = if release.ready {
+            ""
+        } else {
+            "  (upload incomplete)"
+        };
+        println!(
+            "{marker} {:<9} {:<18} {:>6} KB  {}{state}",
+            format!("v{}", release.version),
+            release
+                .created_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M"),
+            release.size / 1024,
+            release.command,
+        );
+    }
+    rule(60);
+    println!("  * is the release that is running");
 }

@@ -137,6 +137,25 @@ impl ApiClient {
             .context("Unexpected response from the server")
     }
 
+    pub async fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
+        let response = self
+            .send(self.request(Method::PUT, path).json(body))
+            .await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
+    /// DELETE that returns a JSON document.
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self.send(self.request(Method::DELETE, path)).await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
     pub async fn delete(&self, path: &str) -> Result<()> {
         self.send(self.request(Method::DELETE, path)).await?;
         Ok(())

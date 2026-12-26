@@ -7,8 +7,12 @@ mod output;
 mod pack;
 
 use crate::api::ApiFailure;
-use crate::cli::{Commands, EnvAction, ServerAction, UserAction, parse_cli};
-use crate::commands::{app_cmd, auth_cmd, deploy, env_cmd, init, logs, server_cmd, user_cmd};
+use crate::cli::{
+    Commands, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
+};
+use crate::commands::{
+    app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, logs, secret_cmd, server_cmd, user_cmd,
+};
 use reqwest::StatusCode;
 
 async fn run(command: Commands) -> anyhow::Result<()> {
@@ -34,6 +38,19 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             EnvAction::Set { key_value } => env_cmd::env_set(key_value),
             EnvAction::List => env_cmd::env_list(),
             EnvAction::Remove { key } => env_cmd::env_remove(key),
+        },
+        Commands::Secret { action } => match action {
+            SecretAction::Set {
+                assignment,
+                no_restart,
+            } => secret_cmd::set(assignment, no_restart).await,
+            SecretAction::List => secret_cmd::list().await,
+            SecretAction::Remove { name, no_restart } => secret_cmd::remove(name, no_restart).await,
+        },
+        Commands::Domain { action } => match action {
+            DomainAction::Add { domain } => domain_cmd::add(domain).await,
+            DomainAction::List => domain_cmd::list().await,
+            DomainAction::Remove { domain } => domain_cmd::remove(domain).await,
         },
         Commands::Server { action } => match action {
             ServerAction::Create { name } => server_cmd::create(name).await,

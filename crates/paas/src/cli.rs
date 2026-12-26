@@ -87,6 +87,16 @@ pub enum Commands {
         #[command(subcommand)]
         action: EnvAction,
     },
+    /// Manage secrets: encrypted variables kept on the server, not in paas.toml
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Manage the domains that reach this app over HTTPS
+    Domain {
+        #[command(subcommand)]
+        action: DomainAction,
+    },
     /// Manage the servers apps run on
     Server {
         #[command(subcommand)]
@@ -107,6 +117,36 @@ pub enum EnvAction {
     List,
     /// Remove a variable
     Remove { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretAction {
+    /// Set a secret: paas secret set NAME=VALUE, or NAME alone to be prompted
+    Set {
+        assignment: String,
+        /// Do not restart the app now
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// List secret names (values are never shown)
+    List,
+    /// Remove a secret
+    Remove {
+        name: String,
+        /// Do not restart the app now
+        #[arg(long)]
+        no_restart: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DomainAction {
+    /// Attach a domain: paas domain add app.example.com
+    Add { domain: String },
+    /// List the app's domains
+    List,
+    /// Detach a domain
+    Remove { domain: String },
 }
 
 #[derive(Debug, Subcommand)]

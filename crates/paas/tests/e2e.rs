@@ -340,6 +340,44 @@ fn deploy_lifecycle_through_the_cli() {
         },
     );
 
+    // ── Secrets override paas.toml and never come back out ──────────────────
+    platform.ok(&app_dir, &["secret", "set", "GREETING=classified"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("classified from the app")
+    );
+    let listed = platform.ok(&app_dir, &["secret", "list"]);
+    assert!(
+        listed.contains("GREETING") && !listed.contains("classified"),
+        "{listed}"
+    );
+    assert!(
+        !fs::read_to_string(app_dir.join("paas.toml"))
+            .unwrap()
+            .contains("classified")
+    );
+    platform.ok(&app_dir, &["secret", "remove", "GREETING"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
+    // ── Domains ─────────────────────────────────────────────────────────────
+    platform.ok(&app_dir, &["domain", "add", "Web.Example.Test"]);
+    assert!(
+        platform
+            .ok(&app_dir, &["status"])
+            .contains("https://web.example.test")
+    );
+    let out = platform.paas(&app_dir, &["domain", "add", "not a domain"]);
+    assert!(!out.status.success());
+    platform.ok(&app_dir, &["domain", "remove", "web.example.test"]);
+    assert!(
+        !platform
+            .ok(&app_dir, &["status"])
+            .contains("web.example.test")
+    );
+
     // ── Stop, start, restart ────────────────────────────────────────────────
     platform.ok(&app_dir, &["stop"]);
     assert_eq!(

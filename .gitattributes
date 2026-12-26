@@ -1,0 +1,4 @@
+# Keep line endings identical on every platform. Shell scripts and systemd
+# units must use LF or they fail on the servers they are copied to.
+* text=auto eol=lf
+*.ps1 text eol=crlf

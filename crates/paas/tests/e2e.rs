@@ -1,0 +1,387 @@
+//! End-to-end test: a real `paasd`, a real `paas-agent` and the real `paas`
+//! binary, driven the way a user would drive them, deploying a small Node app.
+//!
+//! The test is skipped when Node.js is not installed.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const SERVER_JS: &str = r#"
+const http = require("http");
+const port = process.env.PORT;
+http.createServer((req, res) => {
+  if (req.url === "/crash") { res.end("bye"); setTimeout(() => process.exit(1), 20); return; }
+  res.end((process.env.GREETING || "hello") + " from the app");
+}).listen(port, () => console.log("listening on " + port));
+process.on("SIGTERM", () => process.exit(0));
+"#;
+
+fn exe(name: &str) -> PathBuf {
+    // All workspace binaries land next to the CLI binary.
+    let dir = Path::new(env!("CARGO_BIN_EXE_paas")).parent().unwrap();
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Build the server and agent if `cargo test` has not produced them yet.
+fn ensure_binaries() {
+    if exe("paasd").exists() && exe("paas-agent").exists() {
+        return;
+    }
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "-p", "paasd", "-p", "paas-agent"])
+        .status()
+        .expect("run cargo build");
+    assert!(status.success(), "building paasd and paas-agent failed");
+}
+
+fn node_available() -> bool {
+    Command::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Minimal HTTP GET. Returns the body, or None when nothing answers.
+fn http_get(port: u16, path: &str) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+}
+
+fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+struct Platform {
+    root: PathBuf,
+    api_port: u16,
+    paasd: Child,
+    agent: Option<Child>,
+}
+
+impl Platform {
+    fn start() -> Self {
+        let root = std::env::temp_dir().join(format!("paas-e2e-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("server")).unwrap();
+        let api_port = free_port();
+
+        let paasd = Command::new(exe("paasd"))
+            .current_dir(&root)
+            .env("PAAS_DATA_DIR", root.join("server"))
+            .env("PAAS_BIND", format!("127.0.0.1:{api_port}"))
+            .env_remove("JWT_SECRET")
+            .env_remove("TLS_ENABLED")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start paasd");
+
+        let platform = Self {
+            root,
+            api_port,
+            paasd,
+            agent: None,
+        };
+        wait_for("paasd to listen", Duration::from_secs(30), || {
+            http_get(platform.api_port, "/health")
+        });
+        platform
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.api_port)
+    }
+
+    /// Run the CLI as the user whose login lives in `home`, inside `dir`.
+    fn paas_as(&self, home: &str, dir: &Path, args: &[&str]) -> Output {
+        Command::new(exe("paas"))
+            .args(args)
+            .current_dir(dir)
+            .env("PAAS_HOME", self.root.join(home))
+            .env("NO_COLOR", "1")
+            .env_remove("PAAS_SERVER")
+            .env_remove("PAAS_PASSWORD")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run paas")
+    }
+
+    fn paas(&self, dir: &Path, args: &[&str]) -> Output {
+        self.paas_as("home", dir, args)
+    }
+
+    /// Run the CLI and require it to succeed. Returns stdout.
+    fn ok(&self, dir: &Path, args: &[&str]) -> String {
+        let output = self.paas(dir, args);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            output.status.success(),
+            "`paas {}` failed\nstdout: {stdout}\nstderr: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+
+    fn start_agent(&mut self, api_key: &str) {
+        let agent = Command::new(exe("paas-agent"))
+            .current_dir(&self.root)
+            .args(["--server", &self.url(), "--api-key", api_key])
+            .arg("--data-dir")
+            .arg(self.root.join("agent"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start paas-agent");
+        self.agent = Some(agent);
+    }
+
+    fn project(&self, name: &str, port: u16) -> PathBuf {
+        let dir = self.root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("server.js"), SERVER_JS).unwrap();
+        fs::write(
+            dir.join("paas.toml"),
+            format!("name = \"{name}\"\ncommand = \"node server.js\"\nport = {port}\n"),
+        )
+        .unwrap();
+        dir
+    }
+}
+
+/// Ask a process to exit cleanly where the platform allows it, so the agent
+/// can stop its apps, then make sure it is gone.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        if let Some(agent) = &mut self.agent {
+            stop(agent);
+        }
+        stop(&mut self.paasd);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn deploy_lifecycle_through_the_cli() {
+    if !node_available() {
+        eprintln!("skipping: Node.js is not installed");
+        return;
+    }
+    ensure_binaries();
+
+    let mut platform = Platform::start();
+    let root = platform.root.clone();
+    let url = platform.url();
+    let app_port = free_port();
+
+    // ── Accounts ────────────────────────────────────────────────────────────
+    let out = platform.paas(&root, &["status"]);
+    assert!(!out.status.success(), "commands must fail before login");
+
+    let out = platform.ok(
+        &root,
+        &[
+            "register",
+            "-u",
+            "admin",
+            "-p",
+            "admin-pass-1",
+            "--server",
+            &url,
+        ],
+    );
+    assert!(out.contains("administrator"), "{out}");
+
+    let out = platform.paas_as(
+        "stranger",
+        &root,
+        &[
+            "register",
+            "-u",
+            "eve",
+            "-p",
+            "eve-password",
+            "--server",
+            &url,
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "registration must close after the first account"
+    );
+
+    // ── A server and its agent ──────────────────────────────────────────────
+    let app_dir = platform.project("web", app_port);
+    let out = platform.paas(&app_dir, &["deploy"]);
+    assert!(
+        !out.status.success(),
+        "deploying without a server must fail"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No servers yet"));
+
+    let out = platform.ok(&root, &["server", "create", "box"]);
+    let api_key = out
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("API key: "))
+        .expect("server create prints the key")
+        .to_string();
+    platform.start_agent(&api_key);
+
+    wait_for("the server to come online", Duration::from_secs(30), || {
+        platform
+            .ok(&root, &["server", "list"])
+            .contains("ONLINE")
+            .then_some(())
+    });
+
+    // ── First deploy ────────────────────────────────────────────────────────
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("is running (release v1)"), "{out}");
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("hello from the app")
+    );
+
+    let status = platform.ok(&app_dir, &["status"]);
+    assert!(status.contains("RUNNING"), "{status}");
+    assert!(status.contains("box"), "{status}");
+    assert!(
+        fs::read_to_string(app_dir.join("paas.toml"))
+            .unwrap()
+            .contains("id = ")
+    );
+
+    let logs = platform.ok(&app_dir, &["logs"]);
+    assert!(logs.contains(&format!("listening on {app_port}")), "{logs}");
+
+    // ── A new release with a changed variable ───────────────────────────────
+    platform.ok(&app_dir, &["env", "set", "GREETING=goodbye"]);
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("release v2"), "{out}");
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
+    // ── Crash recovery ──────────────────────────────────────────────────────
+    http_get(app_port, "/crash");
+    wait_for(
+        "the app to be restarted after a crash",
+        Duration::from_secs(30),
+        || {
+            let up = http_get(app_port, "/").is_some();
+            let counted = platform.ok(&app_dir, &["status"]).contains("Restarts   1");
+            (up && counted).then_some(())
+        },
+    );
+
+    // ── Stop, start, restart ────────────────────────────────────────────────
+    platform.ok(&app_dir, &["stop"]);
+    assert_eq!(
+        http_get(app_port, "/"),
+        None,
+        "a stopped app must not answer"
+    );
+
+    platform.ok(&app_dir, &["start"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
+    platform.ok(&app_dir, &["restart"]);
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
+    // ── Another app cannot take the same port on the same server ────────────
+    let clash_dir = platform.project("clash", app_port);
+    let out = platform.paas(&clash_dir, &["deploy"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already used by 'web'"));
+
+    // ── A second user sees and controls nothing of the first ────────────────
+    platform.ok(&root, &["user", "add", "-u", "bob", "-p", "bob-password-1"]);
+    let out = platform.paas_as(
+        "bob",
+        &root,
+        &[
+            "login",
+            "-u",
+            "bob",
+            "-p",
+            "bob-password-1",
+            "--server",
+            &url,
+        ],
+    );
+    assert!(out.status.success());
+    let out = platform.paas_as("bob", &root, &["apps"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("web"));
+    for command in [&["status"][..], &["stop"], &["logs"], &["delete", "--yes"]] {
+        let out = platform.paas_as("bob", &app_dir, command);
+        assert!(
+            !out.status.success(),
+            "bob must not be able to run {command:?}"
+        );
+    }
+    let out = platform.paas_as("bob", &root, &["server", "create", "evil"]);
+    assert!(!out.status.success(), "only administrators may add servers");
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+
+    // ── Delete ──────────────────────────────────────────────────────────────
+    platform.ok(&app_dir, &["delete", "--yes"]);
+    wait_for("the deleted app to stop", Duration::from_secs(30), || {
+        http_get(app_port, "/").is_none().then_some(())
+    });
+    assert!(!platform.ok(&root, &["apps"]).contains("web"));
+}

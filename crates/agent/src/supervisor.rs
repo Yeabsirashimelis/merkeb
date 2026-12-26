@@ -7,6 +7,7 @@ use shared::{AppReport, AppSpec, AppStatus, DesiredState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
@@ -19,6 +20,10 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default time between SIGTERM and SIGKILL.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time between health checks of a running app.
+pub const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
+/// Failed health checks in a row before the app is restarted.
+const HEALTH_FAILURES: u32 = 3;
 
 /// What an app's supervisor should converge on.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +69,7 @@ pub struct Context {
     pub releases: Releases,
     pub logs: LogSink,
     pub reports: Arc<Reports>,
+    pub health_interval: Duration,
 }
 
 impl Context {
@@ -75,16 +81,70 @@ impl Context {
         restarts: u32,
         message: impl Into<Option<String>>,
     ) {
+        self.report_health(spec, status, pid, restarts, None, message);
+    }
+
+    fn report_health(
+        &self,
+        spec: &AppSpec,
+        status: AppStatus,
+        pid: Option<u32>,
+        restarts: u32,
+        health: Option<&str>,
+        message: impl Into<Option<String>>,
+    ) {
         self.reports.set(AppReport {
             app_id: spec.app_id,
             generation: spec.generation,
             status,
             pid: pid.map(i64::from),
             restarts: i64::from(restarts),
-            health: None,
+            health: health.map(str::to_string),
             message: message.into(),
         });
     }
+}
+
+/// How one run of the process ended.
+enum Exit {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    /// Still running, but not answering its health check.
+    Unhealthy(String),
+}
+
+/// `GET path` on the app's port. Healthy means any 2xx answer within 5 seconds.
+async fn http_healthy(port: i64, path: &str) -> bool {
+    let check = async {
+        let mut stream = None;
+        for host in ["127.0.0.1", "::1"] {
+            if let Ok(connected) = TcpStream::connect((host, port as u16)).await {
+                stream = Some(connected);
+                break;
+            }
+        }
+        let mut stream = stream?;
+        let request =
+            format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+
+        // Only the status line matters: "HTTP/1.1 200 OK".
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 64];
+        while head.len() < 32 && !head.contains(&b'\n') {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let line = String::from_utf8_lossy(&head);
+        let code: u16 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some((200..300).contains(&code))
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), check).await,
+        Ok(Some(true))
+    )
 }
 
 /// Seconds to wait before restart number `consecutive` (1, 2, 4, … capped at 30).
@@ -208,50 +268,99 @@ async fn run_generation(
         );
 
         let started = Instant::now();
+        let port = spec.config.port;
+        let health_path = spec.config.health_path.as_deref();
         let mut ready = false;
+        let mut failures: u32 = 0;
+        let mut last_check = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
 
         let exit = loop {
             tokio::select! {
-                status = tree.wait() => break status,
+                status = tree.wait() => break Exit::Exited(status),
                 _ = target.changed() => {
                     ctx.logs.system(spec.app_id, "Stopping");
                     tree.stop(stop_timeout).await;
                     return Next::TargetChanged;
                 }
-                _ = tick.tick(), if !ready => {
-                    if port_open(spec.config.port).await {
-                        ready = true;
-                        ctx.logs.system(spec.app_id, format!("Listening on port {}", spec.config.port));
-                        ctx.report(spec, AppStatus::RUNNING, Some(pid), restarts, None);
-                    } else if started.elapsed() > READY_TIMEOUT {
-                        ready = true;
-                        let note = format!("running, but nothing is listening on port {}", spec.config.port);
-                        ctx.logs.system(spec.app_id, note.clone());
-                        ctx.report(spec, AppStatus::RUNNING, Some(pid), restarts, note);
+                _ = tick.tick(), if !ready || health_path.is_some() => {
+                    if !ready {
+                        let listening = port_open(port).await;
+                        let passing = listening && match health_path {
+                            Some(path) => http_healthy(port, path).await,
+                            None => true,
+                        };
+                        if passing {
+                            ready = true;
+                            last_check = Instant::now();
+                            ctx.logs.system(spec.app_id, match health_path {
+                                Some(path) => format!("Listening on port {port}, health check {path} passed"),
+                                None => format!("Listening on port {port}"),
+                            });
+                            ctx.report_health(spec, AppStatus::RUNNING, Some(pid), restarts, health_path.map(|_| "healthy"), None);
+                        } else if started.elapsed() > READY_TIMEOUT {
+                            match health_path {
+                                Some(path) if listening => break Exit::Unhealthy(format!("health check {path} never passed")),
+                                Some(_) => break Exit::Unhealthy(format!("nothing is listening on port {port}")),
+                                None => {
+                                    ready = true;
+                                    let note = format!("running, but nothing is listening on port {port}");
+                                    ctx.logs.system(spec.app_id, note.clone());
+                                    ctx.report(spec, AppStatus::RUNNING, Some(pid), restarts, note);
+                                }
+                            }
+                        }
+                    } else if let Some(path) = health_path
+                        && last_check.elapsed() >= ctx.health_interval
+                    {
+                        last_check = Instant::now();
+                        if http_healthy(port, path).await {
+                            if failures > 0 {
+                                ctx.logs.system(spec.app_id, "Health check is passing again");
+                                ctx.report_health(spec, AppStatus::RUNNING, Some(pid), restarts, Some("healthy"), None);
+                            }
+                            failures = 0;
+                        } else {
+                            failures += 1;
+                            let note = format!("health check {path} failed ({failures}/{HEALTH_FAILURES})");
+                            ctx.logs.system(spec.app_id, format!("Warning: {note}"));
+                            if failures >= HEALTH_FAILURES {
+                                break Exit::Unhealthy(format!("failed {failures} health checks in a row"));
+                            }
+                            ctx.report_health(spec, AppStatus::RUNNING, Some(pid), restarts, Some("unhealthy"), note);
+                        }
                     }
                 }
             }
         };
 
-        // The process ended on its own.
-        let outcome = match &exit {
-            Ok(status) => describe_exit(status),
-            Err(e) => format!("wait failed: {e}"),
+        let (verb, outcome) = match exit {
+            Exit::Exited(Ok(status)) if status.success() => {
+                drop(tree);
+                ctx.logs.system(spec.app_id, "Process exited normally");
+                ctx.report(
+                    spec,
+                    AppStatus::STOPPED,
+                    None,
+                    restarts,
+                    "exited normally".to_string(),
+                );
+                return Next::Settled;
+            }
+            Exit::Exited(Ok(status)) => {
+                drop(tree);
+                ("crashed", describe_exit(&status))
+            }
+            Exit::Exited(Err(e)) => {
+                drop(tree);
+                ("crashed", format!("wait failed: {e}"))
+            }
+            Exit::Unhealthy(reason) => {
+                // The process is alive but not serving: stop it before restarting.
+                tree.stop(stop_timeout).await;
+                ("unhealthy", reason)
+            }
         };
-        drop(tree);
-
-        if matches!(&exit, Ok(status) if status.success()) {
-            ctx.logs.system(spec.app_id, "Process exited normally");
-            ctx.report(
-                spec,
-                AppStatus::STOPPED,
-                None,
-                restarts,
-                "exited normally".to_string(),
-            );
-            return Next::Settled;
-        }
 
         if started.elapsed() >= STABLE_AFTER {
             consecutive = 0;
@@ -267,7 +376,7 @@ async fn run_generation(
 
         restarts += 1;
         let delay = backoff(consecutive);
-        let note = format!("crashed ({outcome}), restarting in {}s", delay.as_secs());
+        let note = format!("{verb} ({outcome}), restarting in {}s", delay.as_secs());
         ctx.logs.system(spec.app_id, format!("Process {note}"));
         ctx.report(spec, AppStatus::PENDING, None, restarts, note);
 
@@ -324,6 +433,7 @@ mod tests {
             releases: Releases::new(root.to_path_buf(), None, logs.clone()),
             logs,
             reports: Arc::new(Reports::default()),
+            health_interval: Duration::from_millis(200),
         });
         (ctx, rx)
     }
@@ -449,6 +559,81 @@ mod tests {
 
         assert!(!dir.exists());
         assert!(ctx.reports.snapshot().is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A tiny HTTP server whose answer to every request is the current status.
+    async fn fake_app(status: Arc<std::sync::atomic::AtomicU16>) -> i64 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let code = status.load(std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0u8; 512];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(format!("HTTP/1.0 {code} X\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await;
+            }
+        });
+        i64::from(port)
+    }
+
+    #[tokio::test]
+    async fn health_check_reads_the_status_code() {
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let port = fake_app(status.clone()).await;
+        assert!(http_healthy(port, "/healthz").await);
+        status.store(204, std::sync::atomic::Ordering::SeqCst);
+        assert!(http_healthy(port, "/healthz").await);
+        status.store(503, std::sync::atomic::Ordering::SeqCst);
+        assert!(!http_healthy(port, "/healthz").await);
+        status.store(302, std::sync::atomic::Ordering::SeqCst);
+        assert!(!http_healthy(port, "/healthz").await);
+        // Nothing listening at all.
+        assert!(!http_healthy(1, "/healthz").await);
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_app_is_reported_then_restarted() {
+        let root = scratch();
+        let (ctx, _logs) = context(&root);
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let mut app = spec(long_running(), 1, DesiredState::Running);
+        app.config.port = fake_app(status.clone()).await;
+        app.config.health_path = Some("/healthz".to_string());
+        prepared_release(&root, app.app_id, app.release_id);
+
+        let (tx, rx) = watch::channel(Target::Spec(Box::new(app.clone())));
+        let task = tokio::spawn(run_app(app.app_id, rx, ctx.clone()));
+
+        let report = wait_for(&ctx.reports, app.app_id, |r| r.status == AppStatus::RUNNING).await;
+        assert_eq!(report.health.as_deref(), Some("healthy"));
+        assert_eq!(report.restarts, 0);
+
+        status.store(500, std::sync::atomic::Ordering::SeqCst);
+        let report = wait_for(&ctx.reports, app.app_id, |r| {
+            r.health.as_deref() == Some("unhealthy")
+        })
+        .await;
+        assert_eq!(report.status, AppStatus::RUNNING);
+
+        let report = wait_for(&ctx.reports, app.app_id, |r| r.restarts == 1).await;
+        assert!(report.message.unwrap().contains("health checks in a row"));
+
+        // Once it answers again the restarted process is healthy.
+        status.store(200, std::sync::atomic::Ordering::SeqCst);
+        let report = wait_for(&ctx.reports, app.app_id, |r| {
+            r.status == AppStatus::RUNNING && r.health.as_deref() == Some("healthy")
+        })
+        .await;
+        assert_eq!(report.restarts, 1);
+
+        tx.send(Target::Shutdown).unwrap();
+        task.await.unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 }

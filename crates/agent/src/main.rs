@@ -137,6 +137,7 @@ async fn run(config: AgentConfig) -> Result<()> {
         releases: Releases::new(config.data_dir.clone(), Some(client.clone()), logs.clone()),
         logs,
         reports: reports.clone(),
+        health_interval: supervisor::HEALTH_INTERVAL,
     });
 
     tokio::spawn(report_loop(client.clone(), reports));

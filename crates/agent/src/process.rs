@@ -173,6 +173,10 @@ impl Drop for ProcessTree {
 /// Describe how a process ended, for log lines and status messages.
 pub fn describe_exit(status: &ExitStatus) -> String {
     match status.code() {
+        // What a shell returns when it cannot find the program to run.
+        Some(code @ (127 | 9009)) => format!(
+            "exit code {code}: a command was not found. Install what the app needs on the server"
+        ),
         Some(code) => format!("exit code {code}"),
         None => "killed by a signal".to_string(),
     }

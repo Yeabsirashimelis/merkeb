@@ -9,7 +9,7 @@ mod tls;
 
 use crate::config::Config;
 use crate::state::AppState;
-use crate::tls::TlsConfig;
+use crate::tls::TlsMode;
 use actix_web::{App, HttpServer, web};
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ const AGENT_TIMEOUT_SECS: i64 = 90;
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     dotenvy::dotenv().ok();
+    // One TLS backend for the whole process, chosen explicitly.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let config = Config::from_env().expect("Failed to load configuration");
     auth::init_jwt_secret(config.jwt_secret.clone());
@@ -55,7 +57,21 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    let tls_config = TlsConfig::from_env().expect("Failed to load TLS configuration");
+    let tls = TlsMode::from_env()
+        .and_then(|mode| {
+            let server_config = mode.server_config(&config.data_dir)?;
+            if matches!(mode, TlsMode::Auto { .. }) {
+                println!(
+                    "Certificate for clients: {}",
+                    tls::self_signed_cert_path(&config.data_dir).display()
+                );
+            }
+            Ok(server_config)
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("error: TLS configuration: {e}");
+            std::process::exit(2);
+        });
     let bind = config.bind.clone();
     let state = web::Data::new(AppState::new(db, config));
 
@@ -68,17 +84,17 @@ async fn main() -> std::io::Result<()> {
     // Agents hold spec requests open; do not cut them off on shutdown for long.
     .shutdown_timeout(5);
 
-    if tls_config.enabled {
-        let tls_server_config = tls_config
-            .server_config
-            .expect("TLS config missing when TLS is enabled");
-        println!("paasd is listening on https://{bind}");
-        server
-            .bind_rustls_0_23(bind.as_str(), tls_server_config)?
-            .run()
-            .await
-    } else {
-        println!("paasd is listening on http://{bind}");
-        server.bind(bind.as_str())?.run().await
+    match tls {
+        Some(tls_server_config) => {
+            println!("paasd is listening on https://{bind}");
+            server
+                .bind_rustls_0_23(bind.as_str(), tls_server_config)?
+                .run()
+                .await
+        }
+        None => {
+            println!("paasd is listening on http://{bind}");
+            server.bind(bind.as_str())?.run().await
+        }
     }
 }

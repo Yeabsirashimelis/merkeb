@@ -2,7 +2,7 @@ use crate::api::{ApiClient, ApiFailure};
 use crate::auth::{self, Credentials, DEFAULT_SERVER, credentials_path, save_credentials};
 use crate::cli::LoginArgs;
 use crate::output;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use shared::AuthResponse;
 
 /// Work out which server to talk to: the flag, then the stored login, then localhost.
@@ -13,15 +13,25 @@ fn target(args: &LoginArgs) -> Result<Credentials> {
         .clone()
         .or_else(|| stored.server.clone())
         .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+    let server = server.trim_end_matches('/').to_string();
     let same_server = stored.server.as_deref() == Some(server.as_str());
 
+    let ca_cert = match &args.ca_cert {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read certificate {}", path.display()))?,
+        ),
+        // A pinned certificate only applies to the server it came from.
+        None if same_server => stored.ca_cert,
+        None => None,
+    };
+
     Ok(Credentials {
-        server: Some(server.trim_end_matches('/').to_string()),
+        server: Some(server),
         token: None,
         username: None,
         accept_invalid_certs: if args.insecure { Some(true) } else { None },
-        // A pinned certificate only applies to the server it came from.
-        ca_cert: if same_server { stored.ca_cert } else { None },
+        ca_cert,
     })
 }
 

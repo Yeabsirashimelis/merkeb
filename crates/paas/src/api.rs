@@ -80,7 +80,18 @@ impl ApiClient {
 
     async fn send(&self, builder: RequestBuilder) -> Result<Response> {
         let response = builder.send().await.map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            let detail = error_chain(&e);
+            if detail.contains("certificate") {
+                anyhow!(
+                    "The server at {} uses a certificate this computer does not trust.\n  Log in again with `--ca-cert <file>` (the server's certificate), or run `paas server add` to fetch it.",
+                    self.base
+                )
+            } else if detail.contains("invalid HTTP version") && self.base.starts_with("http://") {
+                anyhow!(
+                    "The server at {} did not answer in plain HTTP. It probably uses HTTPS: log in with an https:// address.",
+                    self.base
+                )
+            } else if e.is_connect() || e.is_timeout() {
                 anyhow!("Cannot reach the server at {}. Is it running?", self.base)
             } else {
                 anyhow!("Request to {} failed: {e}", self.base)
@@ -150,4 +161,16 @@ impl ApiClient {
 pub fn is_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ApiFailure>()
         .is_some_and(|f| f.status == StatusCode::NOT_FOUND)
+}
+
+/// The error and everything that caused it, as one line.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }

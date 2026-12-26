@@ -19,6 +19,9 @@ pub struct LoginArgs {
     /// Server URL, e.g. https://203.0.113.10:8080
     #[arg(short, long, env = "PAAS_SERVER")]
     pub server: Option<String>,
+    /// Certificate file to trust, for a server with a self-signed certificate
+    #[arg(long, value_name = "FILE")]
+    pub ca_cert: Option<std::path::PathBuf>,
     /// Accept any TLS certificate (testing only)
     #[arg(long)]
     pub insecure: bool,

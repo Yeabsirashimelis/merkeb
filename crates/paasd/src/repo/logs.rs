@@ -26,7 +26,9 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
         return Ok(0);
     }
 
-    let mut tx = db.begin().await?;
+    // Take the write lock up front. A transaction that starts by only
+    // reading cannot become a writer if another connection writes meanwhile.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now();
     let mut stored = 0;
     for line in lines {

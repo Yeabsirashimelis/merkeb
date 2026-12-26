@@ -596,4 +596,68 @@ mod tests {
             .unwrap();
         row.0
     }
+
+    /// Deploys and agents write at the same time. With a database on disk
+    /// (several connections), none of them may fail because of the others.
+    #[tokio::test]
+    async fn releases_and_logs_can_be_written_concurrently() {
+        use crate::repo::logs;
+        use shared::LogLine;
+
+        let dir = std::env::temp_dir().join(format!("paasd-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::connect(&dir.join("paas.db")).await.unwrap();
+        let (_, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..15 {
+                    releases::create(&db, app_id, &config(3000)).await.unwrap();
+                }
+            }));
+        }
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                // A line for an unknown app first: it stores nothing, which
+                // is the case that used to start the transaction as a reader.
+                let lines = vec![
+                    LogLine {
+                        app_id: Uuid::new_v4(),
+                        stream: "stdout".to_string(),
+                        message: "ignored".to_string(),
+                    },
+                    LogLine {
+                        app_id,
+                        stream: "stdout".to_string(),
+                        message: "kept".to_string(),
+                    },
+                ];
+                for _ in 0..15 {
+                    assert_eq!(logs::insert_batch(&db, agent_id, &lines).await.unwrap(), 1);
+                    apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING))
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        // 1 from setup plus 8 x 15, each with its own version number.
+        let versions: Vec<i64> = releases::list(&db, app_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        assert_eq!(versions.len(), 121);
+        assert_eq!(versions.iter().max(), Some(&121));
+
+        db.close().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

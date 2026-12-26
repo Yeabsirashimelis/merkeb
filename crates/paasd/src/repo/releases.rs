@@ -10,20 +10,18 @@ pub async fn create(db: &Db, app_id: Uuid, config: &ReleaseConfig) -> Result<(Uu
     let id = Uuid::new_v4();
     let env = serde_json::to_string(&config.env).unwrap_or_else(|_| "{}".to_string());
 
-    let mut tx = db.begin().await?;
-    let next: (i64,) =
-        sqlx::query_as("SELECT COALESCE(MAX(version), 0) + 1 FROM releases WHERE app_id = $1")
-            .bind(app_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-    sqlx::query(
+    // One statement picks the next version and inserts it. Reading the
+    // version first and inserting afterwards would fail whenever an agent
+    // wrote to the database in between, because SQLite refuses to turn a
+    // read transaction into a write one once the data has moved on.
+    let next: (i64,) = sqlx::query_as(
         "INSERT INTO releases (id, app_id, version, command, build, port, env, health_path, stop_timeout, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES ($1, $2, (SELECT COALESCE(MAX(version), 0) + 1 FROM releases WHERE app_id = $2),
+                 $3, $4, $5, $6, $7, $8, $9)
+         RETURNING version",
     )
     .bind(id)
     .bind(app_id)
-    .bind(next.0)
     .bind(&config.command)
     .bind(&config.build)
     .bind(config.port)
@@ -31,9 +29,8 @@ pub async fn create(db: &Db, app_id: Uuid, config: &ReleaseConfig) -> Result<(Uu
     .bind(&config.health_path)
     .bind(config.stop_timeout)
     .bind(Utc::now())
-    .execute(&mut *tx)
+    .fetch_one(db)
     .await?;
-    tx.commit().await?;
 
     Ok((id, next.0))
 }

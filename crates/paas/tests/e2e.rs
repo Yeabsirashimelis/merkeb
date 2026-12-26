@@ -99,7 +99,8 @@ impl Platform {
             .env_remove("JWT_SECRET")
             .env_remove("TLS_ENABLED")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Kept so a failing run can show what the server complained about.
+            .stderr(fs::File::create(root.join("paasd.log")).unwrap())
             .spawn()
             .expect("start paasd");
 
@@ -137,15 +138,23 @@ impl Platform {
         self.paas_as("home", dir, args)
     }
 
+    /// The last lines the server wrote to its error output.
+    fn server_log(&self) -> String {
+        let log = fs::read_to_string(self.root.join("paasd.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(20)..].join("\n")
+    }
+
     /// Run the CLI and require it to succeed. Returns stdout.
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
         let output = self.paas(dir, args);
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         assert!(
             output.status.success(),
-            "`paas {}` failed\nstdout: {stdout}\nstderr: {}",
+            "`paas {}` failed\nstdout: {stdout}\nstderr: {}\nserver log:\n{}",
             args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr),
+            self.server_log()
         );
         stdout
     }

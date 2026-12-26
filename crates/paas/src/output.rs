@@ -1,125 +1,254 @@
-/// ANSI color/style codes — no external dependencies needed.
-const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const RED: &str = "\x1b[31m";
-const GREEN: &str = "\x1b[32m";
-const YELLOW: &str = "\x1b[33m";
-const BLUE: &str = "\x1b[34m";
-const CYAN: &str = "\x1b[36m";
+//! Terminal output helpers. Colours are plain ANSI codes and are dropped when
+//! output is not a terminal or `NO_COLOR` is set, so piped output stays clean.
 
-// ── Basic message helpers ────────────────────────────────────────────────────
+use shared::{AppInfo, AppStatus, LogEntry, ServerInfo};
+use std::io::IsTerminal;
+use std::sync::OnceLock;
 
-/// ✔ Green success message printed to stdout.
-pub fn success(msg: &str) {
-    println!("{GREEN}{BOLD}✔{RESET} {msg}");
+fn colors_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
 }
 
-/// ✖ Red error message printed to stderr.
-pub fn error(msg: &str) {
-    eprintln!("{RED}{BOLD}✖{RESET} {msg}");
-}
-
-/// → Cyan informational message printed to stdout.
-pub fn info(msg: &str) {
-    println!("{CYAN}→{RESET} {msg}");
-}
-
-/// ⚠ Yellow warning message printed to stdout.
-pub fn warn(msg: &str) {
-    println!("{YELLOW}{BOLD}⚠{RESET}  {msg}");
-}
-
-/// Dimmed hint / tip line printed to stdout.
-pub fn hint(msg: &str) {
-    println!("{DIM}  {msg}{RESET}");
-}
-
-// ── Status badge ─────────────────────────────────────────────────────────────
-
-/// Return a coloured, bold status string suitable for inline use.
-pub fn status_badge(status: &str) -> String {
-    let (color, label) = match status.to_uppercase().as_str() {
-        "RUNNING" => (GREEN, "RUNNING"),
-        "PENDING" => (BLUE, "PENDING"),
-        "STOPPED" => (YELLOW, "STOPPED"),
-        "CRASHED" | "FAILED" => (RED, status),
-        _ => (DIM, status),
-    };
-    format!("{color}{BOLD}{label}{RESET}")
-}
-
-// ── Structured output helpers ─────────────────────────────────────────────────
-
-/// Print a key/value row used inside tables.
-fn kv(key: &str, value: &str) {
-    println!("  {BOLD}{key:<10}{RESET} {value}");
-}
-
-/// Print the full status table shown by `paas status`.
-pub fn print_status_table(
-    name: &str,
-    id: &str,
-    status: &str,
-    pid: Option<i64>,
-    port: i64,
-    command: &str,
-) {
-    println!("{BOLD}Application status{RESET}");
-    println!("{DIM}{}{RESET}", "─".repeat(40));
-    kv("Name", name);
-    kv("ID", id);
-    kv("Status", &status_badge(status));
-    kv("PID", &pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()));
-    kv("Port", &port.to_string());
-    kv("Command", command);
-    println!("{DIM}{}{RESET}", "─".repeat(40));
-}
-
-/// Print a single log line with coloured stream prefix.
-pub fn print_log_line(stream: &str, timestamp: &str, message: &str) {
-    let (color, tag) = if stream == "stderr" {
-        (RED, "[ERR]")
+fn paint(code: &str, text: &str) -> String {
+    if colors_enabled() {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
-        (GREEN, "[OUT]")
-    };
-    println!("{DIM}{timestamp}{RESET} {color}{tag}{RESET} {message}");
+        text.to_string()
+    }
 }
 
-/// Print the env-var table shown by `paas env list`.
-pub fn print_env_table(env: &std::collections::HashMap<String, String>) {
+fn bold(text: &str) -> String {
+    paint("1", text)
+}
+fn dim(text: &str) -> String {
+    paint("2", text)
+}
+fn red(text: &str) -> String {
+    paint("31", text)
+}
+fn green(text: &str) -> String {
+    paint("32", text)
+}
+fn yellow(text: &str) -> String {
+    paint("33", text)
+}
+fn blue(text: &str) -> String {
+    paint("34", text)
+}
+fn cyan(text: &str) -> String {
+    paint("36", text)
+}
+
+/// Pad `text` to `width` columns. Done before colouring so escape codes do
+/// not count towards the width.
+fn pad(text: &str, width: usize) -> String {
+    format!("{text:<width$}")
+}
+
+pub fn success(msg: &str) {
+    println!("{} {msg}", green(&bold("✔")));
+}
+
+pub fn error(msg: &str) {
+    eprintln!("{} {msg}", red(&bold("✖")));
+}
+
+pub fn info(msg: &str) {
+    println!("{} {msg}", cyan("→"));
+}
+
+pub fn warn(msg: &str) {
+    println!("{}  {msg}", yellow(&bold("⚠")));
+}
+
+pub fn hint(msg: &str) {
+    println!("{}", dim(&format!("  {msg}")));
+}
+
+fn rule(width: usize) {
+    println!("{}", dim(&"─".repeat(width)));
+}
+
+fn kv(key: &str, value: &str) {
+    println!("  {} {value}", bold(&pad(key, 10)));
+}
+
+/// A status padded to `width` and coloured by meaning.
+fn status_cell(status: AppStatus, width: usize) -> String {
+    let text = pad(status.as_str(), width);
+    match status {
+        AppStatus::RUNNING => green(&bold(&text)),
+        AppStatus::PENDING => blue(&bold(&text)),
+        AppStatus::STOPPED => yellow(&bold(&text)),
+        AppStatus::CRASHED | AppStatus::FAILED => red(&bold(&text)),
+    }
+}
+
+fn server_label(app: &AppInfo) -> String {
+    match &app.server {
+        Some(name) if app.server_online => name.clone(),
+        Some(name) => format!("{name} {}", red("(offline)")),
+        None => red("none (server was removed)"),
+    }
+}
+
+/// The detail shown by `paas status`.
+pub fn print_app(app: &AppInfo) {
+    println!("{}", bold("Application status"));
+    rule(46);
+    kv("Name", &app.name);
+    kv("ID", &app.id.to_string());
+    kv("Server", &server_label(app));
+
+    let mut status = status_cell(app.status, 0);
+    if !app.server_online {
+        status.push_str(&dim("  (last known)"));
+    }
+    kv("Status", &status);
+    if let Some(message) = &app.message {
+        kv("Detail", message);
+    }
+    if let Some(health) = &app.health {
+        kv("Health", health);
+    }
+    kv(
+        "Release",
+        &app.release
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    kv(
+        "Port",
+        &app.port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    );
+    kv(
+        "PID",
+        &app.pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    );
+    kv("Restarts", &app.restarts.to_string());
+    if let Some(command) = &app.command {
+        kv("Command", command);
+    }
+    for domain in &app.domains {
+        kv("URL", &format!("https://{domain}"));
+    }
+    rule(46);
+}
+
+/// The table shown by `paas apps`.
+pub fn print_apps(apps: &[AppInfo]) {
+    if apps.is_empty() {
+        info("You have no apps yet.");
+        hint("Run `paas init` then `paas deploy` in a project directory.");
+        return;
+    }
+
+    let name_width = apps.iter().map(|a| a.name.len()).max().unwrap_or(4).max(4);
+    println!(
+        "  {} {} {} {} {}",
+        bold(&pad("NAME", name_width)),
+        bold(&pad("STATUS", 8)),
+        bold(&pad("RELEASE", 8)),
+        bold(&pad("PORT", 6)),
+        bold("SERVER")
+    );
+    rule(name_width + 46);
+    for app in apps {
+        println!(
+            "  {} {} {} {} {}",
+            pad(&app.name, name_width),
+            status_cell(app.status, 8),
+            pad(
+                &app.release
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "-".into()),
+                8
+            ),
+            pad(
+                &app.port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                6
+            ),
+            server_label(app),
+        );
+    }
+}
+
+/// The table shown by `paas server list`.
+pub fn print_servers(servers: &[ServerInfo]) {
+    if servers.is_empty() {
+        info("No servers yet.");
+        hint("Add one with `paas server add <name> --host <address> --user <ssh user>`.");
+        return;
+    }
+
+    let name_width = servers
+        .iter()
+        .map(|s| s.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "  {} {} {} {} {}",
+        bold(&pad("NAME", name_width)),
+        bold(&pad("STATUS", 8)),
+        bold(&pad("APPS", 5)),
+        bold(&pad("SYSTEM", 16)),
+        bold("HOSTNAME")
+    );
+    rule(name_width + 50);
+    for server in servers {
+        let status = pad(server.status.as_str(), 8);
+        let status = match server.status {
+            shared::AgentStatus::ONLINE => green(&status),
+            shared::AgentStatus::OFFLINE => yellow(&status),
+            shared::AgentStatus::UNHEALTHY => red(&status),
+        };
+        let system = match (&server.os, &server.arch) {
+            (Some(os), Some(arch)) => format!("{os}/{arch}"),
+            _ => "-".to_string(),
+        };
+        println!(
+            "  {} {status} {} {} {}",
+            pad(&server.name, name_width),
+            pad(&server.apps.to_string(), 5),
+            pad(&system, 16),
+            server.hostname.as_deref().unwrap_or("-"),
+        );
+    }
+}
+
+/// One line of app output, prefixed with its time and origin.
+pub fn print_log(entry: &LogEntry) {
+    let time = entry
+        .created_at
+        .with_timezone(&chrono::Local)
+        .format("%H:%M:%S");
+    let tag = match entry.stream.as_str() {
+        "stderr" => red("err"),
+        "system" => cyan("sys"),
+        _ => green("out"),
+    };
+    println!("{} {tag} {}", dim(&time.to_string()), entry.message);
+}
+
+/// The env-var table shown by `paas env list`.
+pub fn print_env_table(env: &std::collections::BTreeMap<String, String>) {
     if env.is_empty() {
         info("No environment variables set.");
         return;
     }
-    println!("{BOLD}Environment variables{RESET}");
-    println!("{DIM}{}{RESET}", "─".repeat(40));
-
-    // Sort for consistent display
-    let mut pairs: Vec<(&String, &String)> = env.iter().collect();
-    pairs.sort_by_key(|(k, _)| k.as_str());
-
-    for (key, val) in pairs {
-        println!("  {CYAN}{BOLD}{key}{RESET} = {val}");
+    println!("{}", bold("Environment variables"));
+    rule(40);
+    for (key, value) in env {
+        println!("  {} = {value}", cyan(&bold(key)));
     }
-    println!("{DIM}{}{RESET}", "─".repeat(40));
-}
-
-/// Print a "project already deployed" notice with actionable hints.
-pub fn print_already_deployed(id: &str) {
-    warn(&format!("Project already deployed (id: {id})."));
-    hint("To restart it,         use `paas redeploy`");
-    hint("To stop it,            use `paas stop`");
-    hint("To deploy as new app,  remove the `id` line from paas.toml");
-}
-
-/// Print the running app info block after a successful deploy/redeploy.
-pub fn print_running(port: i64, name: &str) {
-    if port > 0 {
-        success(&format!("{name} is running on port {port}"));
-        hint(&format!("Local: http://localhost:{port}"));
-    } else {
-        success(&format!("{name} is running."));
-        hint("Port not yet detected — check `paas logs` for the actual port.");
-    }
+    rule(40);
 }

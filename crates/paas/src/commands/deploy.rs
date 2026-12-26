@@ -1,132 +1,194 @@
-use crate::config::{self, write_app_id};
-use crate::http_client::AuthClient;
+use crate::api::{ApiClient, is_not_found};
+use crate::config::{self, PaasConfig};
 use crate::output;
-use shared::Application;
+use crate::pack;
+use anyhow::{Context, Result, bail};
+use shared::{AppInfo, AppStatus, CreateApp, DesiredState, LogEntry};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Resolve agent name to agent_id by looking up the agent
-async fn resolve_agent_id(client: &AuthClient, agent_name: &str) -> Option<Uuid> {
-    // Try parsing as UUID first
-    if let Ok(uuid) = Uuid::parse_str(agent_name) {
-        return Some(uuid);
-    }
+/// How long `paas deploy` waits for the app to come up. Builds can be slow.
+const WAIT_LIMIT: Duration = Duration::from_secs(20 * 60);
 
-    // Otherwise look up by name
-    let path = format!("/agents/{}", agent_name);
-    if let Ok(res) = client.get(&path).await {
-        if res.status().is_success() {
-            if let Ok(body) = res.json::<serde_json::Value>().await {
-                if let Some(id_str) = body["id"].as_str() {
-                    return Uuid::parse_str(id_str).ok();
+/// Create the app on the server the first time this project is deployed.
+async fn ensure_app(
+    client: &ApiClient,
+    config: &mut PaasConfig,
+    server: Option<String>,
+) -> Result<Uuid> {
+    if let Some(id) = config.id {
+        match client.get::<AppInfo>(&format!("/apps/{id}")).await {
+            Ok(app) => {
+                if let Some(wanted) = &server
+                    && app.server.as_deref() != Some(wanted.as_str())
+                {
+                    bail!(
+                        "This app already runs on '{}'. To move it, run `paas delete` and deploy again with --server {wanted}.",
+                        app.server.as_deref().unwrap_or("no server")
+                    );
                 }
+                return Ok(id);
             }
+            Err(e) if is_not_found(&e) => {
+                output::warn(
+                    "The app recorded in paas.toml no longer exists on the server. Creating it again.",
+                );
+                config.id = None;
+            }
+            Err(e) => return Err(e),
         }
     }
 
-    None
+    let request = CreateApp {
+        name: config.name.clone(),
+        server: server.or_else(|| config.server.clone()),
+    };
+    let app: AppInfo = client.post("/apps", &request).await?;
+
+    config.id = Some(app.id);
+    config.server = app.server.clone();
+    config::save_config(config)
+        .context("The app was created but paas.toml could not be updated")?;
+
+    output::success(&format!(
+        "Created app '{}' on server '{}'",
+        app.name,
+        app.server.as_deref().unwrap_or("?")
+    ));
+    Ok(app.id)
 }
 
-pub async fn deploy_project(agent: Option<String>) -> anyhow::Result<()> {
-    let client = match AuthClient::new() {
-        Ok(c) => c,
-        Err(e) => {
-            output::error(&e.to_string());
-            return Ok(());
-        }
-    };
+/// Id of the newest log line, so only lines from this deploy are shown.
+async fn last_log_id(client: &ApiClient, app_id: Uuid) -> i64 {
+    client
+        .get::<Vec<LogEntry>>(&format!("/apps/{app_id}/logs?limit=1"))
+        .await
+        .ok()
+        .and_then(|logs| logs.last().map(|l| l.id))
+        .unwrap_or(0)
+}
 
-    let app_data = match config::load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            output::error(&e.to_string());
-            return Ok(());
-        }
-    };
+/// Print output as it arrives and return once the app is up or has failed.
+pub async fn wait_until_running(
+    client: &ApiClient,
+    app_id: Uuid,
+    mut after: i64,
+) -> Result<AppInfo> {
+    let started = Instant::now();
 
-    if let Some(existing_id) = app_data.id {
-        output::print_already_deployed(&existing_id.to_string());
+    loop {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        if let Ok(lines) = client
+            .get::<Vec<LogEntry>>(&format!("/apps/{app_id}/logs?after={after}&limit=500"))
+            .await
+        {
+            for line in &lines {
+                output::print_log(line);
+                after = line.id;
+            }
+        }
+
+        let app: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
+
+        if !app.server_online {
+            output::warn(&format!(
+                "Server '{}' is offline. The app will start when it comes back.",
+                app.server.as_deref().unwrap_or("?")
+            ));
+            return Ok(app);
+        }
+
+        match app.status {
+            AppStatus::RUNNING => return Ok(app),
+            AppStatus::FAILED | AppStatus::CRASHED => {
+                bail!(
+                    "The app did not start: {}\n  See the output above, or run `paas logs`.",
+                    app.message.as_deref().unwrap_or("no details")
+                );
+            }
+            AppStatus::STOPPED if app.desired == DesiredState::Running => {
+                bail!(
+                    "The app exited right after starting ({}).\n  A server process should keep running. Check `command` in paas.toml.",
+                    app.message.as_deref().unwrap_or("no details")
+                );
+            }
+            _ => {}
+        }
+
+        if started.elapsed() > WAIT_LIMIT {
+            bail!(
+                "Still not running after {} minutes (last status: {}). The deploy continues on the server; check `paas status`.",
+                WAIT_LIMIT.as_secs() / 60,
+                app.status
+            );
+        }
+    }
+}
+
+pub fn print_running(app: &AppInfo) {
+    output::success(&format!(
+        "{} is running (release v{})",
+        app.name,
+        app.release.unwrap_or(0)
+    ));
+    if let Some(port) = app.port {
+        output::hint(&format!(
+            "Listening on port {port} on server '{}'",
+            app.server.as_deref().unwrap_or("?")
+        ));
+    }
+    for domain in &app.domains {
+        output::hint(&format!("https://{domain}"));
+    }
+}
+
+pub async fn deploy_project(server: Option<String>, no_wait: bool) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let mut config = config::load_config()?;
+    let app_id = ensure_app(&client, &mut config, server).await?;
+
+    output::info(&format!("Packing {}…", config.name));
+    let dir = std::env::current_dir()?;
+    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir))
+        .await
+        .context("packing failed")??;
+    let size_kb = archive.bytes.len() / 1024;
+
+    let release: serde_json::Value = client
+        .post(
+            &format!("/apps/{app_id}/releases"),
+            &config.release_config(),
+        )
+        .await?;
+    let release_id = release["id"]
+        .as_str()
+        .context("The server did not return a release id")?;
+    let version = release["version"].as_i64().unwrap_or(0);
+
+    let after = last_log_id(&client, app_id).await;
+
+    output::info(&format!(
+        "Uploading release v{version} ({} files, {size_kb} KB)…",
+        archive.files
+    ));
+    let _: AppInfo = client
+        .put_bytes(
+            &format!("/apps/{app_id}/releases/{release_id}/artifact"),
+            archive.bytes,
+        )
+        .await?;
+
+    if no_wait {
+        output::success(&format!("Release v{version} uploaded."));
+        output::hint("Check progress with `paas status` or `paas logs -f`.");
         return Ok(());
     }
 
-    // Resolve agent name to ID if specified
-    let agent_id = if let Some(ref agent_name) = agent {
-        if agent_name == "local" {
-            None // Use local agent (agent_id = None)
-        } else {
-            match resolve_agent_id(&client, agent_name).await {
-                Some(id) => {
-                    output::info(&format!("Deploying to agent '{}'", agent_name));
-                    Some(id)
-                }
-                None => {
-                    output::error(&format!("Agent '{}' not found", agent_name));
-                    output::hint("List available agents with `paas agents`");
-                    return Ok(());
-                }
-            }
-        }
-    } else {
-        None // Use local agent by default
-    };
-
-    output::info(&format!(
-        "Deploying {} using `{}`",
-        app_data.name, app_data.command
-    ));
-
-    let current_dir = std::env::current_dir()?.to_string_lossy().to_string();
-    let port = app_data.port_or_default();
-    let name = app_data.name.clone();
-
-    let request_payload = Application {
-        name: app_data.name,
-        command: app_data.command,
-        port,
-        status: shared::AppStatus::PENDING,
-        id: None,
-        working_dir: current_dir,
-        pid: None,
-        env_vars: app_data
-            .env
-            .map(|e| serde_json::to_value(e).unwrap_or(serde_json::json!({}))),
-        agent_id,
-    };
-
-    let res = client.post("/apps", &request_payload).await?;
-
-    if res.status().is_success() {
-        let body: serde_json::Value = res.json().await?;
-        let application_id: Uuid = body["id"].as_str().unwrap_or_default().parse()?;
-
-        output::success("Project deployed successfully.");
-        output::info("Waiting for application to start…");
-        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-
-        let status_path = format!("/apps/{}/status", application_id);
-        if let Ok(status_res) = client.get(&status_path).await {
-            if let Ok(status_body) = status_res.json::<serde_json::Value>().await {
-                let status = status_body["status"].as_str().unwrap_or("UNKNOWN");
-                if status == "STOPPED" || status == "CRASHED" {
-                    output::error("Application failed to start!");
-                    output::hint("Check logs with `paas logs`");
-                    output::hint("App ID not saved to paas.toml since it failed to start.");
-                } else {
-                    write_app_id(application_id)?;
-                    let running_port = status_body["port"].as_i64().unwrap_or(0);
-                    output::print_running(running_port, &name);
-                }
-            }
-        }
-    } else if res.status() == reqwest::StatusCode::CONFLICT {
-        let body = res.text().await.unwrap_or_default();
-        output::error(&format!("Deployment failed: {}", body));
-        output::hint("Change the port in paas.toml and try again.");
-    } else if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        output::error("Authentication failed. Check your API token.");
-        output::hint("Run `paas login --token <your-token>` to authenticate.");
-    } else {
-        output::error(&format!("Deployment failed with status: {}", res.status()));
+    output::info("Waiting for the app to start…");
+    let app = wait_until_running(&client, app_id, after).await?;
+    if app.status == AppStatus::RUNNING {
+        print_running(&app);
     }
-
     Ok(())
 }

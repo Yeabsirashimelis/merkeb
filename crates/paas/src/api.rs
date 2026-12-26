@@ -1,0 +1,153 @@
+use crate::auth::{self, Credentials, DEFAULT_SERVER};
+use anyhow::{Context, Result, anyhow};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use shared::ErrorBody;
+use std::fmt;
+use std::time::Duration;
+
+/// A request the server rejected, with the message it gave.
+#[derive(Debug)]
+pub struct ApiFailure {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
+/// Build an HTTP client that trusts what the stored login says to trust.
+pub fn http_client(creds: &Credentials) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .danger_accept_invalid_certs(creds.accept_invalid_certs.unwrap_or(false));
+
+    if let Some(pem) = &creds.ca_cert {
+        let cert = reqwest::Certificate::from_pem(pem.as_bytes())
+            .context("The stored server certificate is invalid. Log in again.")?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// Client for the paasd API.
+pub struct ApiClient {
+    http: Client,
+    base: String,
+    token: Option<String>,
+}
+
+impl ApiClient {
+    /// A client for the server and account of the stored login.
+    pub fn from_login() -> Result<Self> {
+        let creds = auth::require_login()?;
+        Self::with_credentials(&creds)
+    }
+
+    pub fn with_credentials(creds: &Credentials) -> Result<Self> {
+        Ok(Self {
+            http: http_client(creds)?,
+            base: creds
+                .server
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SERVER.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            token: creds.token.clone(),
+        })
+    }
+
+    pub fn server(&self) -> &str {
+        &self.base
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let builder = self
+            .http
+            .request(method, format!("{}{}", self.base, path))
+            .timeout(Duration::from_secs(30));
+        match &self.token {
+            Some(token) => builder.bearer_auth(token),
+            None => builder,
+        }
+    }
+
+    async fn send(&self, builder: RequestBuilder) -> Result<Response> {
+        let response = builder.send().await.map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                anyhow!("Cannot reach the server at {}. Is it running?", self.base)
+            } else {
+                anyhow!("Request to {} failed: {e}", self.base)
+            }
+        })?;
+
+        if response.status().is_success() {
+            return Ok(response);
+        }
+
+        let status = response.status();
+        let message = match response.json::<ErrorBody>().await {
+            Ok(body) => body.error,
+            Err(_) => format!("The server answered {status}"),
+        };
+        Err(ApiFailure { status, message }.into())
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self.send(self.request(Method::GET, path)).await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
+    pub async fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
+        let response = self
+            .send(self.request(Method::POST, path).json(body))
+            .await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
+    /// POST with no request body.
+    pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self.send(self.request(Method::POST, path)).await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        self.send(self.request(Method::DELETE, path)).await?;
+        Ok(())
+    }
+
+    /// Upload raw bytes. Uploads get a long timeout since archives can be large.
+    pub async fn put_bytes<T: DeserializeOwned>(&self, path: &str, bytes: Vec<u8>) -> Result<T> {
+        let builder = self
+            .request(Method::PUT, path)
+            .timeout(Duration::from_secs(30 * 60))
+            .header("content-type", "application/gzip")
+            .body(bytes);
+        let response = self.send(builder).await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+}
+
+/// Whether an error is the server saying "not found".
+pub fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ApiFailure>()
+        .is_some_and(|f| f.status == StatusCode::NOT_FOUND)
+}

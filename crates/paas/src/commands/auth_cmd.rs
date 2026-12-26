@@ -1,154 +1,96 @@
-use crate::auth::{clear_credentials, credentials_path, save_credentials, Credentials};
+use crate::api::{ApiClient, ApiFailure};
+use crate::auth::{self, Credentials, DEFAULT_SERVER, credentials_path, save_credentials};
+use crate::cli::LoginArgs;
 use crate::output;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, bail};
+use shared::AuthResponse;
 
-#[derive(Debug, Serialize)]
-struct AuthRequest {
-    username: String,
-    password: String,
+/// Work out which server to talk to: the flag, then the stored login, then localhost.
+fn target(args: &LoginArgs) -> Result<Credentials> {
+    let stored = auth::load_credentials().unwrap_or_default();
+    let server = args
+        .server
+        .clone()
+        .or_else(|| stored.server.clone())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+    let same_server = stored.server.as_deref() == Some(server.as_str());
+
+    Ok(Credentials {
+        server: Some(server.trim_end_matches('/').to_string()),
+        token: None,
+        username: None,
+        accept_invalid_certs: if args.insecure { Some(true) } else { None },
+        // A pinned certificate only applies to the server it came from.
+        ca_cert: if same_server { stored.ca_cert } else { None },
+    })
 }
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct AuthResponse {
-    token: String,
-    user_id: String,
-    username: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ErrorResponse {
-    error: String,
-}
-
-/// Handle the register command
-pub async fn register(username: String, password: String, server: Option<String>, insecure: bool) -> anyhow::Result<()> {
-    let server_url = server.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-
-    if username.is_empty() {
-        output::error("Username cannot be empty.");
-        return Ok(());
+async fn authenticate(path: &str, args: LoginArgs) -> Result<AuthResponse> {
+    if args.username.trim().is_empty() {
+        bail!("Username cannot be empty.");
     }
+    let mut creds = target(&args)?;
+    let password = auth::read_password(args.password, "Password: ")?;
 
-    if password.len() < 6 {
-        output::error("Password must be at least 6 characters.");
-        return Ok(());
-    }
-
-    output::info("Registering account…");
-
-    let client = Client::builder()
-        .danger_accept_invalid_certs(insecure)
-        .build()?;
-    let url = format!("{}/auth/register", server_url);
-
-    let res = match client
-        .post(&url)
-        .json(&AuthRequest { username: username.clone(), password })
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            output::error(&format!("Cannot connect to server: {}", e));
-            return Ok(());
-        }
+    let client = ApiClient::with_credentials(&creds)?;
+    let body = shared::Credentials {
+        username: args.username.trim().to_string(),
+        password,
     };
 
-    if res.status().is_success() {
-        let auth_res: AuthResponse = res.json().await?;
+    let response: AuthResponse = match client.post(path, &body).await {
+        Ok(response) => response,
+        // The server's own message ("Invalid username or password") says it all.
+        Err(e) => match e.downcast::<ApiFailure>() {
+            Ok(failure) => bail!("{}", failure.message),
+            Err(other) => return Err(other),
+        },
+    };
 
-        let creds = Credentials {
-            token: Some(auth_res.token),
-            server: Some(server_url),
-            username: Some(auth_res.username),
-            accept_invalid_certs: Some(insecure),
-        };
+    creds.token = Some(response.token.clone());
+    creds.username = Some(response.username.clone());
+    save_credentials(&creds)?;
+    Ok(response)
+}
 
-        save_credentials(&creds)?;
-        output::success("Account created and logged in successfully.");
-        if let Ok(path) = credentials_path() {
-            output::hint(&format!("Credentials saved to {}", path.display()));
-        }
-    } else if res.status() == reqwest::StatusCode::CONFLICT {
-        output::error("Username already exists.");
+pub async fn register(args: LoginArgs) -> Result<()> {
+    output::info("Creating account…");
+    let response = authenticate("/auth/register", args).await?;
+
+    if response.is_admin {
+        output::success(&format!(
+            "Account '{}' created. You are the administrator of this server.",
+            response.username
+        ));
     } else {
-        let err: ErrorResponse = res.json().await.unwrap_or(ErrorResponse {
-            error: "Unknown error".to_string(),
-        });
-        output::error(&format!("Registration failed: {}", err.error));
+        output::success(&format!("Account '{}' created.", response.username));
     }
-
+    output::hint(&format!("Login saved to {}", credentials_path()?.display()));
     Ok(())
 }
 
-/// Handle the login command
-pub async fn login(username: String, password: String, server: Option<String>, insecure: bool) -> anyhow::Result<()> {
-    let server_url = server.unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-
-    if username.is_empty() {
-        output::error("Username cannot be empty.");
-        return Ok(());
-    }
-
-    output::info("Logging in…");
-
-    let client = Client::builder()
-        .danger_accept_invalid_certs(insecure)
-        .build()?;
-    let url = format!("{}/auth/login", server_url);
-
-    let res = match client
-        .post(&url)
-        .json(&AuthRequest { username: username.clone(), password })
-        .send()
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            output::error(&format!("Cannot connect to server: {}", e));
-            return Ok(());
-        }
-    };
-
-    if res.status().is_success() {
-        let auth_res: AuthResponse = res.json().await?;
-
-        let creds = Credentials {
-            token: Some(auth_res.token),
-            server: Some(server_url),
-            username: Some(auth_res.username),
-            accept_invalid_certs: Some(insecure),
-        };
-
-        save_credentials(&creds)?;
-        output::success("Logged in successfully.");
-        if let Ok(path) = credentials_path() {
-            output::hint(&format!("Credentials saved to {}", path.display()));
-        }
-    } else if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        output::error("Invalid username or password.");
-    } else {
-        let err: ErrorResponse = res.json().await.unwrap_or(ErrorResponse {
-            error: "Unknown error".to_string(),
-        });
-        output::error(&format!("Login failed: {}", err.error));
-    }
-
+pub async fn login(args: LoginArgs) -> Result<()> {
+    let response = authenticate("/auth/login", args).await?;
+    output::success(&format!("Logged in as '{}'.", response.username));
     Ok(())
 }
 
-/// Handle the logout command
-pub fn logout() -> anyhow::Result<()> {
-    match clear_credentials() {
-        Ok(_) => {
-            output::success("Logged out successfully.");
-        }
-        Err(e) => {
-            output::error(&format!("Failed to logout: {}", e));
-        }
-    }
+pub fn logout() -> Result<()> {
+    auth::clear_token()?;
+    output::success("Logged out.");
+    Ok(())
+}
 
+pub async fn whoami() -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let me: serde_json::Value = client.get("/auth/me").await?;
+
+    let username = me["username"].as_str().unwrap_or("unknown");
+    let role = if me["is_admin"].as_bool().unwrap_or(false) {
+        "administrator"
+    } else {
+        "user"
+    };
+    output::info(&format!("{username} ({role}) on {}", client.server()));
     Ok(())
 }

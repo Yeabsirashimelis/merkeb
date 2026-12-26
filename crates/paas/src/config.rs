@@ -1,98 +1,149 @@
-use std::{collections::HashMap, fs, path::Path};
-
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use shared::ReleaseConfig;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use uuid::Uuid;
 
 pub const CONFIG_FILE: &str = "paas.toml";
+pub const DEFAULT_PORT: i64 = 3000;
 
-/// The full structure of `paas.toml`.
-#[derive(Debug, Deserialize, Serialize)]
+/// The contents of `paas.toml`. Scalar fields come first so the file
+/// serializes with `[env]` at the end, as TOML requires.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct PaasConfig {
     pub name: String,
-    pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Command that starts the app. It must listen on `$PORT`.
     pub command: String,
-    pub port: Option<i32>,
+    /// Command run once on the server after each upload, e.g. `npm install`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i64>,
+    /// Server the app was first deployed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// HTTP path that answers 2xx when the app is healthy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    /// Seconds to wait for a graceful stop before killing the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout: Option<i64>,
+    /// Set by the first deploy. Ties this directory to an app on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
-    pub env: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 impl PaasConfig {
-    /// Return the configured port, falling back to 3000.
-    pub fn port_or_default(&self) -> i32 {
-        self.port.unwrap_or(3000)
+    pub fn port_or_default(&self) -> i64 {
+        self.port.unwrap_or(DEFAULT_PORT)
+    }
+
+    /// What the server needs to build and run this project.
+    pub fn release_config(&self) -> ReleaseConfig {
+        ReleaseConfig {
+            command: self.command.clone(),
+            build: self.build.clone().filter(|b| !b.trim().is_empty()),
+            port: self.port_or_default(),
+            env: self.env.clone().unwrap_or_default(),
+            health_path: self.health_path.clone(),
+            stop_timeout: self.stop_timeout,
+        }
+    }
+
+    /// The app id, or an error telling the user to deploy first.
+    pub fn require_id(&self) -> Result<Uuid> {
+        self.id
+            .context("This project has not been deployed yet. Run `paas deploy` first.")
     }
 }
 
-/// Load and parse `paas.toml` from the current directory.
-/// Returns an error if the file does not exist or cannot be parsed.
-pub fn load_config() -> Result<PaasConfig> {
-    ensure_config_exists()?;
-    let content = fs::read_to_string(CONFIG_FILE)
-        .with_context(|| format!("Failed to read {}", CONFIG_FILE))?;
-    toml::from_str(&content).with_context(|| {
-        format!(
-            "Failed to parse {}. Check for duplicate keys in your [env] section.",
-            CONFIG_FILE
-        )
-    })
-}
-
-/// Write a `PaasConfig` back to `paas.toml`.
-pub fn save_config(config: &PaasConfig) -> Result<()> {
-    let content =
-        toml::to_string_pretty(config).context("Failed to serialize paas.toml")?;
-    fs::write(CONFIG_FILE, content)
-        .with_context(|| format!("Failed to write {}", CONFIG_FILE))
-}
-
-/// Check whether `paas.toml` exists in the current directory.
 pub fn config_exists() -> bool {
     Path::new(CONFIG_FILE).exists()
 }
 
-/// Return an error with a helpful message when `paas.toml` is missing.
-pub fn ensure_config_exists() -> Result<()> {
+/// Load `paas.toml` from the current directory.
+pub fn load_config() -> Result<PaasConfig> {
     if !config_exists() {
-        bail!(
-            "No {} found. Run `paas init` to initialise a project.",
-            CONFIG_FILE
-        );
+        bail!("No {CONFIG_FILE} in this directory. Run `paas init` to create one.");
     }
-    Ok(())
+    let content =
+        fs::read_to_string(CONFIG_FILE).with_context(|| format!("Failed to read {CONFIG_FILE}"))?;
+    parse_config(&content)
 }
 
-/// Persist the app `id` into `paas.toml` after a successful deploy.
-///
-/// The id is inserted *before* the `[env]` section so that it is never
-/// mistaken for an env-var key by the TOML parser.
-pub fn write_app_id(id: Uuid) -> Result<()> {
-    ensure_config_exists()?;
-    let content = fs::read_to_string(CONFIG_FILE)
-        .with_context(|| format!("Failed to read {}", CONFIG_FILE))?;
-
-    let new_content = if content.contains("[env]") {
-        content.replace("[env]", &format!("id = \"{}\"\n\n[env]", id))
-    } else {
-        format!("{}\nid = \"{}\"\n", content, id)
-    };
-
-    fs::write(CONFIG_FILE, new_content)
-        .with_context(|| format!("Failed to write {} with app id", CONFIG_FILE))
+pub fn parse_config(content: &str) -> Result<PaasConfig> {
+    let config: PaasConfig =
+        toml::from_str(content).with_context(|| format!("{CONFIG_FILE} is not valid"))?;
+    if config.name.trim().is_empty() {
+        bail!("`name` in {CONFIG_FILE} cannot be empty");
+    }
+    if config.command.trim().is_empty() {
+        bail!("`command` in {CONFIG_FILE} cannot be empty");
+    }
+    Ok(config)
 }
 
-/// Return the deployed app id, or `None` if the project has not been deployed yet.
-#[allow(dead_code)]
-pub fn get_app_id() -> Result<Option<Uuid>> {
-    let config = load_config()?;
-    Ok(config.id)
+pub fn save_config(config: &PaasConfig) -> Result<()> {
+    let content = toml::to_string_pretty(config).context("Failed to serialize paas.toml")?;
+    fs::write(CONFIG_FILE, content).with_context(|| format!("Failed to write {CONFIG_FILE}"))
 }
 
-/// Require a deployed app id, returning a descriptive error when missing.
-#[allow(dead_code)]
-pub fn require_app_id() -> Result<Uuid> {
-    match get_app_id()? {
-        Some(id) => Ok(id),
-        None => bail!("Project not deployed yet. Run `paas deploy` first."),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_file_gets_defaults() {
+        let config = parse_config("name = \"web\"\ncommand = \"node server.js\"\n").unwrap();
+        assert_eq!(config.port_or_default(), 3000);
+        assert!(config.id.is_none());
+
+        let release = config.release_config();
+        assert_eq!(release.command, "node server.js");
+        assert_eq!(release.build, None);
+        assert!(release.env.is_empty());
+    }
+
+    #[test]
+    fn full_file_round_trips_with_env_last() {
+        let source = r#"
+name = "web"
+runtime = "node"
+command = "npm start"
+build = "npm install"
+port = 4000
+health_path = "/healthz"
+id = "7f2c1e9a-4b4e-4b0e-9a55-6f0b1d2c3e4f"
+
+[env]
+B_KEY = "two"
+A_KEY = "one"
+"#;
+        let config = parse_config(source).unwrap();
+        assert_eq!(config.port_or_default(), 4000);
+        assert_eq!(config.release_config().env["A_KEY"], "one");
+
+        let written = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(parse_config(&written).unwrap(), config);
+        assert!(written.find("id =").unwrap() < written.find("[env]").unwrap());
+    }
+
+    #[test]
+    fn empty_command_is_rejected() {
+        assert!(parse_config("name = \"web\"\ncommand = \"\"\n").is_err());
+        assert!(parse_config("name = \"\"\ncommand = \"x\"\n").is_err());
+        assert!(parse_config("command = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn blank_build_is_treated_as_none() {
+        let config = parse_config("name = \"web\"\ncommand = \"x\"\nbuild = \"  \"\n").unwrap();
+        assert_eq!(config.release_config().build, None);
     }
 }

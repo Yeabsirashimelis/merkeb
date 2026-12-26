@@ -1,11 +1,8 @@
-pub mod agent_cmd;
+pub mod app_cmd;
 pub mod auth_cmd;
 pub mod deploy;
 pub mod env_cmd;
 pub mod init;
 pub mod logs;
-pub mod redeploy;
-pub mod remote_cmd;
-pub mod remote_deploy;
-pub mod status;
-pub mod stop;
+pub mod server_cmd;
+pub mod user_cmd;

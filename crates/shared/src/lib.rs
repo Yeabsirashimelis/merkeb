@@ -3,9 +3,6 @@
 //! This crate is deliberately free of any database dependency so the CLI and
 //! the agent stay small.
 
-mod legacy;
-pub use legacy::*;
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +17,86 @@ pub const AGENT_KEY_HEADER: &str = "X-Agent-Key";
 pub const PORT_ENV: &str = "PORT";
 
 // ── App state ───────────────────────────────────────────────────────────────
+
+/// What the agent last observed about an app.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppStatus {
+    PENDING,
+    RUNNING,
+    STOPPED,
+    FAILED,
+    CRASHED,
+}
+
+impl AppStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AppStatus::PENDING => "PENDING",
+            AppStatus::RUNNING => "RUNNING",
+            AppStatus::STOPPED => "STOPPED",
+            AppStatus::FAILED => "FAILED",
+            AppStatus::CRASHED => "CRASHED",
+        }
+    }
+}
+
+impl fmt::Display for AppStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AppStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "PENDING" => Ok(AppStatus::PENDING),
+            "RUNNING" => Ok(AppStatus::RUNNING),
+            "STOPPED" => Ok(AppStatus::STOPPED),
+            "FAILED" => Ok(AppStatus::FAILED),
+            "CRASHED" => Ok(AppStatus::CRASHED),
+            other => Err(format!("unknown app status '{other}'")),
+        }
+    }
+}
+
+/// Whether a server's agent is in contact with paasd.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    ONLINE,
+    OFFLINE,
+    UNHEALTHY,
+}
+
+impl AgentStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentStatus::ONLINE => "ONLINE",
+            AgentStatus::OFFLINE => "OFFLINE",
+            AgentStatus::UNHEALTHY => "UNHEALTHY",
+        }
+    }
+}
+
+impl fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ONLINE" => Ok(AgentStatus::ONLINE),
+            "OFFLINE" => Ok(AgentStatus::OFFLINE),
+            "UNHEALTHY" => Ok(AgentStatus::UNHEALTHY),
+            other => Err(format!("unknown agent status '{other}'")),
+        }
+    }
+}
 
 /// What the user asked for, as opposed to [`AppStatus`], which is what the
 /// agent last observed.

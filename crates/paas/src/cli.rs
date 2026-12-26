@@ -1,154 +1,136 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
+/// Deploy apps to your own servers with one command.
 #[derive(Debug, Parser)]
+#[command(name = "paas", version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 }
 
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Username
+    #[arg(short, long)]
+    pub username: String,
+    /// Password. Prompted for when omitted.
+    #[arg(short, long, env = "PAAS_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
+    /// Server URL, e.g. https://203.0.113.10:8080
+    #[arg(short, long, env = "PAAS_SERVER")]
+    pub server: Option<String>,
+    /// Accept any TLS certificate (testing only)
+    #[arg(long)]
+    pub insecure: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Register a new account
-    Register {
-        /// Username
-        #[arg(short, long)]
-        username: String,
-        /// Password
-        #[arg(short, long)]
-        password: String,
-        /// Server URL (default: http://127.0.0.1:8080)
-        #[arg(short, long)]
-        server: Option<String>,
-        /// Accept invalid TLS certificates (for self-signed certs)
-        #[arg(short, long)]
-        insecure: bool,
-    },
-    /// Login to your account
-    Login {
-        /// Username
-        #[arg(short, long)]
-        username: String,
-        /// Password
-        #[arg(short, long)]
-        password: String,
-        /// Server URL (default: http://127.0.0.1:8080)
-        #[arg(short, long)]
-        server: Option<String>,
-        /// Accept invalid TLS certificates (for self-signed certs)
-        #[arg(short, long)]
-        insecure: bool,
-    },
-    /// Remove stored credentials
+    /// Create the first (administrator) account on a server
+    Register(LoginArgs),
+    /// Log in to a server
+    Login(LoginArgs),
+    /// Forget the stored login
     Logout,
-    /// Initialize a new project
+    /// Show who you are logged in as
+    Whoami,
+
+    /// Create paas.toml for the project in this directory
     Init,
-    /// Deploy the project
+    /// Upload this project and run it
     Deploy {
-        /// Deploy to remote server
+        /// Server to deploy to (only needed for the first deploy)
         #[arg(short, long)]
-        remote: bool,
-        /// Deploy to a specific agent (by name or ID)
-        #[arg(short, long)]
-        agent: Option<String>,
+        server: Option<String>,
+        /// Return as soon as the upload finishes instead of waiting for the app to start
+        #[arg(long)]
+        no_wait: bool,
     },
-    /// Redeploy a running project
-    Redeploy {
-        /// Redeploy on remote server
-        #[arg(short, long)]
-        remote: bool,
-    },
-    /// Show application status
-    Status {
-        /// Check status on remote server
-        #[arg(short, long)]
-        remote: bool,
-    },
-    /// Show application logs
+    /// Show the app's status
+    Status,
+    /// List all your apps
+    Apps,
+    /// Show the app's output
     Logs {
+        /// Keep printing new lines as they arrive
         #[arg(short, long)]
         follow: bool,
-        /// Get logs from remote server
-        #[arg(long)]
-        remote: bool,
+        /// Number of lines to show
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: i64,
     },
-    /// Stop the application
-    Stop {
-        /// Stop on remote server
+    /// Start a stopped app
+    Start,
+    /// Stop the app
+    Stop,
+    /// Restart the app without uploading new code
+    Restart,
+    /// Stop the app and delete it from the server
+    Delete {
+        /// Do not ask for confirmation
         #[arg(short, long)]
-        remote: bool,
+        yes: bool,
     },
-    /// Manage environment variables
+
+    /// Manage environment variables in paas.toml
     Env {
         #[command(subcommand)]
         action: EnvAction,
     },
-    /// Manage remote server configuration
-    Remote {
+    /// Manage the servers apps run on
+    Server {
         #[command(subcommand)]
-        action: RemoteAction,
+        action: ServerAction,
     },
-    /// Setup paasd on remote server
-    SetupServer,
-    /// Manage agents
-    Agent {
+    /// Manage user accounts (administrators only)
+    User {
         #[command(subcommand)]
-        action: AgentAction,
+        action: UserAction,
     },
-    /// List all agents
-    Agents,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum EnvAction {
+    /// Set a variable: paas env set KEY=VALUE
     Set { key_value: String },
+    /// List variables
     List,
+    /// Remove a variable
     Remove { key: String },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum RemoteAction {
-    /// Add/configure a remote server
-    Add {
-        /// Server IP or hostname
-        #[arg(short = 'H', long)]
-        host: String,
-        /// SSH username
-        #[arg(short, long)]
-        user: String,
-        /// SSH password
-        #[arg(short, long)]
-        password: String,
-        /// SSH port (default: 22)
-        #[arg(short = 'P', long)]
-        port: Option<u16>,
-        /// Remote deploy path (default: /home/deploy/apps)
-        #[arg(short, long)]
-        deploy_path: Option<String>,
+pub enum ServerAction {
+    /// Register a server and print the key for its agent
+    Create {
+        /// Name for the server
+        name: String,
     },
-    /// Remove remote server configuration
-    Remove,
-    /// Show current remote server configuration
-    Show,
+    /// List servers
+    List,
+    /// Remove a server
+    Remove {
+        /// Server name
+        name: String,
+        /// Remove even if apps are still assigned to it
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum AgentAction {
-    /// Create an API key for a new agent
-    CreateKey {
-        /// Name for the agent (must be unique)
+pub enum UserAction {
+    /// Add an account
+    Add {
+        /// Username
         #[arg(short, long)]
-        name: String,
+        username: String,
+        /// Password. Prompted for when omitted.
+        #[arg(short, long)]
+        password: Option<String>,
     },
-    /// Show agent details
-    Show {
-        /// Agent name or ID
-        name_or_id: String,
-    },
-    /// Remove an agent
-    Remove {
-        /// Agent name or ID
-        name_or_id: String,
-    },
+    /// List accounts
+    List,
 }
 
 pub fn parse_cli() -> Cli {

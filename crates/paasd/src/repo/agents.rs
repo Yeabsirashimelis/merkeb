@@ -6,7 +6,8 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Error, Row};
 use uuid::Uuid;
 
-const SERVER_QUERY: &str = "SELECT a.id, a.name, a.status, a.last_heartbeat, a.hostname, a.os, a.arch,
+const SERVER_QUERY: &str =
+    "SELECT a.id, a.name, a.status, a.last_heartbeat, a.hostname, a.os, a.arch,
             a.version, a.created_at,
             (SELECT COUNT(*) FROM apps WHERE apps.agent_id = a.id) AS app_count
      FROM agents a";

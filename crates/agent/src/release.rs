@@ -38,7 +38,9 @@ impl Releases {
     }
 
     pub fn release_dir(&self, app_id: Uuid, release_id: Uuid) -> PathBuf {
-        self.app_dir(app_id).join("releases").join(release_id.to_string())
+        self.app_dir(app_id)
+            .join("releases")
+            .join(release_id.to_string())
     }
 
     /// Make sure the release in `spec` is downloaded, unpacked and built, and
@@ -66,7 +68,9 @@ impl Releases {
             spec.app_id,
             format!("Downloading release v{}", spec.release_version),
         );
-        let archive = self.app_dir(spec.app_id).join(format!("{}.tar.gz", spec.release_id));
+        let archive = self
+            .app_dir(spec.app_id)
+            .join(format!("{}.tar.gz", spec.release_id));
         let size = client
             .download_release(spec.release_id, &archive)
             .await
@@ -79,10 +83,17 @@ impl Releases {
             .context("unpack task failed")?
             .context("Failed to unpack the release")?;
         tokio::fs::remove_file(&archive).await.ok();
-        self.logs
-            .system(spec.app_id, format!("Unpacked release ({} KB)", size / 1024));
+        self.logs.system(
+            spec.app_id,
+            format!("Unpacked release ({} KB)", size / 1024),
+        );
 
-        if let Some(build) = spec.config.build.as_deref().filter(|b| !b.trim().is_empty()) {
+        if let Some(build) = spec
+            .config
+            .build
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+        {
             self.build(spec, build, &dir).await?;
         }
 
@@ -201,7 +212,13 @@ mod tests {
         builder
             .append_data(&mut header, "src/server.js", &content[..])
             .unwrap();
-        builder.into_inner().unwrap().finish().unwrap().flush().unwrap();
+        builder
+            .into_inner()
+            .unwrap()
+            .finish()
+            .unwrap()
+            .flush()
+            .unwrap();
 
         let dest = dir.join("out");
         fs::create_dir_all(&dest).unwrap();

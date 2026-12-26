@@ -49,13 +49,12 @@ pub async fn mark_ready(db: &Db, release_id: Uuid, size: i64) -> Result<(), Erro
 
 /// Whether `release_id` exists, belongs to `app_id` and has not been uploaded yet.
 pub async fn is_pending(db: &Db, app_id: Uuid, release_id: Uuid) -> Result<bool, Error> {
-    let row: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM releases WHERE id = $1 AND app_id = $2 AND ready = 0",
-    )
-    .bind(release_id)
-    .bind(app_id)
-    .fetch_one(db)
-    .await?;
+    let row: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM releases WHERE id = $1 AND app_id = $2 AND ready = 0")
+            .bind(release_id)
+            .bind(app_id)
+            .fetch_one(db)
+            .await?;
     Ok(row.0 > 0)
 }
 
@@ -88,7 +87,9 @@ pub async fn list(db: &Db, app_id: Uuid) -> Result<Vec<ReleaseInfo>, Error> {
                 build: row.try_get("build")?,
                 port: row.try_get("port")?,
                 ready: row.try_get("ready")?,
-                current: row.try_get::<Option<bool>, _>("is_current")?.unwrap_or(false),
+                current: row
+                    .try_get::<Option<bool>, _>("is_current")?
+                    .unwrap_or(false),
                 size: row.try_get("size")?,
                 created_at: row.try_get("created_at")?,
             })
@@ -103,27 +104,28 @@ pub async fn rollback_target(
     app_id: Uuid,
     version: Option<i64>,
 ) -> Result<Option<(Uuid, i64)>, Error> {
-    let row = match version {
-        Some(version) => {
-            sqlx::query("SELECT id, version FROM releases WHERE app_id = $1 AND version = $2 AND ready = 1")
-                .bind(app_id)
-                .bind(version)
-                .fetch_optional(db)
-                .await?
-        }
-        None => {
-            sqlx::query(
-                "SELECT r.id, r.version FROM releases r
+    let row =
+        match version {
+            Some(version) => sqlx::query(
+                "SELECT id, version FROM releases WHERE app_id = $1 AND version = $2 AND ready = 1",
+            )
+            .bind(app_id)
+            .bind(version)
+            .fetch_optional(db)
+            .await?,
+            None => {
+                sqlx::query(
+                    "SELECT r.id, r.version FROM releases r
                  JOIN apps a ON a.id = r.app_id
                  JOIN releases cur ON cur.id = a.current_release_id
                  WHERE r.app_id = $1 AND r.ready = 1 AND r.version < cur.version
                  ORDER BY r.version DESC LIMIT 1",
-            )
-            .bind(app_id)
-            .fetch_optional(db)
-            .await?
-        }
-    };
+                )
+                .bind(app_id)
+                .fetch_optional(db)
+                .await?
+            }
+        };
 
     row.map(|row| Ok((row.try_get("id")?, row.try_get("version")?)))
         .transpose()

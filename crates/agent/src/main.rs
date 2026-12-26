@@ -64,7 +64,11 @@ fn reconcile(specs: Vec<AppSpec>, apps: &mut HashMap<Uuid, Supervised>, ctx: &Ar
     let wanted: HashMap<Uuid, AppSpec> = specs.into_iter().map(|s| (s.app_id, s)).collect();
 
     // Apps that were deleted or moved to another server.
-    let gone: Vec<Uuid> = apps.keys().filter(|id| !wanted.contains_key(id)).copied().collect();
+    let gone: Vec<Uuid> = apps
+        .keys()
+        .filter(|id| !wanted.contains_key(id))
+        .copied()
+        .collect();
     for app_id in gone {
         if let Some(app) = apps.remove(&app_id) {
             println!("Removing app {app_id}");
@@ -78,7 +82,8 @@ fn reconcile(specs: Vec<AppSpec>, apps: &mut HashMap<Uuid, Supervised>, ctx: &Ar
             Some(app) if !app.task.is_finished() => {
                 let changed = app.target.send_if_modified(|current| {
                     // Only a new generation needs the process touched.
-                    let same = matches!(current, Target::Spec(old) if old.generation == spec.generation);
+                    let same =
+                        matches!(current, Target::Spec(old) if old.generation == spec.generation);
                     if !same {
                         *current = target.clone();
                     }
@@ -185,7 +190,10 @@ async fn run(config: AgentConfig) -> Result<()> {
             let _ = app.task.await;
         }
     };
-    if tokio::time::timeout(SHUTDOWN_GRACE, stop_all).await.is_err() {
+    if tokio::time::timeout(SHUTDOWN_GRACE, stop_all)
+        .await
+        .is_err()
+    {
         eprintln!("Some apps did not stop in time and were killed");
     }
     Ok(())

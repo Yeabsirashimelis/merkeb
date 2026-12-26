@@ -14,7 +14,10 @@ pub fn validate_name(kind: &str, name: &str) -> ApiResult<String> {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
 
     if valid {
         Ok(name)
@@ -33,7 +36,9 @@ pub async fn create_server(
 ) -> ApiResult<HttpResponse> {
     let name = validate_name("Server", &body.name)?;
     if agents::find_by_name(&state.db, &name).await?.is_some() {
-        return Err(ApiError::conflict(format!("Server '{name}' already exists")));
+        return Err(ApiError::conflict(format!(
+            "Server '{name}' already exists"
+        )));
     }
 
     let api_key = generate_agent_key();

@@ -47,7 +47,12 @@ impl LogSink {
     }
 
     /// Forward every line read from `reader` until it closes.
-    pub fn pipe<R>(&self, app_id: Uuid, stream: &'static str, reader: R) -> tokio::task::JoinHandle<()>
+    pub fn pipe<R>(
+        &self,
+        app_id: Uuid,
+        stream: &'static str,
+        reader: R,
+    ) -> tokio::task::JoinHandle<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
     {

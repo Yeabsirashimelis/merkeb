@@ -144,8 +144,18 @@ enum Next {
 /// Run one generation of an app: prepare the release, start the process and
 /// restart it when it exits. Returns when the target changes (after stopping
 /// the process) or when the app reaches a state only a new deploy can fix.
-async fn run_generation(spec: &AppSpec, target: &mut watch::Receiver<Target>, ctx: &Context) -> Next {
-    ctx.report(spec, AppStatus::PENDING, None, 0, "preparing release".to_string());
+async fn run_generation(
+    spec: &AppSpec,
+    target: &mut watch::Receiver<Target>,
+    ctx: &Context,
+) -> Next {
+    ctx.report(
+        spec,
+        AppStatus::PENDING,
+        None,
+        0,
+        "preparing release".to_string(),
+    );
 
     let dir = tokio::select! {
         prepared = ctx.releases.prepare(spec) => match prepared {
@@ -189,7 +199,13 @@ async fn run_generation(spec: &AppSpec, target: &mut watch::Receiver<Target>, ct
         if let Some(err) = tree.take_stderr() {
             ctx.logs.pipe(spec.app_id, "stderr", err);
         }
-        ctx.report(spec, AppStatus::PENDING, Some(pid), restarts, "starting".to_string());
+        ctx.report(
+            spec,
+            AppStatus::PENDING,
+            Some(pid),
+            restarts,
+            "starting".to_string(),
+        );
 
         let started = Instant::now();
         let mut ready = false;
@@ -227,7 +243,13 @@ async fn run_generation(spec: &AppSpec, target: &mut watch::Receiver<Target>, ct
 
         if matches!(&exit, Ok(status) if status.success()) {
             ctx.logs.system(spec.app_id, "Process exited normally");
-            ctx.report(spec, AppStatus::STOPPED, None, restarts, "exited normally".to_string());
+            ctx.report(
+                spec,
+                AppStatus::STOPPED,
+                None,
+                restarts,
+                "exited normally".to_string(),
+            );
             return Next::Settled;
         }
 
@@ -291,31 +313,48 @@ mod tests {
         }
     }
 
-    fn context(root: &PathBuf) -> (Arc<Context>, tokio::sync::mpsc::UnboundedReceiver<shared::LogLine>) {
+    fn context(
+        root: &std::path::Path,
+    ) -> (
+        Arc<Context>,
+        tokio::sync::mpsc::UnboundedReceiver<shared::LogLine>,
+    ) {
         let (logs, rx) = LogSink::capture();
         let ctx = Arc::new(Context {
-            releases: Releases::new(root.clone(), None, logs.clone()),
+            releases: Releases::new(root.to_path_buf(), None, logs.clone()),
             logs,
             reports: Arc::new(Reports::default()),
         });
         (ctx, rx)
     }
 
-    async fn wait_for(reports: &Reports, app_id: Uuid, check: impl Fn(&AppReport) -> bool) -> AppReport {
+    async fn wait_for(
+        reports: &Reports,
+        app_id: Uuid,
+        check: impl Fn(&AppReport) -> bool,
+    ) -> AppReport {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Some(report) = reports.snapshot().into_iter().find(|r| r.app_id == app_id) {
-                if check(&report) {
-                    return report;
-                }
+            if let Some(report) = reports.snapshot().into_iter().find(|r| r.app_id == app_id)
+                && check(&report)
+            {
+                return report;
             }
-            assert!(Instant::now() < deadline, "timed out; reports: {:?}", reports.snapshot());
+            assert!(
+                Instant::now() < deadline,
+                "timed out; reports: {:?}",
+                reports.snapshot()
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
     fn long_running() -> &'static str {
-        if cfg!(windows) { "ping -n 300 127.0.0.1 > NUL" } else { "sleep 300" }
+        if cfg!(windows) {
+            "ping -n 300 127.0.0.1 > NUL"
+        } else {
+            "sleep 300"
+        }
     }
 
     #[test]
@@ -343,7 +382,10 @@ mod tests {
         stopped.desired = DesiredState::Stopped;
         tx.send(Target::Spec(Box::new(stopped))).unwrap();
 
-        let report = wait_for(&ctx.reports, running.app_id, |r| r.status == AppStatus::STOPPED).await;
+        let report = wait_for(&ctx.reports, running.app_id, |r| {
+            r.status == AppStatus::STOPPED
+        })
+        .await;
         assert_eq!(report.generation, 2);
         assert_eq!(report.pid, None);
 
@@ -380,7 +422,10 @@ mod tests {
         let (tx, rx) = watch::channel(Target::Spec(Box::new(missing.clone())));
         let task = tokio::spawn(run_app(missing.app_id, rx, ctx.clone()));
 
-        let report = wait_for(&ctx.reports, missing.app_id, |r| r.status == AppStatus::FAILED).await;
+        let report = wait_for(&ctx.reports, missing.app_id, |r| {
+            r.status == AppStatus::FAILED
+        })
+        .await;
         assert!(report.message.unwrap().contains("not available locally"));
 
         tx.send(Target::Shutdown).unwrap();

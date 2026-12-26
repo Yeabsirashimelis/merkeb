@@ -28,10 +28,17 @@ fn validate_credentials(creds: &Credentials) -> ApiResult<String> {
     Ok(username)
 }
 
-async fn create_user(state: &AppState, creds: &Credentials, is_admin: bool) -> ApiResult<AuthResponse> {
+async fn create_user(
+    state: &AppState,
+    creds: &Credentials,
+    is_admin: bool,
+) -> ApiResult<AuthResponse> {
     let username = validate_credentials(creds)?;
 
-    if users::find_by_username(&state.db, &username).await?.is_some() {
+    if users::find_by_username(&state.db, &username)
+        .await?
+        .is_some()
+    {
         return Err(ApiError::conflict("Username already exists"));
     }
 

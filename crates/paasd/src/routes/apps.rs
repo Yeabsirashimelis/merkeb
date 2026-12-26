@@ -12,10 +12,12 @@ use uuid::Uuid;
 
 /// Load an app the user owns, or fail with 404.
 async fn owned_app(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiResult<AppInfo> {
-    apps::get(&state.db, app_id, user.id).await.map_err(|e| match e {
-        sqlx::Error::RowNotFound => ApiError::not_found("App not found"),
-        other => other.into(),
-    })
+    apps::get(&state.db, app_id, user.id)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::RowNotFound => ApiError::not_found("App not found"),
+            other => other.into(),
+        })
 }
 
 /// `POST /apps` — create an app on a server. Nothing runs until a release is uploaded.
@@ -31,7 +33,12 @@ pub async fn create_app(
         )));
     }
 
-    let server = match body.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let server = match body
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(server_name) => agents::find_by_name(&state.db, server_name)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("Server '{server_name}' not found")))?,
@@ -142,17 +149,17 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
     if !(1..=65535).contains(&config.port) {
         return Err(ApiError::bad_request("`port` must be between 1 and 65535"));
     }
-    if let Some(path) = &config.health_path {
-        if !path.starts_with('/') {
-            return Err(ApiError::bad_request("`health_path` must start with '/'"));
-        }
+    if let Some(path) = &config.health_path
+        && !path.starts_with('/')
+    {
+        return Err(ApiError::bad_request("`health_path` must start with '/'"));
     }
-    if let Some(timeout) = config.stop_timeout {
-        if !(0..=600).contains(&timeout) {
-            return Err(ApiError::bad_request(
-                "`stop_timeout` must be between 0 and 600 seconds",
-            ));
-        }
+    if let Some(timeout) = config.stop_timeout
+        && !(0..=600).contains(&timeout)
+    {
+        return Err(ApiError::bad_request(
+            "`stop_timeout` must be between 0 and 600 seconds",
+        ));
     }
     for key in config.env.keys() {
         let valid = !key.is_empty()
@@ -246,10 +253,10 @@ pub async fn upload_artifact(
     if failure.is_none() && size == 0 {
         failure = Some(ApiError::bad_request("Archive is empty"));
     }
-    if failure.is_none() {
-        if let Err(e) = file.flush().await {
-            failure = Some(e.into());
-        }
+    if failure.is_none()
+        && let Err(e) = file.flush().await
+    {
+        failure = Some(e.into());
     }
     drop(file);
 

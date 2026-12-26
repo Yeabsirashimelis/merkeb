@@ -19,10 +19,11 @@ pub async fn count(db: &Db) -> Result<i64, Error> {
 }
 
 pub async fn find_by_username(db: &Db, username: &str) -> Result<Option<UserRecord>, Error> {
-    let row = sqlx::query("SELECT id, username, password_hash, is_admin FROM users WHERE username = $1")
-        .bind(username)
-        .fetch_optional(db)
-        .await?;
+    let row =
+        sqlx::query("SELECT id, username, password_hash, is_admin FROM users WHERE username = $1")
+            .bind(username)
+            .fetch_optional(db)
+            .await?;
 
     row.map(|row| {
         Ok(UserRecord {
@@ -56,9 +57,10 @@ pub async fn create(
 }
 
 pub async fn list(db: &Db) -> Result<Vec<UserInfo>, Error> {
-    let rows = sqlx::query("SELECT id, username, is_admin, created_at FROM users ORDER BY created_at ASC")
-        .fetch_all(db)
-        .await?;
+    let rows =
+        sqlx::query("SELECT id, username, is_admin, created_at FROM users ORDER BY created_at ASC")
+            .fetch_all(db)
+            .await?;
 
     rows.iter()
         .map(|row| {

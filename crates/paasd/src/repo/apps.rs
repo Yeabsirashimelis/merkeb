@@ -6,7 +6,8 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Error, Row};
 use uuid::Uuid;
 
-const APP_QUERY: &str = "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health,
+const APP_QUERY: &str =
+    "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
             ag.name AS server_name, ag.status AS server_status,
             r.version AS release_version, r.port AS release_port, r.command AS release_command
@@ -317,12 +318,23 @@ mod tests {
         let (alice, _, app_id) = deployed(&db, "alice", "web", 3000).await;
         let bob = users::create(&db, "bob", "hash", false).await.unwrap();
 
-        assert!(matches!(get(&db, app_id, bob).await, Err(Error::RowNotFound)));
+        assert!(matches!(
+            get(&db, app_id, bob).await,
+            Err(Error::RowNotFound)
+        ));
         assert!(list(&db, bob).await.unwrap().is_empty());
-        assert_eq!(set_desired(&db, app_id, bob, DesiredState::Stopped).await.unwrap(), 0);
+        assert_eq!(
+            set_desired(&db, app_id, bob, DesiredState::Stopped)
+                .await
+                .unwrap(),
+            0
+        );
         assert_eq!(delete(&db, app_id, bob).await.unwrap(), 0);
 
-        assert_eq!(get(&db, app_id, alice).await.unwrap().desired, DesiredState::Running);
+        assert_eq!(
+            get(&db, app_id, alice).await.unwrap().desired,
+            DesiredState::Running
+        );
     }
 
     #[tokio::test]
@@ -330,19 +342,39 @@ mod tests {
         let db = connect_in_memory().await;
         let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
 
-        assert_eq!(apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING)).await.unwrap(), 1);
+        assert_eq!(
+            apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING))
+                .await
+                .unwrap(),
+            1
+        );
         let app = get(&db, app_id, user_id).await.unwrap();
         assert_eq!(app.status, AppStatus::RUNNING);
         assert_eq!(app.pid, Some(4242));
 
         // A restart bumps the generation; a late report about the old process is dropped.
-        set_desired(&db, app_id, user_id, DesiredState::Running).await.unwrap();
-        assert_eq!(apply_report(&db, agent_id, &report(app_id, 1, AppStatus::CRASHED)).await.unwrap(), 0);
-        assert_eq!(get(&db, app_id, user_id).await.unwrap().status, AppStatus::PENDING);
+        set_desired(&db, app_id, user_id, DesiredState::Running)
+            .await
+            .unwrap();
+        assert_eq!(
+            apply_report(&db, agent_id, &report(app_id, 1, AppStatus::CRASHED))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            get(&db, app_id, user_id).await.unwrap().status,
+            AppStatus::PENDING
+        );
 
         // Another agent cannot report on this app.
         let other = agents::create(&db, "other", "other-hash").await.unwrap();
-        assert_eq!(apply_report(&db, other, &report(app_id, 2, AppStatus::CRASHED)).await.unwrap(), 0);
+        assert_eq!(
+            apply_report(&db, other, &report(app_id, 2, AppStatus::CRASHED))
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -350,7 +382,9 @@ mod tests {
         let db = connect_in_memory().await;
         let (user_id, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
 
-        set_desired(&db, app_id, user_id, DesiredState::Stopped).await.unwrap();
+        set_desired(&db, app_id, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
         let specs = specs_for_agent(&db, agent_id).await.unwrap();
         assert_eq!(specs[0].desired, DesiredState::Stopped);
         assert_eq!(specs[0].generation, 2);
@@ -362,15 +396,37 @@ mod tests {
         let (user_id, agent_id, first) = deployed(&db, "alice", "web", 3000).await;
         let (_, _, second) = deployed(&db, "alice", "api", 4000).await;
 
-        assert_eq!(port_conflict(&db, agent_id, 3000, second).await.unwrap().as_deref(), Some("web"));
-        assert_eq!(port_conflict(&db, agent_id, 3000, first).await.unwrap(), None);
-        assert_eq!(port_conflict(&db, agent_id, 5000, second).await.unwrap(), None);
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, second)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("web")
+        );
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, first).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            port_conflict(&db, agent_id, 5000, second).await.unwrap(),
+            None
+        );
 
         let other_server = agents::create(&db, "other", "other-hash").await.unwrap();
-        assert_eq!(port_conflict(&db, other_server, 3000, second).await.unwrap(), None);
+        assert_eq!(
+            port_conflict(&db, other_server, 3000, second)
+                .await
+                .unwrap(),
+            None
+        );
 
-        set_desired(&db, first, user_id, DesiredState::Stopped).await.unwrap();
-        assert_eq!(port_conflict(&db, agent_id, 3000, second).await.unwrap(), None);
+        set_desired(&db, first, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
+        assert_eq!(
+            port_conflict(&db, agent_id, 3000, second).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -378,7 +434,12 @@ mod tests {
         let db = connect_in_memory().await;
         let (user_id, _, app_id) = deployed(&db, "alice", "web", 3000).await;
 
-        assert!(releases::rollback_target(&db, app_id, None).await.unwrap().is_none());
+        assert!(
+            releases::rollback_target(&db, app_id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         for _ in 0..3 {
             let (id, _) = releases::create(&db, app_id, &config(3000)).await.unwrap();
@@ -387,19 +448,35 @@ mod tests {
         }
         assert_eq!(get(&db, app_id, user_id).await.unwrap().release, Some(4));
 
-        let (target, version) = releases::rollback_target(&db, app_id, None).await.unwrap().unwrap();
+        let (target, version) = releases::rollback_target(&db, app_id, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(version, 3);
         activate_release(&db, app_id, target).await.unwrap();
         assert_eq!(get(&db, app_id, user_id).await.unwrap().release, Some(3));
 
-        let (_, version) = releases::rollback_target(&db, app_id, Some(1)).await.unwrap().unwrap();
+        let (_, version) = releases::rollback_target(&db, app_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(version, 1);
-        assert!(releases::rollback_target(&db, app_id, Some(99)).await.unwrap().is_none());
+        assert!(
+            releases::rollback_target(&db, app_id, Some(99))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Keep two: the current release (v3) plus the newest other one (v4).
         let removed = releases::prune(&db, app_id, 2).await.unwrap();
         assert_eq!(removed.len(), 2);
-        let left: Vec<i64> = releases::list(&db, app_id).await.unwrap().iter().map(|r| r.version).collect();
+        let left: Vec<i64> = releases::list(&db, app_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
         assert_eq!(left, vec![4, 3]);
     }
 

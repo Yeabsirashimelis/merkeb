@@ -48,6 +48,9 @@ impl AppState {
     }
 
     pub fn app_artifact_dir(&self, app_id: Uuid) -> PathBuf {
-        self.config.data_dir.join("releases").join(app_id.to_string())
+        self.config
+            .data_dir
+            .join("releases")
+            .join(app_id.to_string())
     }
 }

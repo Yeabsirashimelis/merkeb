@@ -18,8 +18,50 @@ use std::time::Duration;
 /// check in at least every 30 seconds.
 const AGENT_TIMEOUT_SECS: i64 = 90;
 
+const HELP: &str = "\
+paasd, the oxide-paas control server
+
+Usage: paasd [--version] [--help]
+
+paasd takes its settings from environment variables (or a .env file in the
+working directory):
+
+  PAAS_BIND               address to listen on (default 127.0.0.1:8080)
+  PAAS_DATA_DIR           database, releases and keys (default ~/.oxide-paas)
+  PAAS_TLS                off, auto (self-signed certificate) or on
+  PAAS_TLS_HOSTS          names and addresses for the auto certificate
+  TLS_CERT_PATH           certificate file for PAAS_TLS=on
+  TLS_KEY_PATH            private key file for PAAS_TLS=on
+  JWT_SECRET              signing key for login tokens (generated when unset)
+  PAAS_MASTER_KEY         64 hex characters that encrypt secrets (generated when unset)
+  PAAS_OPEN_REGISTRATION  let anyone register an account
+  PAAS_MAX_UPLOAD_MB      largest release archive (default 512)
+  PAAS_KEEP_RELEASES      releases kept per app (default 10)
+";
+
+/// paasd has no options beyond these; anything else is a mistake worth
+/// reporting instead of silently starting a server.
+fn handle_arguments() {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version" | "-V") => {
+            println!("paasd {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Some("--help" | "-h") => {
+            print!("{HELP}");
+            std::process::exit(0);
+        }
+        Some(other) => {
+            eprintln!("error: unexpected argument '{other}'. Run paasd --help.");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    handle_arguments();
     dotenvy::dotenv().ok();
     // One TLS backend for the whole process, chosen explicitly.
     let _ = rustls::crypto::ring::default_provider().install_default();

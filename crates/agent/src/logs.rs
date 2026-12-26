@@ -20,11 +20,13 @@ pub struct LogSink {
 }
 
 impl LogSink {
-    /// Create the sink and start the background task that ships lines.
-    pub fn start(client: ServerClient) -> Self {
+    /// Create the sink and start the background task that ships lines. The
+    /// task ends once every sink is dropped and the queue is empty, so
+    /// awaiting the handle at shutdown delivers the last lines.
+    pub fn start(client: ServerClient) -> (Self, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(ship(client, rx));
-        Self { tx }
+        let shipper = tokio::spawn(ship(client, rx));
+        (Self { tx }, shipper)
     }
 
     #[cfg(test)]

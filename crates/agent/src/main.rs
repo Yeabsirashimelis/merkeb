@@ -133,7 +133,7 @@ async fn run(config: AgentConfig) -> Result<()> {
         .with_context(|| format!("Failed to create {}", config.data_dir.display()))?;
 
     let client = ServerClient::new(&config)?;
-    let logs = LogSink::start(client.clone());
+    let (logs, log_shipper) = LogSink::start(client.clone());
     let reports = Arc::new(Reports::default());
     let ctx = Arc::new(Context {
         releases: Releases::new(config.data_dir.clone(), Some(client.clone()), logs.clone()),
@@ -206,6 +206,10 @@ async fn run(config: AgentConfig) -> Result<()> {
     {
         eprintln!("Some apps did not stop in time and were killed");
     }
+
+    // Let the apps' final output reach the server before exiting.
+    drop(ctx);
+    let _ = tokio::time::timeout(Duration::from_secs(3), log_shipper).await;
     Ok(())
 }
 

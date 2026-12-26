@@ -108,8 +108,21 @@ impl ProcessTree {
         #[cfg(unix)]
         {
             self.signal(libc::SIGTERM);
-            if tokio::time::timeout(grace, self.child.wait()).await.is_ok() {
-                self.finished = true;
+            // The shell that wraps the command usually dies at once, while
+            // the app itself is still finishing its work. Wait for the whole
+            // group, not just the shell.
+            let deadline = tokio::time::Instant::now() + grace;
+            let step = Duration::from_millis(50);
+            loop {
+                if self.finished {
+                    tokio::time::sleep(step).await;
+                } else if let Ok(Ok(_)) = tokio::time::timeout(step, self.child.wait()).await {
+                    self.finished = true;
+                }
+                if (self.finished && !self.group_alive()) || tokio::time::Instant::now() >= deadline
+                {
+                    break;
+                }
             }
         }
         #[cfg(windows)]
@@ -128,6 +141,13 @@ impl ProcessTree {
                 libc::kill(-(self.pid as libc::pid_t), signal);
             }
         }
+    }
+
+    /// Whether any process of the group still exists.
+    #[cfg(unix)]
+    fn group_alive(&self) -> bool {
+        // Signal 0 checks for existence without delivering anything.
+        self.pid > 0 && unsafe { libc::kill(-(self.pid as libc::pid_t), 0) } == 0
     }
 
     /// Forcefully end every process in the tree.
@@ -265,5 +285,56 @@ mod tests {
         let started = std::time::Instant::now();
         tree.stop(Duration::from_secs(2)).await;
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The app is a grandchild of the shell. It must get the grace period
+    /// to finish even though the shell exits the moment it is signalled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_lets_the_app_behind_the_shell_finish() {
+        let dir = temp_dir();
+        let marker = dir.join("finished");
+        // The inner shell traps TERM, takes a moment, then records that it
+        // was allowed to finish. The trailing `true` keeps the outer shell
+        // from replacing itself with the inner one.
+        let command = format!(
+            "sh -c 'trap \"sleep 0.4; echo done > {}; exit 0\" TERM; while :; do sleep 0.05; done'; true",
+            marker.display()
+        );
+        let tree = ProcessTree::spawn(&command, &dir, &BTreeMap::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        tree.stop(Duration::from_secs(5)).await;
+
+        assert!(marker.exists(), "the app was killed before it could finish");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "stop waited for the full timeout"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_an_app_that_ignores_the_request() {
+        let dir = temp_dir();
+        let tree = ProcessTree::spawn(
+            "sh -c 'trap \"\" TERM; while :; do sleep 0.05; done'; true",
+            &dir,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let pid = tree.pid() as libc::pid_t;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        tree.stop(Duration::from_millis(500)).await;
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_ne!(unsafe { libc::kill(-pid, 0) }, 0, "the group survived");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

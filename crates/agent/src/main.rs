@@ -2,6 +2,7 @@ mod client;
 mod config;
 mod logs;
 mod process;
+mod proxy;
 mod release;
 mod supervisor;
 
@@ -33,7 +34,7 @@ struct Supervised {
 }
 
 /// Send the state of this machine and its apps whenever it changes.
-async fn report_loop(client: ServerClient, reports: Arc<Reports>) {
+async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
     loop {
         let report = AgentReport {
@@ -41,6 +42,7 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>) {
             os: Some(std::env::consts::OS.to_string()),
             arch: Some(std::env::consts::ARCH.to_string()),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            proxy,
             apps: reports.snapshot(),
         };
         if let Err(e) = client.report(&report).await {
@@ -140,7 +142,11 @@ async fn run(config: AgentConfig) -> Result<()> {
         health_interval: supervisor::HEALTH_INTERVAL,
     });
 
-    tokio::spawn(report_loop(client.clone(), reports));
+    let proxy = config
+        .caddy_dir
+        .clone()
+        .map(|dir| proxy::Proxy::new(dir, config.caddy_reload.clone()));
+    tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
 
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();
     let mut revision: Option<u64> = None;
@@ -164,6 +170,9 @@ async fn run(config: AgentConfig) -> Result<()> {
                 }
                 failures = 0;
                 revision = Some(spec.revision);
+                if let Some(proxy) = &proxy {
+                    proxy.apply(&spec.apps).await;
+                }
                 reconcile(spec.apps, &mut apps, &ctx);
             }
             Err(e) => {
@@ -214,6 +223,9 @@ async fn main() {
     println!("paas-agent {}", env!("CARGO_PKG_VERSION"));
     println!("  Server: {}", config.server);
     println!("  Data:   {}", config.data_dir.display());
+    if let Some(dir) = &config.caddy_dir {
+        println!("  Proxy:  Caddy, site files in {}", dir.display());
+    }
 
     if let Err(e) = run(config).await {
         eprintln!("error: {e:#}");

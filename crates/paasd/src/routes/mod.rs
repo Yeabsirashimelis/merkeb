@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod agent_api;
 pub mod apps;
 pub mod servers;
+pub mod settings;
 
 use actix_web::{HttpResponse, web};
 
@@ -43,6 +44,22 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route(
             "/apps/{id}/releases/{release}/artifact",
             web::put().to(apps::upload_artifact),
+        )
+        // Secrets and domains
+        .route("/apps/{id}/secrets", web::get().to(settings::list_secrets))
+        .route(
+            "/apps/{id}/secrets/{name}",
+            web::put().to(settings::set_secret),
+        )
+        .route(
+            "/apps/{id}/secrets/{name}",
+            web::delete().to(settings::remove_secret),
+        )
+        .route("/apps/{id}/domains", web::get().to(settings::list_domains))
+        .route("/apps/{id}/domains", web::post().to(settings::add_domain))
+        .route(
+            "/apps/{id}/domains/{domain}",
+            web::delete().to(settings::remove_domain),
         )
         // Agents
         .route("/agent/spec", web::get().to(agent_api::spec))

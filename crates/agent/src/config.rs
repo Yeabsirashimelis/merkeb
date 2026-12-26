@@ -32,6 +32,15 @@ pub struct Args {
     /// Skip TLS certificate verification (testing only)
     #[arg(long)]
     pub insecure: bool,
+
+    /// Directory Caddy imports site files from. Setting it makes the agent
+    /// route app domains through Caddy.
+    #[arg(long, env = "PAAS_CADDY_DIR")]
+    pub caddy_dir: Option<PathBuf>,
+
+    /// Command that makes Caddy reload its configuration
+    #[arg(long, env = "PAAS_CADDY_RELOAD")]
+    pub caddy_reload: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -42,6 +51,8 @@ struct FileConfig {
     ca_cert: Option<PathBuf>,
     #[serde(default)]
     insecure: bool,
+    caddy_dir: Option<PathBuf>,
+    caddy_reload: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +62,8 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     pub ca_cert: Option<PathBuf>,
     pub insecure: bool,
+    pub caddy_dir: Option<PathBuf>,
+    pub caddy_reload: Option<String>,
 }
 
 /// Where the config file is looked for when `--config` is not given.
@@ -111,5 +124,7 @@ pub fn load(args: Args) -> Result<AgentConfig> {
         data_dir,
         ca_cert: args.ca_cert.or(file.ca_cert),
         insecure: args.insecure || file.insecure,
+        caddy_dir: args.caddy_dir.or(file.caddy_dir),
+        caddy_reload: args.caddy_reload.or(file.caddy_reload),
     })
 }

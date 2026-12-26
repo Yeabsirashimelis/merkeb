@@ -11,7 +11,11 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 /// Load an app the user owns, or fail with 404.
-async fn owned_app(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiResult<AppInfo> {
+pub(crate) async fn owned_app(
+    state: &AppState,
+    app_id: Uuid,
+    user: &AuthUser,
+) -> ApiResult<AppInfo> {
     apps::get(&state.db, app_id, user.id)
         .await
         .map_err(|e| match e {

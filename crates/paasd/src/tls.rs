@@ -204,8 +204,7 @@ mod tests {
         };
         let message = mode
             .server_config(&scratch())
-            .err()
-            .expect("missing files must fail")
+            .expect_err("missing files must fail")
             .to_string();
         assert!(message.contains("does-not-exist-cert.pem"));
     }

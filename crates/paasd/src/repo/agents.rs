@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 const SERVER_QUERY: &str =
     "SELECT a.id, a.name, a.status, a.last_heartbeat, a.hostname, a.os, a.arch,
-            a.version, a.created_at,
+            a.version, a.created_at, a.proxy,
             (SELECT COUNT(*) FROM apps WHERE apps.agent_id = a.id) AS app_count
      FROM agents a";
 
@@ -23,6 +23,7 @@ fn server_from_row(row: &SqliteRow) -> Result<ServerInfo, Error> {
         arch: row.try_get("arch")?,
         version: row.try_get("version")?,
         apps: row.try_get("app_count")?,
+        proxy: row.try_get("proxy")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -87,7 +88,7 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
     sqlx::query(
         "UPDATE agents SET last_heartbeat = $2, status = 'ONLINE',
                 hostname = COALESCE($3, hostname), os = COALESCE($4, os),
-                arch = COALESCE($5, arch), version = COALESCE($6, version)
+                arch = COALESCE($5, arch), version = COALESCE($6, version), proxy = $7
          WHERE id = $1",
     )
     .bind(id)
@@ -96,9 +97,22 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
     .bind(&report.os)
     .bind(&report.arch)
     .bind(&report.version)
+    .bind(report.proxy)
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Whether the agent on this server manages a reverse proxy.
+pub async fn has_proxy(db: &Db, id: Uuid) -> Result<bool, Error> {
+    let row = sqlx::query("SELECT proxy FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(match row {
+        Some(row) => row.try_get("proxy")?,
+        None => false,
+    })
 }
 
 /// Mark agents OFFLINE when they have not been heard from for `timeout_seconds`.

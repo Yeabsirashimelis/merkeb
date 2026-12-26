@@ -1,7 +1,9 @@
 pub mod agents;
 pub mod apps;
+pub mod domains;
 pub mod logs;
 pub mod releases;
+pub mod secrets;
 pub mod users;
 
 /// Turn a text column into an enum, reporting bad data as a decode error.

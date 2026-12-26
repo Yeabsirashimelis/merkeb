@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::Db;
+use crate::vault::Vault;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -9,13 +10,15 @@ use uuid::Uuid;
 pub struct AppState {
     pub db: Db,
     pub config: Config,
+    /// Encrypts and decrypts app secrets.
+    pub vault: Vault,
     /// Bumped whenever anything an agent should act on changes. Agents wait on
     /// it so they learn about deploys, stops and restarts immediately.
     revision: watch::Sender<u64>,
 }
 
 impl AppState {
-    pub fn new(db: Db, config: Config) -> Self {
+    pub fn new(db: Db, config: Config, vault: Vault) -> Self {
         // Start from the clock so a restarted server never hands out a
         // revision an agent already holds.
         let start = SystemTime::now()
@@ -26,6 +29,7 @@ impl AppState {
         Self {
             db,
             config,
+            vault,
             revision,
         }
     }

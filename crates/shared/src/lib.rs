@@ -184,6 +184,9 @@ pub struct ServerInfo {
     pub arch: Option<String>,
     pub version: Option<String>,
     pub apps: i64,
+    /// Whether the agent manages a reverse proxy, which domains need.
+    #[serde(default)]
+    pub proxy: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -253,6 +256,38 @@ pub struct RollbackRequest {
     pub version: Option<i64>,
 }
 
+// ── Secrets and domains ─────────────────────────────────────────────────────
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SecretValue {
+    pub value: String,
+}
+
+/// A secret as shown to users: the value is never returned.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SecretInfo {
+    pub name: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SecretChange {
+    /// Whether the app was restarted to pick the change up.
+    pub restarted: bool,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct DomainRequest {
+    pub domain: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct DomainChange {
+    pub domains: Vec<String>,
+    /// False when the app's server has no reverse proxy to serve them.
+    pub proxy: bool,
+}
+
 // ── Agent protocol ──────────────────────────────────────────────────────────
 
 /// One app the agent must converge on.
@@ -295,6 +330,9 @@ pub struct AgentReport {
     pub os: Option<String>,
     pub arch: Option<String>,
     pub version: Option<String>,
+    /// Whether this agent manages a reverse proxy for app domains.
+    #[serde(default)]
+    pub proxy: bool,
     pub apps: Vec<AppReport>,
 }
 

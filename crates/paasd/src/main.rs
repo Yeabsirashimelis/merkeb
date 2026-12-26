@@ -6,6 +6,7 @@ mod repo;
 mod routes;
 mod state;
 mod tls;
+mod vault;
 
 use crate::config::Config;
 use crate::state::AppState;
@@ -72,8 +73,12 @@ async fn main() -> std::io::Result<()> {
             eprintln!("error: TLS configuration: {e}");
             std::process::exit(2);
         });
+    let vault = vault::Vault::open(&config.data_dir).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     let bind = config.bind.clone();
-    let state = web::Data::new(AppState::new(db, config));
+    let state = web::Data::new(AppState::new(db, config, vault));
 
     let server = HttpServer::new(move || {
         App::new()

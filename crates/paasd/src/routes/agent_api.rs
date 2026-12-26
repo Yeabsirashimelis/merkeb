@@ -3,7 +3,7 @@
 
 use crate::auth::AgentAuth;
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{agents, apps, logs, releases};
+use crate::repo::{agents, apps, logs, releases, secrets};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use serde::Deserialize;
@@ -43,7 +43,18 @@ pub async fn spec(
     }
     let revision = *changes.borrow();
 
-    let apps = apps::specs_for_agent(&state.db, agent.id).await?;
+    let mut apps = apps::specs_for_agent(&state.db, agent.id).await?;
+    // Secrets join the environment here, and win over paas.toml on a clash.
+    for app in &mut apps {
+        for (name, sealed) in secrets::sealed_for_app(&state.db, app.app_id).await? {
+            match state.vault.unseal(&sealed) {
+                Ok(value) => {
+                    app.config.env.insert(name, value);
+                }
+                Err(e) => eprintln!("Secret {name} of app '{}' was skipped: {e}", app.name),
+            }
+        }
+    }
     Ok(HttpResponse::Ok().json(SpecResponse { revision, apps }))
 }
 

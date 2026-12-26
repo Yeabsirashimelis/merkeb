@@ -1,4 +1,4 @@
-use super::parse_column;
+use super::{domains, parse_column};
 use crate::db::Db;
 use chrono::Utc;
 use shared::{AgentStatus, AppInfo, AppReport, AppSpec, DesiredState, ReleaseConfig};
@@ -66,7 +66,9 @@ pub async fn get(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<AppInfo, Error>
         .bind(user_id)
         .fetch_one(db)
         .await?;
-    app_from_row(&row)
+    let mut app = app_from_row(&row)?;
+    app.domains = domains::list(db, app.id).await?;
+    Ok(app)
 }
 
 pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<AppInfo>, Error> {
@@ -76,7 +78,11 @@ pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<AppInfo>, Error> {
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    rows.iter().map(app_from_row).collect()
+    let mut apps: Vec<AppInfo> = rows.iter().map(app_from_row).collect::<Result<_, _>>()?;
+    for app in &mut apps {
+        app.domains = domains::list(db, app.id).await?;
+    }
+    Ok(apps)
 }
 
 pub async fn name_taken(db: &Db, user_id: Uuid, name: &str) -> Result<bool, Error> {
@@ -183,6 +189,22 @@ pub async fn set_desired(
     Ok(result.rows_affected())
 }
 
+/// Replace the process of an app that is meant to be running, so that a
+/// changed secret takes effect. Returns 0 when the app is stopped or has
+/// never been deployed.
+pub async fn restart_if_running(db: &Db, app_id: Uuid) -> Result<u64, Error> {
+    let result = sqlx::query(
+        "UPDATE apps SET generation = generation + 1, status = 'PENDING', pid = NULL, restarts = 0,
+                health = NULL, message = 'waiting for server', updated_at = $2
+         WHERE id = $1 AND desired = 'RUNNING' AND current_release_id IS NOT NULL",
+    )
+    .bind(app_id)
+    .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Store an agent's observation of one app. Reports about an older generation,
 /// or about an app that is not assigned to this agent, are ignored.
 pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result<u64, Error> {
@@ -220,7 +242,8 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
     .fetch_all(db)
     .await?;
 
-    rows.iter()
+    let mut specs: Vec<AppSpec> = rows
+        .iter()
         .map(|row| {
             let env: String = row.try_get("env")?;
             Ok(AppSpec {
@@ -241,7 +264,11 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 domains: Vec::new(),
             })
         })
-        .collect()
+        .collect::<Result<_, Error>>()?;
+    for spec in &mut specs {
+        spec.domains = domains::list(db, spec.app_id).await?;
+    }
+    Ok(specs)
 }
 
 #[cfg(test)]
@@ -490,5 +517,83 @@ mod tests {
         assert_eq!(app.server, None);
         assert!(!app.server_online);
         assert_eq!(agent_of(&db, app_id, user_id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn domains_are_unique_across_apps_and_reach_the_agent() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, web) = deployed(&db, "alice", "web", 3000).await;
+        let (_, _, api) = deployed(&db, "bob", "api", 4000).await;
+
+        assert!(domains::add(&db, web, "example.com").await.unwrap());
+        assert!(domains::add(&db, web, "www.example.com").await.unwrap());
+        // Taken, whether by the same app or someone else's.
+        assert!(!domains::add(&db, web, "example.com").await.unwrap());
+        assert!(!domains::add(&db, api, "example.com").await.unwrap());
+        assert!(domains::belongs_to(&db, web, "example.com").await.unwrap());
+        assert!(!domains::belongs_to(&db, api, "example.com").await.unwrap());
+
+        let app = get(&db, web, user_id).await.unwrap();
+        assert_eq!(app.domains, vec!["example.com", "www.example.com"]);
+        let specs = specs_for_agent(&db, agent_id).await.unwrap();
+        let spec = specs.iter().find(|s| s.app_id == web).unwrap();
+        assert_eq!(spec.domains, vec!["example.com", "www.example.com"]);
+
+        // Another app cannot remove it; deleting the app frees it.
+        assert_eq!(domains::remove(&db, api, "example.com").await.unwrap(), 0);
+        delete(&db, web, user_id).await.unwrap();
+        assert!(domains::add(&db, api, "example.com").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn secrets_are_stored_sealed_and_changing_one_restarts_a_running_app() {
+        use crate::repo::secrets;
+        use crate::vault::Vault;
+
+        let db = connect_in_memory().await;
+        let vault = Vault::for_tests();
+        let (user_id, _, app_id) = deployed(&db, "alice", "web", 3000).await;
+
+        secrets::set(&db, app_id, "API_KEY", &vault.seal("first"))
+            .await
+            .unwrap();
+        secrets::set(&db, app_id, "API_KEY", &vault.seal("second"))
+            .await
+            .unwrap();
+        secrets::set(&db, app_id, "DB_URL", &vault.seal("postgres://x"))
+            .await
+            .unwrap();
+
+        let names: Vec<String> = secrets::list(&db, app_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["API_KEY", "DB_URL"]);
+
+        let sealed = secrets::sealed_for_app(&db, app_id).await.unwrap();
+        assert_eq!(vault.unseal(&sealed[0].1).unwrap(), "second");
+        assert!(!String::from_utf8_lossy(&sealed[1].1).contains("postgres"));
+
+        // Running app: a new generation. Stopped app: left alone.
+        assert_eq!(restart_if_running(&db, app_id).await.unwrap(), 1);
+        assert_eq!(specs_generation(&db, app_id).await, 2);
+        set_desired(&db, app_id, user_id, DesiredState::Stopped)
+            .await
+            .unwrap();
+        assert_eq!(restart_if_running(&db, app_id).await.unwrap(), 0);
+
+        assert_eq!(secrets::remove(&db, app_id, "API_KEY").await.unwrap(), 1);
+        assert_eq!(secrets::remove(&db, app_id, "API_KEY").await.unwrap(), 0);
+    }
+
+    async fn specs_generation(db: &Db, app_id: Uuid) -> i64 {
+        let row: (i64,) = sqlx::query_as("SELECT generation FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        row.0
     }
 }

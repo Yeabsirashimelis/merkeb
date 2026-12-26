@@ -25,7 +25,7 @@ pub struct ProcessTree {
 }
 
 /// Build the shell invocation for `command`.
-fn shell_command(command: &str) -> Command {
+pub fn shell_command(command: &str) -> Command {
     #[cfg(unix)]
     {
         let mut cmd = Command::new("sh");

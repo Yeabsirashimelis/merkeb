@@ -1,8 +1,15 @@
 use actix_web::{dev::ServiceRequest, error::ErrorUnauthorized, http::header, Error};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use std::env;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+static JWT_SECRET: OnceLock<String> = OnceLock::new();
+
+/// Install the signing key. Called once at startup with the configured secret.
+pub fn init_jwt_secret(secret: String) {
+    let _ = JWT_SECRET.set(secret);
+}
 
 /// JWT claims structure
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -12,9 +19,12 @@ pub struct Claims {
     pub exp: usize,       // expiration timestamp
 }
 
-/// Get the JWT secret from environment
-fn get_jwt_secret() -> String {
-    env::var("JWT_SECRET").unwrap_or_else(|_| "default-secret-change-me".to_string())
+/// The signing key. There is no built-in default: startup installs either the
+/// configured `JWT_SECRET` or a random key persisted in the data directory.
+fn get_jwt_secret() -> &'static str {
+    JWT_SECRET
+        .get()
+        .expect("JWT secret must be initialised at startup")
 }
 
 /// Create a JWT token for a user

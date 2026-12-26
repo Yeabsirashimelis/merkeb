@@ -1,16 +1,20 @@
 mod auth;
+mod config;
+mod db;
 mod handlers;
 mod middleware;
 mod models;
 mod repository;
 mod tls;
 
-use std::env;
-
+use crate::config::Config;
 use crate::handlers::agent_handlers::{
     agent_heartbeat, create_agent_key, get_agent, list_agents, register_agent, remove_agent,
 };
-use crate::handlers::app_handlers::{delete_program, get_live_status, get_program, get_programs, patch_program, post_program, redeploy_program};
+use crate::handlers::app_handlers::{
+    delete_program, get_live_status, get_program, get_programs, patch_program, post_program,
+    redeploy_program,
+};
 use crate::handlers::auth_handlers::{login, register};
 use crate::handlers::internal_handlers::{internal_get_app, internal_patch_app};
 use crate::handlers::log_handlers::{get_app_logs, post_log};
@@ -20,23 +24,18 @@ use crate::repository::app_repo::mark_stale_apps_stopped;
 use crate::repository::log_repo::cleanup_logs;
 use crate::tls::TlsConfig;
 use actix_web::{App, HttpServer, web};
-use sqlx::PgPool;
-
-//db connection
-async fn connect_db() -> Result<sqlx::PgPool, sqlx::Error> {
-    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let pool = PgPool::connect(&database_url).await?;
-
-    Ok(pool)
-}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    //load the environmnet variables at the start of the server
     dotenvy::dotenv().ok();
 
-    let addr = ("127.0.0.1", 8080);
-    let pool = connect_db().await.expect("DB connection failed");
+    let config = Config::from_env().expect("Failed to load configuration");
+    auth::init_jwt_secret(config.jwt_secret.clone());
+
+    let pool = db::connect(&config.database_path())
+        .await
+        .expect("Failed to open the database");
+    println!("Database: {}", config.database_path().display());
 
     // On startup, mark any apps that were left in RUNNING/PENDING state as STOPPED
     match mark_stale_apps_stopped(&pool).await {
@@ -53,7 +52,6 @@ async fn main() -> std::io::Result<()> {
         Err(e) => eprintln!("Startup: failed to register local agent: {}", e),
     }
 
-    // Run log cleanup on startup
     cleanup_logs(&pool).await;
 
     // Schedule log cleanup every 24 hours
@@ -70,7 +68,6 @@ async fn main() -> std::io::Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
-            // Mark agents as OFFLINE if no heartbeat in last 90 seconds
             match mark_stale_agents_offline(&pool_health, 90).await {
                 Ok(count) if count > 0 => {
                     println!("Health monitor: marked {} agents as OFFLINE", count);
@@ -81,9 +78,7 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    // Load TLS configuration
-    let tls_config = TlsConfig::from_env()
-        .expect("Failed to load TLS configuration");
+    let tls_config = TlsConfig::from_env().expect("Failed to load TLS configuration");
 
     let server = HttpServer::new(move || {
         App::new()
@@ -116,12 +111,16 @@ async fn main() -> std::io::Result<()> {
     });
 
     if tls_config.enabled {
-        let tls_server_config = tls_config.server_config
+        let tls_server_config = tls_config
+            .server_config
             .expect("TLS config missing when TLS is enabled");
-        println!("paasd is bound to https://{}:{}", addr.0, addr.1);
-        server.bind_rustls_0_23(addr, tls_server_config)?.run().await
+        println!("paasd is listening on https://{}", config.bind);
+        server
+            .bind_rustls_0_23(config.bind.as_str(), tls_server_config)?
+            .run()
+            .await
     } else {
-        println!("paasd is bound to http://{}:{}", addr.0, addr.1);
-        server.bind(addr)?.run().await
+        println!("paasd is listening on http://{}", config.bind);
+        server.bind(config.bind.as_str())?.run().await
     }
 }

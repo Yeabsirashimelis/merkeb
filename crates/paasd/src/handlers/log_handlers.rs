@@ -2,11 +2,11 @@ use crate::repository::log_repo::{get_logs, get_logs_since, insert_log};
 use actix_web::{HttpResponse, Responder, web};
 use chrono::{DateTime, Utc};
 use shared::NewAppLog;
-use sqlx::PgPool;
+use crate::db::Db;
 use uuid::Uuid;
 
 pub async fn post_log(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     log: web::Json<NewAppLog>,
 ) -> impl Responder {
     match insert_log(pool.get_ref(), &log).await {
@@ -19,7 +19,7 @@ pub async fn post_log(
 }
 
 pub async fn get_app_logs(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
     query: web::Query<LogQuery>,
 ) -> impl Responder {

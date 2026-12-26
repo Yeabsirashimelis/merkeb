@@ -1,12 +1,12 @@
 use crate::models::PatchApplication;
 use crate::repository::app_repo::{get_application_internal, patch_application};
 use actix_web::{web, HttpResponse, Responder};
-use sqlx::PgPool;
+use crate::db::Db;
 use uuid::Uuid;
 
 /// Internal endpoint for agent to get app status (no auth required)
 pub async fn internal_get_app(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
     let app_id = path.into_inner();
@@ -22,13 +22,13 @@ pub async fn internal_get_app(
 
 /// Internal endpoint for agent to update app status (no auth required)
 pub async fn internal_patch_app(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
     patch: web::Json<PatchApplication>,
 ) -> impl Responder {
     let app_id = path.into_inner();
 
-    match patch_application(pool.get_ref(), app_id, &patch).await {
+    match patch_application(pool.get_ref(), app_id, None, &patch).await {
         Ok(_) => HttpResponse::Ok().body("Updated"),
         Err(e) => {
             eprintln!("Internal patch error: {}", e);

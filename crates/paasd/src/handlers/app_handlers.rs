@@ -8,11 +8,11 @@ use crate::repository::app_repo::{
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use reqwest::Client;
 use shared::AgentStatus;
-use sqlx::PgPool;
+use crate::db::Db;
 use uuid::Uuid;
 
 /// Get the base URL for an agent by ID, or fall back to local agent
-async fn get_agent_url(pool: &PgPool, agent_id: Option<Uuid>) -> Result<String, String> {
+async fn get_agent_url(pool: &Db, agent_id: Option<Uuid>) -> Result<String, String> {
     match agent_id {
         Some(id) => {
             match get_agent_by_id(pool, id).await {
@@ -63,7 +63,7 @@ async fn start_app(app: Application, agent_url: &str) {
 
 pub async fn post_program(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     app: web::Json<Application>,
 ) -> impl Responder {
     let user_id = match req.get_user_id() {
@@ -74,7 +74,7 @@ pub async fn post_program(
     println!("{:?}", app);
 
     // Check for port conflicts
-    match is_port_in_use(pool.get_ref(), app.port).await {
+    match is_port_in_use(pool.get_ref(), app.port, app.agent_id).await {
         Ok(true) => {
             eprintln!("Port {} is already in use by another running app", app.port);
             return HttpResponse::Conflict().body(format!(
@@ -140,7 +140,7 @@ pub async fn post_program(
     }
 }
 
-pub async fn get_programs(req: HttpRequest, pool: web::Data<PgPool>) -> impl Responder {
+pub async fn get_programs(req: HttpRequest, pool: web::Data<Db>) -> impl Responder {
     let user_id = match req.get_user_id() {
         Some(id) => id,
         None => return HttpResponse::Unauthorized().body("User not authenticated"),
@@ -157,7 +157,7 @@ pub async fn get_programs(req: HttpRequest, pool: web::Data<PgPool>) -> impl Res
 
 pub async fn get_program(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
     let user_id = match req.get_user_id() {
@@ -181,7 +181,7 @@ pub async fn get_program(
 
 pub async fn patch_program(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
     edited_app_info: web::Json<PatchApplication>,
 ) -> impl Responder {
@@ -199,7 +199,7 @@ pub async fn patch_program(
         match get_application(pool.get_ref(), app_id, user_id).await {
             Ok(app) => {
                 // Update DB to STOPPED before killing so agent sees STOPPED status
-                if let Err(e) = patch_application(pool.get_ref(), app_id, &edited_app_info).await {
+                if let Err(e) = patch_application(pool.get_ref(), app_id, None, &edited_app_info).await {
                     eprintln!("DB Error: {}", e);
                     return HttpResponse::InternalServerError().finish();
                 }
@@ -228,7 +228,7 @@ pub async fn patch_program(
         }
     }
 
-    match patch_application(pool.get_ref(), app_id, &edited_app_info).await {
+    match patch_application(pool.get_ref(), app_id, None, &edited_app_info).await {
         Ok(_) => HttpResponse::Ok().body(format!(
             "Application Program ID = {} Information Successfully Updated",
             app_id
@@ -242,7 +242,7 @@ pub async fn patch_program(
 
 pub async fn delete_program(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
     let user_id = match req.get_user_id() {
@@ -262,7 +262,7 @@ pub async fn delete_program(
 
 pub async fn get_live_status(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
 ) -> impl Responder {
     let user_id = match req.get_user_id() {
@@ -311,7 +311,7 @@ pub async fn get_live_status(
             env_vars: None,
             agent_id: None,
         };
-        let _ = patch_application(pool.get_ref(), app_id, &patch).await;
+        let _ = patch_application(pool.get_ref(), app_id, None, &patch).await;
     }
 
     HttpResponse::Ok().json(serde_json::json!({
@@ -326,7 +326,7 @@ pub async fn get_live_status(
 
 pub async fn redeploy_program(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
     body: web::Json<serde_json::Value>,
 ) -> impl Responder {
@@ -380,7 +380,7 @@ pub async fn redeploy_program(
         env_vars: None,
         agent_id: None,
     };
-    if let Err(e) = patch_application(pool.get_ref(), app_id, &patch).await {
+    if let Err(e) = patch_application(pool.get_ref(), app_id, None, &patch).await {
         eprintln!("Failed to reset app status: {}", e);
         return HttpResponse::InternalServerError().finish();
     }

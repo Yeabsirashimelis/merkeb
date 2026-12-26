@@ -1,6 +1,6 @@
 use actix_web::{web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use crate::db::Db;
 use uuid::Uuid;
 
 use crate::auth::{create_token, hash_password, verify_password};
@@ -31,7 +31,7 @@ pub struct ErrorResponse {
 
 /// Register a new user
 pub async fn register(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     body: web::Json<RegisterRequest>,
 ) -> impl Responder {
     let username = body.username.trim();
@@ -77,16 +77,19 @@ pub async fn register(
     };
 
     // Insert user
-    let result: Result<(Uuid,), _> = sqlx::query_as(
-        "INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id"
+    let user_id = Uuid::new_v4();
+    let result = sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)"
     )
+    .bind(user_id)
     .bind(username)
     .bind(&password_hash)
-    .fetch_one(pool.get_ref())
+    .bind(chrono::Utc::now())
+    .execute(pool.get_ref())
     .await;
 
     match result {
-        Ok((user_id,)) => {
+        Ok(_) => {
             // Create JWT token
             match create_token(user_id, username) {
                 Ok(token) => HttpResponse::Created().json(AuthResponse {
@@ -113,7 +116,7 @@ pub async fn register(
 
 /// Login an existing user
 pub async fn login(
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     body: web::Json<LoginRequest>,
 ) -> impl Responder {
     let username = body.username.trim();

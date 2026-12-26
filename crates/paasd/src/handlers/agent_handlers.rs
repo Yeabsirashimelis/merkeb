@@ -7,7 +7,7 @@ use crate::repository::agent_repo::{
 use actix_web::{web, HttpRequest, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 use shared::{AgentHeartbeat, AgentRegistration};
-use sqlx::PgPool;
+use crate::db::Db;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -43,7 +43,7 @@ pub struct AgentResponse {
 /// POST /agents/create-key
 pub async fn create_agent_key(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     body: web::Json<CreateAgentKeyRequest>,
 ) -> impl Responder {
     // Require JWT authentication
@@ -110,7 +110,7 @@ pub async fn create_agent_key(
 /// POST /agents/register
 pub async fn register_agent(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     body: web::Json<AgentRegistration>,
 ) -> impl Responder {
     // Extract API key from header
@@ -197,7 +197,7 @@ pub async fn register_agent(
 /// POST /agents/{id}/heartbeat
 pub async fn agent_heartbeat(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<Uuid>,
     body: web::Json<AgentHeartbeat>,
 ) -> impl Responder {
@@ -269,7 +269,7 @@ pub async fn agent_heartbeat(
 
 /// List all agents (requires JWT auth)
 /// GET /agents
-pub async fn list_agents(req: HttpRequest, pool: web::Data<PgPool>) -> impl Responder {
+pub async fn list_agents(req: HttpRequest, pool: web::Data<Db>) -> impl Responder {
     if req.get_user_id().is_none() {
         return HttpResponse::Unauthorized().json(ErrorResponse {
             error: "User not authenticated".to_string(),
@@ -306,7 +306,7 @@ pub async fn list_agents(req: HttpRequest, pool: web::Data<PgPool>) -> impl Resp
 /// GET /agents/{id}
 pub async fn get_agent(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<String>,
 ) -> impl Responder {
     if req.get_user_id().is_none() {
@@ -351,7 +351,7 @@ pub async fn get_agent(
 /// DELETE /agents/{id}
 pub async fn remove_agent(
     req: HttpRequest,
-    pool: web::Data<PgPool>,
+    pool: web::Data<Db>,
     path: web::Path<String>,
 ) -> impl Responder {
     if req.get_user_id().is_none() {

@@ -249,6 +249,14 @@ mod tests {
         std::env::temp_dir()
     }
 
+    /// A directory that belongs to one test alone, so it is safe to delete.
+    #[cfg(unix)]
+    fn own_dir() -> std::path::PathBuf {
+        let dir = temp_dir().join(format!("paas-agent-process-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn runs_through_the_shell_with_extra_env() {
         let env = BTreeMap::from([("PAAS_TEST_VALUE".to_string(), "hello world".to_string())]);
@@ -296,7 +304,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_lets_the_app_behind_the_shell_finish() {
-        let dir = temp_dir();
+        let dir = own_dir();
         let marker = dir.join("finished");
         // The inner shell traps TERM, takes a moment, then records that it
         // was allowed to finish. The trailing `true` keeps the outer shell
@@ -322,7 +330,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_an_app_that_ignores_the_request() {
-        let dir = temp_dir();
+        let dir = own_dir();
         let tree = ProcessTree::spawn(
             "sh -c 'trap \"\" TERM; while :; do sleep 0.05; done'; true",
             &dir,

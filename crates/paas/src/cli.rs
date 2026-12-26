@@ -150,6 +150,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: UserAction,
     },
+
+    /// Show the version of this program and of the server
+    Version,
+    /// Replace this program with the newest release
+    Upgrade {
+        /// Download and install even if this is already the newest version
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

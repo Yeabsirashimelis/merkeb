@@ -39,6 +39,30 @@ pub fn versioned_url(asset: &str) -> String {
     format!("{}/download/v{VERSION}/{asset}", base())
 }
 
+/// A file of the newest release.
+pub fn latest_url(file: &str) -> String {
+    format!("{}/latest/download/{file}", base())
+}
+
+/// Whether version `candidate` is newer than `current` ("1.2.3", optional "v").
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    fn parts(version: &str) -> Vec<u64> {
+        version
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| {
+                part.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+    parts(candidate) > parts(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +92,15 @@ mod tests {
         assert!(asset_name("freebsd", "x86_64").is_err());
         assert!(asset_name("linux", "riscv64").is_err());
         assert!(asset_name("windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(is_newer("0.2.0", "0.1.9"));
+        assert!(is_newer("v1.0.0", "0.9.12"));
+        assert!(is_newer("0.10.0", "0.9.0"));
+        assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("0.1.0", "0.2.0"));
+        assert!(is_newer("1.0.1\n", "1.0.0"));
     }
 }

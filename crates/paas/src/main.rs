@@ -14,13 +14,15 @@ use crate::cli::{
 };
 use crate::commands::{
     app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
-    server_cmd, user_cmd,
+    server_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
 async fn run(command: Commands) -> anyhow::Result<()> {
     match command {
         Commands::Setup(args) => install_cmd::setup(args).await,
+        Commands::Version => upgrade_cmd::version().await,
+        Commands::Upgrade { force } => upgrade_cmd::upgrade(force).await,
         Commands::Register(args) => auth_cmd::register(args).await,
         Commands::Login(args) => auth_cmd::login(args).await,
         Commands::Logout => auth_cmd::logout(),

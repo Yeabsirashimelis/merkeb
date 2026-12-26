@@ -8,4 +8,5 @@ pub mod install_cmd;
 pub mod logs;
 pub mod secret_cmd;
 pub mod server_cmd;
+pub mod upgrade_cmd;
 pub mod user_cmd;

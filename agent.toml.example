@@ -16,3 +16,11 @@ api_key = "paas_agent_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 # Certificate to trust when the server uses a private (self-signed) certificate.
 # ca_cert = "/etc/oxide-paas/server.crt"
+
+# Directory Caddy imports site files from. When set, the agent writes one site
+# per app with domains and reloads Caddy, which serves them over HTTPS.
+# The main Caddyfile must contain: import /etc/oxide-paas/caddy/*.caddy
+# caddy_dir = "/etc/oxide-paas/caddy"
+
+# Command that makes Caddy load its configuration again.
+# caddy_reload = "caddy reload --config /etc/caddy/Caddyfile"

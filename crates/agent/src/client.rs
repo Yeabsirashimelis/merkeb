@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-/// HTTP client for the agent side of the paasd API.
+/// HTTP client for the agent side of the merkebd API.
 #[derive(Clone)]
 pub struct ServerClient {
     http: Client,

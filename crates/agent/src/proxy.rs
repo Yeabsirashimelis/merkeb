@@ -37,7 +37,7 @@ pub fn render(specs: &[AppSpec]) -> String {
     sites.sort();
 
     let mut config =
-        String::from("# Written by paas-agent. Do not edit: changes are overwritten.\n");
+        String::from("# Written by merkeb-agent. Do not edit: changes are overwritten.\n");
     for (_, site) in sites {
         config.push('\n');
         config.push_str(&site);
@@ -163,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_the_file_and_reloads_only_on_change() {
-        let dir = std::env::temp_dir().join(format!("paas-agent-proxy-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("merkeb-agent-proxy-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let counter = dir.join("reloads");
         let reload = format!("echo x >> \"{}\"", counter.display());
@@ -191,7 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_reload_is_tried_again() {
-        let dir = std::env::temp_dir().join(format!("paas-agent-proxy-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("merkeb-agent-proxy-{}", Uuid::new_v4()));
         let proxy = Proxy::new(dir.clone(), Some("exit 3".to_string()));
         proxy.apply(&[]).await;
         assert!(proxy.applied.lock().unwrap().is_none());

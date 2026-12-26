@@ -1,26 +1,26 @@
 # Example agent configuration.
 #
-# `paas server add` writes this file for you at /etc/oxide-paas/agent.toml.
+# `merkeb server add` writes this file for you at /etc/merkeb/agent.toml.
 # To run an agent by hand, copy it to agent.toml next to the binary, or pass
-# the same values as flags: paas-agent --server <url> --api-key <key>
+# the same values as flags: merkeb-agent --server <url> --api-key <key>
 
-# URL of the paasd server the agent takes its instructions from.
+# URL of the merkebd server the agent takes its instructions from.
 server = "http://127.0.0.1:8080"
 
-# API key printed by `paas server create <name>`.
-api_key = "paas_agent_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# API key printed by `merkeb server create <name>`.
+api_key = "merkeb_agent_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 # Where downloaded releases are unpacked and built.
-# Defaults to ~/.oxide-paas-agent
-# data_dir = "/var/lib/oxide-paas/agent"
+# Defaults to ~/.merkeb-agent
+# data_dir = "/var/lib/merkeb/agent"
 
 # Certificate to trust when the server uses a private (self-signed) certificate.
-# ca_cert = "/etc/oxide-paas/server.crt"
+# ca_cert = "/etc/merkeb/server.crt"
 
 # Directory Caddy imports site files from. When set, the agent writes one site
 # per app with domains and reloads Caddy, which serves them over HTTPS.
-# The main Caddyfile must contain: import /etc/oxide-paas/caddy/*.caddy
-# caddy_dir = "/etc/oxide-paas/caddy"
+# The main Caddyfile must contain: import /etc/merkeb/caddy/*.caddy
+# caddy_dir = "/etc/merkeb/caddy"
 
 # Command that makes Caddy load its configuration again.
 # caddy_reload = "caddy reload --config /etc/caddy/Caddyfile"

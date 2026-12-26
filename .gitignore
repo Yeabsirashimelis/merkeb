@@ -4,7 +4,7 @@
 # local configuration and secrets
 .env
 *.env
-paas.toml
+merkeb.toml
 agent.toml
 
 # local server data
@@ -15,5 +15,5 @@ agent.toml
 *.pem
 
 # personal notes
-mini-paas-build-steps.md
+mini-merkeb-build-steps.md
 curl requests.txt

@@ -1,4 +1,4 @@
-//! Types shared by the server (`paasd`), the agent and the CLI.
+//! Types shared by the server (`merkebd`), the agent and the CLI.
 //!
 //! This crate is deliberately free of any database dependency so the CLI and
 //! the agent stay small.
@@ -61,7 +61,7 @@ impl FromStr for AppStatus {
     }
 }
 
-/// Whether a server's agent is in contact with paasd.
+/// Whether a server's agent is in contact with merkebd.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStatus {
     ONLINE,

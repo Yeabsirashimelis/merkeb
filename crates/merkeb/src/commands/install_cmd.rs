@@ -1,0 +1,343 @@
+//! Setting up servers over SSH: `merkeb setup`, `merkeb server add` and
+//! `merkeb server upgrade`.
+
+use crate::api::{ApiClient, ApiFailure};
+use crate::auth::{self, Credentials, save_credentials};
+use crate::cli::{InstallArgs, SetupArgs};
+use crate::output;
+use crate::releases;
+use crate::ssh::{Remote, RemoteInfo, section, shell_quote};
+use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
+use shared::{AgentStatus, AuthResponse, CreateServer, ServerInfo, ServerKey};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+const INSTALL_SCRIPT: &str = include_str!("../../../../scripts/server-install.sh");
+
+fn remote_of(args: &InstallArgs) -> Remote {
+    Remote {
+        target: args.target.clone(),
+        port: args.ssh_port,
+        identity: args.identity.clone(),
+    }
+}
+
+/// Connect and make sure the machine is one the installer supports.
+fn connect(remote: &Remote) -> Result<RemoteInfo> {
+    output::info(&format!("Connecting to {}…", remote.target));
+    let info = remote.inspect()?;
+    if info.os != "Linux" {
+        bail!(
+            "{} runs {}, but the installer supports Linux servers only. See the README for running the agent by hand.",
+            remote.target,
+            info.os
+        );
+    }
+    releases::asset_name(&info.os, &info.arch)?;
+    Ok(info)
+}
+
+/// Settings that tell the install script where its binaries come from:
+/// uploaded from `--from`, or downloaded from the release of this version.
+fn binary_source(
+    remote: &Remote,
+    info: &RemoteInfo,
+    args: &InstallArgs,
+    names: &[&str],
+) -> Result<Vec<(&'static str, String)>> {
+    let Some(dir) = &args.from else {
+        let asset = releases::asset_name(&info.os, &info.arch)?;
+        return Ok(vec![("DOWNLOAD_URL", releases::versioned_url(&asset))]);
+    };
+
+    let upload_dir = format!("/tmp/merkeb-{}", uuid::Uuid::new_v4().simple());
+    remote.run(&format!("mkdir -p {upload_dir} && chmod 700 {upload_dir}"))?;
+    for name in names {
+        let local = dir.join(name);
+        if !local.is_file() {
+            bail!(
+                "{} not found. --from must point at a directory with Linux builds of {}.",
+                local.display(),
+                names.join(" and ")
+            );
+        }
+        output::info(&format!("Uploading {name}…"));
+        remote.put(&local, &format!("{upload_dir}/{name}"))?;
+    }
+    Ok(vec![("BIN_DIR", upload_dir)])
+}
+
+/// Put the settings in front of the install script and run it.
+fn run_install(remote: &Remote, info: &RemoteInfo, settings: &[(&str, String)]) -> Result<String> {
+    let mut script = String::new();
+    for (name, value) in settings {
+        script.push_str(&format!("export {name}={}\n", shell_quote(value)));
+    }
+    script.push_str(INSTALL_SCRIPT);
+    remote.script_as_root(&script, info)
+}
+
+fn prompt(question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_string();
+    if answer.is_empty() {
+        bail!("Nothing entered.");
+    }
+    Ok(answer)
+}
+
+fn is_local(url: &str) -> bool {
+    ["//localhost", "//127.0.0.1", "//[::1]"]
+        .iter()
+        .any(|local| url.contains(local))
+}
+
+/// Register the server, or issue a new key when it already exists and the
+/// caller asked to install again.
+async fn server_key(client: &ApiClient, name: &str, reinstall: bool) -> Result<ServerKey> {
+    let created = client
+        .post::<_, ServerKey>(
+            "/servers",
+            &CreateServer {
+                name: name.to_string(),
+            },
+        )
+        .await;
+    match created {
+        Ok(key) => Ok(key),
+        Err(e) => {
+            let conflict = e
+                .downcast_ref::<ApiFailure>()
+                .is_some_and(|f| f.status == StatusCode::CONFLICT);
+            if conflict && reinstall {
+                client.post_empty(&format!("/servers/{name}/key")).await
+            } else if conflict {
+                bail!(
+                    "A server named '{name}' already exists. Use another name, or --reinstall to set it up again with a new key."
+                )
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+async fn wait_online(client: &ApiClient, name: &str) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let servers: Vec<ServerInfo> = client.get("/servers").await?;
+        if servers
+            .iter()
+            .any(|s| s.name == name && s.status == AgentStatus::ONLINE)
+        {
+            return Ok(true);
+        }
+        if Instant::now() > deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+}
+
+fn report_online(online: bool, name: &str, remote: &Remote) {
+    if online {
+        output::success(&format!("Server '{name}' is online and ready for apps."));
+    } else {
+        output::warn(&format!(
+            "The agent was installed, but '{name}' has not connected yet."
+        ));
+        output::hint(&format!(
+            "Check it with: ssh {} journalctl -u merkeb-agent -n 30",
+            remote.target
+        ));
+    }
+}
+
+/// `merkeb setup user@host` — turn a fresh Linux machine into a complete
+/// merkeb installation: control server, agent, proxy, admin account.
+pub async fn setup(args: SetupArgs) -> Result<()> {
+    let remote = remote_of(&args.install);
+    let info = connect(&remote)?;
+    let address = args
+        .address
+        .clone()
+        .unwrap_or_else(|| remote.host().to_string());
+
+    // 1. The control server.
+    output::info("Installing the control server…");
+    let mut settings = binary_source(&remote, &info, &args.install, &["merkebd"])?;
+    settings.push(("ROLE", "control".to_string()));
+    settings.push(("PUBLIC_HOST", address.clone()));
+    settings.push(("API_PORT", args.api_port.to_string()));
+    let installed = run_install(&remote, &info, &settings)?;
+    let certificate =
+        section(&installed, "CERTIFICATE").context("The server did not return its certificate")?;
+
+    // 2. An account on it, from this machine, over the pinned certificate.
+    let server_url = format!("https://{address}:{}", args.api_port);
+    let mut creds = Credentials {
+        server: Some(server_url.clone()),
+        ca_cert: Some(certificate.clone()),
+        ..Credentials::default()
+    };
+    let client = ApiClient::with_credentials(&creds)?;
+    if let Err(e) = reach(&client).await {
+        let cert_path = auth::merkeb_home()?.join("server.crt");
+        std::fs::create_dir_all(auth::merkeb_home()?)?;
+        std::fs::write(&cert_path, &certificate)?;
+        output::error(&format!("{e:#}"));
+        output::hint(&format!(
+            "The control server is installed but {server_url} is not reachable from here."
+        ));
+        output::hint(&format!(
+            "Open port {} in the server's firewall, then run this command again.",
+            args.api_port
+        ));
+        bail!("Setup is not complete.");
+    }
+
+    let username = match args.username.clone() {
+        Some(username) => username,
+        None => prompt("Choose an administrator username: ")?,
+    };
+    let password =
+        auth::read_password(args.password.clone(), "Choose a password (8+ characters): ")?;
+    let login = shared::Credentials {
+        username: username.trim().to_string(),
+        password,
+    };
+    let account: AuthResponse = match client.post("/auth/register", &login).await {
+        Ok(account) => {
+            output::success(&format!(
+                "Administrator account '{}' created.",
+                login.username
+            ));
+            account
+        }
+        // Set up before: the account exists, so log in with it instead.
+        Err(e) if e.downcast_ref::<ApiFailure>().is_some() => {
+            match client.post("/auth/login", &login).await {
+                Ok(account) => account,
+                Err(login_error) => bail!(
+                    "This server was set up before and '{}' could not log in: {login_error:#}",
+                    login.username
+                ),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    creds.token = Some(account.token);
+    creds.username = Some(account.username);
+    save_credentials(&creds)?;
+    let client = ApiClient::with_credentials(&creds)?;
+
+    // 3. The agent on the same machine, talking to merkebd locally.
+    output::info("Installing the agent…");
+    let key = server_key(&client, &args.name, true).await?;
+    let mut settings = binary_source(&remote, &info, &args.install, &["merkeb-agent"])?;
+    settings.push(("ROLE", "agent".to_string()));
+    settings.push(("SERVER_URL", format!("https://127.0.0.1:{}", args.api_port)));
+    settings.push(("API_KEY", key.api_key));
+    settings.push(("CA_CERT", certificate));
+    settings.push(("WITH_PROXY", proxy_setting(&args.install)));
+    run_install(&remote, &info, &settings)?;
+
+    let online = wait_online(&client, &args.name).await?;
+    report_online(online, &args.name, &remote);
+    println!();
+    output::success(&format!("You are logged in to {server_url}."));
+    output::hint("Next: run `merkeb init` and `merkeb deploy` in a project directory.");
+    Ok(())
+}
+
+fn proxy_setting(args: &InstallArgs) -> String {
+    if args.no_proxy { "no" } else { "yes" }.to_string()
+}
+
+async fn reach(client: &ApiClient) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match client.get::<serde_json::Value>("/health").await {
+            Ok(_) => return Ok(()),
+            Err(e) if Instant::now() > deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(700)).await,
+        }
+    }
+}
+
+/// `merkeb server add <name> user@host` — add another machine to run apps on.
+pub async fn add_server(
+    name: String,
+    args: InstallArgs,
+    server_url: Option<String>,
+    reinstall: bool,
+) -> Result<()> {
+    let creds = auth::require_login()?;
+    let client = ApiClient::with_credentials(&creds)?;
+    let server_url = server_url.unwrap_or_else(|| client.server().to_string());
+    let remote = remote_of(&args);
+
+    if is_local(&server_url) && !is_local(&format!("//{}", remote.host())) {
+        bail!(
+            "You are logged in to {server_url}, which another machine cannot reach. Pass the address servers should use with --server-url."
+        );
+    }
+
+    let info = connect(&remote)?;
+    let key = server_key(&client, &name, reinstall).await?;
+
+    output::info("Installing the agent…");
+    let mut settings = binary_source(&remote, &info, &args, &["merkeb-agent"])?;
+    settings.push(("ROLE", "agent".to_string()));
+    settings.push(("SERVER_URL", server_url));
+    settings.push(("API_KEY", key.api_key));
+    if let Some(certificate) = &creds.ca_cert {
+        settings.push(("CA_CERT", certificate.clone()));
+    }
+    settings.push(("WITH_PROXY", proxy_setting(&args)));
+    run_install(&remote, &info, &settings)?;
+
+    let online = wait_online(&client, &name).await?;
+    report_online(online, &name, &remote);
+    if online {
+        output::hint(&format!(
+            "Deploy to it with `merkeb deploy --server {name}`."
+        ));
+    }
+    Ok(())
+}
+
+/// `merkeb server upgrade user@host` — replace the merkeb programs on a
+/// server with this CLI's version and restart them. Apps restart with the agent.
+pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
+    let remote = remote_of(&args);
+    let info = connect(&remote)?;
+
+    let installed = remote
+        .run("ls /etc/systemd/system/merkebd.service /etc/systemd/system/merkeb-agent.service 2>/dev/null || true")?;
+    let mut names = Vec::new();
+    if installed.contains("merkebd.service") {
+        names.push("merkebd");
+    }
+    if installed.contains("merkeb-agent.service") {
+        names.push("merkeb-agent");
+    }
+    if names.is_empty() {
+        bail!("merkeb is not installed on {}.", remote.target);
+    }
+
+    output::info(&format!(
+        "Upgrading {} to {}…",
+        names.join(" and "),
+        releases::VERSION
+    ));
+    let mut settings = binary_source(&remote, &info, &args, &names)?;
+    settings.push(("ROLE", "upgrade".to_string()));
+    run_install(&remote, &info, &settings)?;
+    output::success(&format!("{} is upgraded.", remote.target));
+    Ok(())
+}

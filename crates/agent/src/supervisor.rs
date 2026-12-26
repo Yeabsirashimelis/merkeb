@@ -396,7 +396,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("paas-agent-sup-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("merkeb-agent-sup-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

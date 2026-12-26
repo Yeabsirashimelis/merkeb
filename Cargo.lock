@@ -1618,6 +1618,74 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
+name = "merkeb"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "dirs",
+ "flate2",
+ "ignore",
+ "reqwest",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "shared",
+ "tar",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "merkeb-agent"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs",
+ "flate2",
+ "futures-util",
+ "gethostname",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "shared",
+ "tar",
+ "tokio",
+ "toml",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "merkebd"
+version = "1.1.0"
+dependencies = [
+ "actix-web",
+ "bcrypt",
+ "chacha20poly1305",
+ "chrono",
+ "dirs",
+ "dotenvy",
+ "futures",
+ "jsonwebtoken",
+ "rcgen",
+ "rustls 0.23.37",
+ "rustls-pemfile 2.2.0",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shared",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1754,74 +1822,6 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
-name = "paas"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "dirs",
- "flate2",
- "ignore",
- "reqwest",
- "rpassword",
- "serde",
- "serde_json",
- "shared",
- "tar",
- "tokio",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "paas-agent"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "dirs",
- "flate2",
- "futures-util",
- "gethostname",
- "libc",
- "reqwest",
- "serde",
- "serde_json",
- "shared",
- "tar",
- "tokio",
- "toml",
- "uuid",
- "windows",
-]
-
-[[package]]
-name = "paasd"
-version = "1.0.0"
-dependencies = [
- "actix-web",
- "bcrypt",
- "chacha20poly1305",
- "chrono",
- "dirs",
- "dotenvy",
- "futures",
- "jsonwebtoken",
- "rcgen",
- "rustls 0.23.37",
- "rustls-pemfile 2.2.0",
- "serde",
- "serde_json",
- "sha2",
- "shared",
- "sqlx",
- "tokio",
- "tokio-util",
- "uuid",
-]
 
 [[package]]
 name = "parking"
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "serde",

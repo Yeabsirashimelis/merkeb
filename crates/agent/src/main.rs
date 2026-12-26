@@ -224,7 +224,7 @@ async fn main() {
         }
     };
 
-    println!("paas-agent {}", env!("CARGO_PKG_VERSION"));
+    println!("merkeb-agent {}", env!("CARGO_PKG_VERSION"));
     println!("  Server: {}", config.server);
     println!("  Data:   {}", config.data_dir.display());
     if let Some(dir) = &config.caddy_dir {

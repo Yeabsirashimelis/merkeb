@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/paasd",
-    "crates/paas",
+    "crates/merkebd",
+    "crates/merkeb",
     "crates/shared",
     "crates/agent"
 ]

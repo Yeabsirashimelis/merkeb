@@ -111,14 +111,27 @@ async fn import_dotenv(
             // The same goes for the address of the database merkeb creates.
             || (config.database.is_some() && name == shared::database::URL_ENV)
     };
-    let variables: Vec<(String, String)> = dotenv_variables(&content)
+    let (placeholders, variables): (Vec<_>, Vec<_>) = dotenv_variables(&content)
         .into_iter()
         .filter(|(name, _)| !configured(name))
-        .collect();
-    if variables.is_empty() {
+        .partition(|(_, value)| is_placeholder(value));
+    // A signing key the app makes up for itself can be made up here; a
+    // placeholder for anything else has no value worth sending.
+    let (generated, skipped): (Vec<_>, Vec<_>) = placeholders
+        .into_iter()
+        .map(|(name, _)| name)
+        .partition(|name| is_own_signing_secret(name));
+    if variables.is_empty() && generated.is_empty() {
+        if !skipped.is_empty() {
+            warn_about_placeholders(&skipped);
+        }
         return Ok(());
     }
-    let names: Vec<&str> = variables.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<&str> = variables
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(generated.iter().map(String::as_str))
+        .collect();
 
     let import = match choice {
         Some(choice) => choice,
@@ -143,14 +156,13 @@ async fn import_dotenv(
         return Ok(());
     }
 
+    let fresh = generated.iter().map(|name| (name.clone(), random_secret()));
     let mut stored = 0;
-    for (name, value) in &variables {
+    for (name, value) in variables.into_iter().chain(fresh) {
         let saved: Result<SecretChange> = client
             .put(
                 &format!("/apps/{app_id}/secrets/{name}?restart=false"),
-                &SecretValue {
-                    value: value.clone(),
-                },
+                &SecretValue { value },
             )
             .await;
         match saved {
@@ -161,7 +173,64 @@ async fn import_dotenv(
     output::success(&format!(
         "Stored {stored} variable(s) from .env as secrets. Change them with `merkeb secret set`."
     ));
+    if !generated.is_empty() {
+        output::hint(&format!(
+            "{} held a placeholder in .env, so a random value was generated for the server.",
+            generated.join(", ")
+        ));
+    }
+    if !skipped.is_empty() {
+        warn_about_placeholders(&skipped);
+    }
     Ok(())
+}
+
+fn warn_about_placeholders(names: &[String]) {
+    output::warn(&format!(
+        "Left out {} that still hold placeholder values in .env: {}",
+        names.len(),
+        names.join(", ")
+    ));
+    output::hint("The app runs without them. Give it real ones with `merkeb secret set NAME`.");
+}
+
+/// Whether a value is the stand-in an example file ships with, such as
+/// `your-api-key`, rather than something that could work.
+fn is_placeholder(value: &str) -> bool {
+    let value = value.trim().to_lowercase();
+    const MARKS: &[&str] = &[
+        "your-",
+        "your_",
+        "changeme",
+        "change-me",
+        "change_me",
+        "change-this",
+        "change_this",
+        "change-in-production",
+        "replace-me",
+        "replace_me",
+        "placeholder",
+    ];
+    MARKS.iter().any(|mark| value.contains(mark))
+        || (value.starts_with('<') && value.ends_with('>'))
+        || (value.len() >= 3 && value.chars().all(|c| c == 'x'))
+        || value == "todo"
+        || value == "secret"
+}
+
+/// Whether a variable is a key the app signs its own sessions or tokens
+/// with. Any long random value does for those, unlike a key issued by
+/// someone else.
+fn is_own_signing_secret(name: &str) -> bool {
+    let name = name.to_uppercase();
+    const EXACT: &[&str] = &["SECRET_KEY", "SECRET_KEY_BASE", "APP_SECRET", "AUTH_SECRET"];
+    const OWN: &[&str] = &["JWT", "SESSION", "COOKIE", "NEXTAUTH", "TOKEN_SECRET"];
+    EXACT.contains(&name.as_str())
+        || (name.contains("SECRET") && OWN.iter().any(|part| name.contains(part)))
+}
+
+fn random_secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// Id of the newest log line, so only lines from this deploy are shown.
@@ -566,6 +635,56 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholders_are_told_from_real_values() {
+        for value in [
+            "your-vapid-public-key",
+            "your_api_key_here",
+            "Your-App-Password",
+            "JobTrack <your-email@gmail.com>",
+            "<paste key>",
+            "changeme",
+            "super-secret-change-in-production",
+            "xxxx",
+        ] {
+            assert!(is_placeholder(value), "{value}");
+        }
+        for value in [
+            "smtp.gmail.com",
+            "587",
+            "false",
+            "BPc9F0aX_real-looking-key",
+            "postgresql://dev:dev@localhost:5432/shop",
+            "me@yourcompany.com",
+        ] {
+            assert!(!is_placeholder(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn only_the_apps_own_signing_keys_are_generated() {
+        for name in [
+            "JWT_SECRET",
+            "SESSION_SECRET",
+            "NEXTAUTH_SECRET",
+            "SECRET_KEY",
+            "jwt_refresh_secret",
+        ] {
+            assert!(is_own_signing_secret(name), "{name}");
+        }
+        for name in [
+            "STRIPE_SECRET_KEY",
+            "GITHUB_CLIENT_SECRET",
+            "SMTP_PASS",
+            "VAPID_PRIVATE_KEY",
+            "JWT_EXPIRES_IN",
+        ] {
+            assert!(!is_own_signing_secret(name), "{name}");
+        }
+        assert_eq!(random_secret().len(), 64);
+        assert_ne!(random_secret(), random_secret());
+    }
 
     #[test]
     fn the_port_and_blank_values_are_not_taken_from_dotenv() {

@@ -6,6 +6,7 @@ mod config;
 mod detect;
 mod output;
 mod pack;
+mod project;
 mod releases;
 mod ssh;
 

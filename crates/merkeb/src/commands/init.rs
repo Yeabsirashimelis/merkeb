@@ -48,7 +48,9 @@ pub fn parse_dotenv(content: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
+/// The configuration for what was detected in `dir`, named after the
+/// directory.
+pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
     let folder = dir
         .file_name()
         .context("Could not read the directory name")?
@@ -65,6 +67,7 @@ fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         health_path: None,
         stop_timeout: None,
         id: None,
+        mounts: None,
         env: None,
     })
 }
@@ -85,6 +88,12 @@ pub fn create_config() -> Result<MerkebConfig> {
     config::save_config(&config)?;
 
     output::success(&format!("Created {CONFIG_FILE} for a {kind} project"));
+    describe(&config);
+    Ok(config)
+}
+
+/// Print what a configuration will do, one line per setting.
+pub fn describe(config: &MerkebConfig) {
     output::hint(&format!("name     {}", config.name));
     if let Some(runtime) = &config.runtime {
         output::hint(&format!(
@@ -102,7 +111,12 @@ pub fn create_config() -> Result<MerkebConfig> {
         Some(dir) => output::hint(&format!("serves   the files in {dir}/ after the build")),
         None => output::hint(&format!("command  {}", config.command)),
     }
-    Ok(config)
+    for (path, service) in config.mounts.iter().flatten() {
+        output::hint(&format!("serves   {service} under {path}"));
+    }
+    for (name, value) in config.env.iter().flatten() {
+        output::hint(&format!("env      {name} = {value}"));
+    }
 }
 
 pub fn init_project() -> Result<()> {

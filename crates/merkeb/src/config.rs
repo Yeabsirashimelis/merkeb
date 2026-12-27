@@ -47,6 +47,12 @@ pub struct MerkebConfig {
     /// Set by the first deploy. Ties this directory to an app on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    /// Paths of this app's address that another service of the project
+    /// answers: `"/api" = "backend"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<BTreeMap<String, String>>,
+    /// Environment variables. `${url}` stands for this app's address and
+    /// `${service.url}` for that of another service of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
 }
@@ -82,10 +88,22 @@ pub fn config_exists() -> bool {
 /// Load `merkeb.toml` from the current directory.
 pub fn load_config() -> Result<MerkebConfig> {
     if !config_exists() {
-        bail!("No {CONFIG_FILE} in this directory. Run `merkeb init` to create one.");
+        bail!("No {CONFIG_FILE} in this directory. Run `merkeb deploy` to create one and deploy.");
     }
+    load_config_in(Path::new("."))
+}
+
+/// Load the `merkeb.toml` of the app in `dir`.
+pub fn load_config_in(dir: &Path) -> Result<MerkebConfig> {
+    let path = dir.join(CONFIG_FILE);
     let content =
-        fs::read_to_string(CONFIG_FILE).with_context(|| format!("Failed to read {CONFIG_FILE}"))?;
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    if let Ok(Some(project)) = crate::project::load(dir) {
+        bail!(
+            "This is a project with several services ({}). Run this command inside the directory of one of them; only `merkeb deploy` works on all of them at once.",
+            project.services.join(", ")
+        );
+    }
     parse_config(&content)
 }
 
@@ -116,8 +134,13 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
 }
 
 pub fn save_config(config: &MerkebConfig) -> Result<()> {
+    save_config_in(Path::new("."), config)
+}
+
+pub fn save_config_in(dir: &Path, config: &MerkebConfig) -> Result<()> {
     let content = toml::to_string_pretty(config).context("Failed to serialize merkeb.toml")?;
-    fs::write(CONFIG_FILE, content).with_context(|| format!("Failed to write {CONFIG_FILE}"))
+    let path = dir.join(CONFIG_FILE);
+    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))
 }
 
 #[cfg(test)]

@@ -1,0 +1,602 @@
+//! Databases on the users' servers, and their backups.
+//!
+//! merkebd keeps what should exist and stores the backups. The agent on the
+//! server does the work: it is told about it in its spec and reports back
+//! through the `/agent/…` endpoints at the end of this file.
+
+use crate::auth::{AgentAuth, AuthUser};
+use crate::error::{ApiError, ApiResult};
+use crate::repo::databases::{self, Stored};
+use crate::repo::{agents, apps};
+use crate::state::AppState;
+use actix_web::{HttpResponse, web};
+use chrono::Duration;
+use futures::StreamExt;
+use shared::database::{
+    self, CreateDatabase, DatabaseReport, DatabaseSpec, DatabaseUrl, JobResult, RestoreRequest,
+};
+use std::path::Path;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+/// Port PostgreSQL listens on unless the agent reported another.
+const DEFAULT_PORT: i64 = 5432;
+/// Automatic backups are made this often, and this many are kept.
+const BACKUP_EVERY_HOURS: i64 = 24;
+const KEEP_AUTOMATIC: i64 = 7;
+/// How many copies made before a restore, and dumps uploaded to restore,
+/// are kept.
+const KEEP_BEFORE_RESTORE: i64 = 5;
+const KEEP_UPLOADED: i64 = 3;
+
+fn new_password() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// The address apps on the same server reach the database at.
+pub fn url(state: &AppState, stored: &Stored) -> Result<String, String> {
+    let password = state.vault.unseal(&stored.password)?;
+    Ok(format!(
+        "postgresql://{name}:{password}@127.0.0.1:{port}/{name}",
+        name = stored.name,
+        port = stored.port.unwrap_or(DEFAULT_PORT)
+    ))
+}
+
+async fn owned(state: &AppState, user: &AuthUser, name: &str) -> ApiResult<Stored> {
+    databases::find(&state.db, user.id, name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("No database named '{name}'")))
+}
+
+/// Replace the processes of the apps connected to a database, so they see a
+/// change of its address.
+async fn restart_attached(state: &AppState, id: Uuid) -> ApiResult<()> {
+    for app_id in databases::attached_apps(&state.db, id).await? {
+        apps::restart_if_running(&state.db, app_id).await?;
+    }
+    Ok(())
+}
+
+/// Connect an app to a database on the same server.
+async fn attach_app(
+    state: &AppState,
+    user: &AuthUser,
+    stored: &Stored,
+    app_id: Uuid,
+) -> ApiResult<()> {
+    let agent = apps::agent_of(&state.db, app_id, user.id)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::RowNotFound => ApiError::not_found("App not found"),
+            other => other.into(),
+        })?;
+    if agent != Some(stored.agent_id) {
+        return Err(ApiError::bad_request(format!(
+            "The database '{}' is on another server than the app. An app can only use a database on its own server.",
+            stored.name
+        )));
+    }
+    databases::attach(&state.db, stored.id, app_id).await?;
+    Ok(())
+}
+
+/// `GET /databases`
+pub async fn list(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
+    Ok(HttpResponse::Ok().json(databases::list(&state.db, user.id).await?))
+}
+
+/// `POST /databases` — create a database, or try again one that failed.
+/// With `app`, the app is connected to it.
+pub async fn create(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    body: web::Json<CreateDatabase>,
+) -> ApiResult<HttpResponse> {
+    let name = body.name.trim().to_string();
+    database::validate_name(&name).map_err(ApiError::bad_request)?;
+
+    if let Some(existing) = databases::find(&state.db, user.id, &name).await? {
+        if existing.status == database::DELETING {
+            return Err(ApiError::conflict(format!(
+                "The database '{name}' is being deleted"
+            )));
+        }
+        if let Some(app_id) = body.app {
+            attach_app(&state, &user, &existing, app_id).await?;
+        }
+        if existing.status == database::FAILED {
+            databases::set_status(&state.db, existing.id, database::CREATING, None, None).await?;
+        }
+        state.notify_agents();
+        return Ok(HttpResponse::Ok().json(databases::get(&state.db, existing.id).await?));
+    }
+    if databases::name_taken(&state.db, &name).await? {
+        return Err(ApiError::conflict(format!(
+            "The name '{name}' is taken by another user's database"
+        )));
+    }
+
+    let agent_id = match (body.app, body.server.as_deref().map(str::trim)) {
+        (Some(app_id), _) => apps::agent_of(&state.db, app_id, user.id)
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::RowNotFound => ApiError::not_found("App not found"),
+                other => other.into(),
+            })?
+            .ok_or_else(|| ApiError::bad_request("The app is not on any server"))?,
+        (None, Some(server)) if !server.is_empty() => {
+            agents::find_by_name(&state.db, server)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("Server '{server}' not found")))?
+                .id
+        }
+        _ => {
+            let servers = agents::list(&state.db).await?;
+            match servers.as_slice() {
+                [] => {
+                    return Err(ApiError::bad_request(
+                        "No servers yet. Add one with `merkeb server add`.",
+                    ));
+                }
+                [only] => only.id,
+                several => {
+                    let names: Vec<_> = several.iter().map(|s| s.name.as_str()).collect();
+                    return Err(ApiError::bad_request(format!(
+                        "Several servers exist ({}). Choose one with --server.",
+                        names.join(", ")
+                    )));
+                }
+            }
+        }
+    };
+
+    let sealed = state.vault.seal(&new_password());
+    let id = databases::create(&state.db, user.id, agent_id, &name, &sealed).await?;
+    if let Some(app_id) = body.app {
+        databases::attach(&state.db, id, app_id).await?;
+    }
+    state.notify_agents();
+    Ok(HttpResponse::Created().json(databases::get(&state.db, id).await?))
+}
+
+/// `GET /databases/{name}`
+pub async fn get(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
+}
+
+/// `GET /databases/{name}/url` — the address, password included.
+pub async fn get_url(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let url = url(&state, &stored).map_err(ApiError::internal)?;
+    Ok(HttpResponse::Ok().json(DatabaseUrl { url }))
+}
+
+/// `DELETE /databases/{name}` — drop the database and its backups. The row
+/// goes once the agent says the database is gone.
+pub async fn delete(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    databases::set_status(&state.db, stored.id, database::DELETING, None, None).await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
+}
+
+/// `PUT /databases/{name}/apps/{app}` — give an app the database's address.
+pub async fn attach(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, app_id) = path.into_inner();
+    let stored = owned(&state, &user, &name).await?;
+    attach_app(&state, &user, &stored, app_id).await?;
+    apps::restart_if_running(&state.db, app_id).await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
+}
+
+/// `DELETE /databases/{name}/apps/{app}`
+pub async fn detach(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, app_id) = path.into_inner();
+    let stored = owned(&state, &user, &name).await?;
+    if databases::detach(&state.db, stored.id, app_id).await? == 0 {
+        return Err(ApiError::not_found(format!(
+            "That app is not connected to '{name}'"
+        )));
+    }
+    apps::restart_if_running(&state.db, app_id).await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
+}
+
+// ── Backups ────────────────────────────────────────────────────────────────
+
+fn must_be_ready(stored: &Stored) -> ApiResult<()> {
+    if stored.status != database::READY {
+        return Err(ApiError::conflict(format!(
+            "The database '{}' is not ready ({})",
+            stored.name,
+            stored.status.to_lowercase()
+        )));
+    }
+    Ok(())
+}
+
+/// Write a request body to `path`, through a temporary file. Returns its size.
+async fn save_body(mut payload: web::Payload, path: &Path) -> ApiResult<u64> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temp = path.with_extension("part");
+    let mut file = tokio::fs::File::create(&temp).await?;
+    let mut size: u64 = 0;
+    let mut failure: Option<ApiError> = None;
+    while let Some(chunk) = payload.next().await {
+        match chunk {
+            Ok(bytes) => {
+                size += bytes.len() as u64;
+                if let Err(e) = file.write_all(&bytes).await {
+                    failure = Some(e.into());
+                    break;
+                }
+            }
+            Err(e) => {
+                failure = Some(ApiError::bad_request(format!("Upload interrupted: {e}")));
+                break;
+            }
+        }
+    }
+    if failure.is_none() && size == 0 {
+        failure = Some(ApiError::bad_request("The backup is empty"));
+    }
+    if failure.is_none()
+        && let Err(e) = file.flush().await
+    {
+        failure = Some(e.into());
+    }
+    drop(file);
+    if let Some(e) = failure {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e);
+    }
+    tokio::fs::rename(&temp, path).await?;
+    Ok(size)
+}
+
+async fn send_file(path: &Path) -> ApiResult<HttpResponse> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ApiError::not_found("The backup's file is no longer stored"))?;
+    let size = file.metadata().await?.len();
+    Ok(HttpResponse::Ok()
+        .content_type("application/octet-stream")
+        .insert_header(("X-Archive-Size", size.to_string()))
+        .streaming(ReaderStream::new(file)))
+}
+
+/// `GET /databases/{name}/backups`
+pub async fn list_backups(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    Ok(HttpResponse::Ok().json(databases::backups(&state.db, stored.id).await?))
+}
+
+/// `POST /databases/{name}/backups` — ask the agent for a backup now.
+pub async fn request_backup(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    must_be_ready(&stored)?;
+    let id =
+        databases::add_backup(&state.db, stored.id, database::MANUAL, database::PENDING, 0).await?;
+    state.notify_agents();
+    let backup = databases::backup_of(&state.db, stored.id, id).await?;
+    Ok(HttpResponse::Created().json(backup))
+}
+
+/// `PUT /databases/{name}/backups` — store a dump made elsewhere, to restore
+/// from.
+pub async fn upload_backup(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+    payload: web::Payload,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let id = databases::add_backup(
+        &state.db,
+        stored.id,
+        database::UPLOADED,
+        database::PENDING,
+        0,
+    )
+    .await?;
+    match save_body(payload, &state.backup_path(stored.id, id)).await {
+        Ok(size) => {
+            databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
+        }
+        Err(e) => {
+            databases::delete_backup(&state.db, id).await?;
+            return Err(e);
+        }
+    }
+    let backup = databases::backup_of(&state.db, stored.id, id).await?;
+    Ok(HttpResponse::Created().json(backup))
+}
+
+async fn owned_backup(
+    state: &AppState,
+    user: &AuthUser,
+    name: &str,
+    id: Uuid,
+) -> ApiResult<(Stored, shared::database::BackupInfo)> {
+    let stored = owned(state, user, name).await?;
+    let backup = databases::backup_of(&state.db, stored.id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    Ok((stored, backup))
+}
+
+/// `GET /databases/{name}/backups/{id}`
+pub async fn get_backup(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, id) = path.into_inner();
+    let (_, backup) = owned_backup(&state, &user, &name, id).await?;
+    Ok(HttpResponse::Ok().json(backup))
+}
+
+/// `GET /databases/{name}/backups/{id}/file`
+pub async fn download_backup(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, id) = path.into_inner();
+    let (stored, backup) = owned_backup(&state, &user, &name, id).await?;
+    if backup.status != database::READY {
+        return Err(ApiError::conflict("That backup is not finished"));
+    }
+    send_file(&state.backup_path(stored.id, id)).await
+}
+
+/// `DELETE /databases/{name}/backups/{id}`
+pub async fn delete_backup(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, id) = path.into_inner();
+    let (stored, _) = owned_backup(&state, &user, &name, id).await?;
+    databases::delete_backup(&state.db, id).await?;
+    let _ = tokio::fs::remove_file(state.backup_path(stored.id, id)).await;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": id })))
+}
+
+/// `POST /databases/{name}/restores` — replace the contents of the database
+/// with those of a backup. What it held is saved as a backup first.
+pub async fn request_restore(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+    body: web::Json<RestoreRequest>,
+) -> ApiResult<HttpResponse> {
+    let (stored, backup) = owned_backup(&state, &user, &path.into_inner(), body.backup).await?;
+    must_be_ready(&stored)?;
+    if backup.status != database::READY {
+        return Err(ApiError::conflict("That backup is not finished"));
+    }
+    let safety = databases::add_backup(
+        &state.db,
+        stored.id,
+        database::BEFORE_RESTORE,
+        database::PENDING,
+        0,
+    )
+    .await?;
+    let id = databases::add_restore(&state.db, stored.id, backup.id, safety).await?;
+    // Restores leave copies behind. Only the latest are worth keeping.
+    for (reason, keep) in [
+        (database::BEFORE_RESTORE, KEEP_BEFORE_RESTORE),
+        (database::UPLOADED, KEEP_UPLOADED),
+    ] {
+        for old in databases::prune(&state.db, stored.id, reason, keep).await? {
+            let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
+        }
+    }
+    state.notify_agents();
+    let restore = databases::restore_of(&state.db, stored.id, id).await?;
+    Ok(HttpResponse::Created().json(restore))
+}
+
+/// `GET /databases/{name}/restores/{id}`
+pub async fn get_restore(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(String, Uuid)>,
+) -> ApiResult<HttpResponse> {
+    let (name, id) = path.into_inner();
+    let stored = owned(&state, &user, &name).await?;
+    let restore = databases::restore_of(&state.db, stored.id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Restore not found"))?;
+    Ok(HttpResponse::Ok().json(restore))
+}
+
+/// Ask for the automatic backups that are due and drop the oldest ones.
+/// Called regularly by the server.
+pub async fn schedule_backups(state: &AppState) -> Result<(), sqlx::Error> {
+    let due = databases::due_for_backup(&state.db, Duration::hours(BACKUP_EVERY_HOURS)).await?;
+    for id in &due {
+        databases::add_backup(&state.db, *id, database::AUTOMATIC, database::PENDING, 0).await?;
+        for old in databases::prune(&state.db, *id, database::AUTOMATIC, KEEP_AUTOMATIC).await? {
+            let _ = tokio::fs::remove_file(state.backup_path(*id, old)).await;
+        }
+    }
+    if !due.is_empty() {
+        state.notify_agents();
+    }
+    Ok(())
+}
+
+// ── The agent's side ───────────────────────────────────────────────────────
+
+/// The databases of an agent's server and the work waiting on them, for its
+/// spec.
+pub async fn specs_for_agent(state: &AppState, agent_id: Uuid) -> ApiResult<Vec<DatabaseSpec>> {
+    let mut specs = Vec::new();
+    for stored in databases::for_agent(&state.db, agent_id).await? {
+        let password = match state.vault.unseal(&stored.password) {
+            Ok(password) => password,
+            Err(e) => {
+                eprintln!("Database '{}' was skipped: {e}", stored.name);
+                continue;
+            }
+        };
+        let ready = stored.status == database::READY;
+        specs.push(DatabaseSpec {
+            id: stored.id,
+            backups: if ready {
+                databases::pending_backups(&state.db, stored.id).await?
+            } else {
+                Vec::new()
+            },
+            restores: if ready {
+                databases::pending_restores(&state.db, stored.id).await?
+            } else {
+                Vec::new()
+            },
+            name: stored.name,
+            engine: stored.engine,
+            password,
+            status: stored.status,
+        });
+    }
+    Ok(specs)
+}
+
+/// `POST /agent/databases/{id}/status` — the database was created, could not
+/// be, or is gone.
+pub async fn agent_status(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+    body: web::Json<DatabaseReport>,
+) -> ApiResult<HttpResponse> {
+    let stored = databases::find_for_agent(&state.db, agent.id, path.into_inner())
+        .await?
+        .ok_or_else(|| ApiError::not_found("Database not found"))?;
+
+    match body.status.as_str() {
+        database::DELETED if stored.status == database::DELETING => {
+            databases::delete(&state.db, stored.id).await?;
+            let _ = tokio::fs::remove_dir_all(state.backup_dir(stored.id)).await;
+        }
+        database::READY if stored.status == database::CREATING => {
+            databases::set_status(&state.db, stored.id, database::READY, None, body.port).await?;
+            restart_attached(&state, stored.id).await?;
+            state.notify_agents();
+        }
+        database::FAILED if stored.status != database::READY => {
+            // A database that could not be dropped is still there.
+            let status = if stored.status == database::DELETING {
+                database::READY
+            } else {
+                database::FAILED
+            };
+            databases::set_status(&state.db, stored.id, status, body.message.as_deref(), None)
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}
+
+/// `PUT /agent/backups/{id}` — the finished backup.
+pub async fn agent_upload_backup(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+    payload: web::Payload,
+) -> ApiResult<HttpResponse> {
+    let id = path.into_inner();
+    let database_id = databases::backup_for_agent(&state.db, agent.id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    let size = save_body(payload, &state.backup_path(database_id, id)).await?;
+    databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "size": size })))
+}
+
+/// `POST /agent/backups/{id}/failed`
+pub async fn agent_backup_failed(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+    body: web::Json<JobResult>,
+) -> ApiResult<HttpResponse> {
+    let id = path.into_inner();
+    databases::backup_for_agent(&state.db, agent.id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    databases::finish_backup(&state.db, id, database::FAILED, 0, body.message.as_deref()).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}
+
+/// `GET /agent/backups/{id}` — a backup to restore.
+pub async fn agent_download_backup(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let id = path.into_inner();
+    let database_id = databases::backup_for_agent(&state.db, agent.id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    send_file(&state.backup_path(database_id, id)).await
+}
+
+/// `POST /agent/restores/{id}` — how a restore ended.
+pub async fn agent_restore_done(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+    body: web::Json<JobResult>,
+) -> ApiResult<HttpResponse> {
+    let id = path.into_inner();
+    if !databases::restore_for_agent(&state.db, agent.id, id).await? {
+        return Err(ApiError::not_found("Restore not found"));
+    }
+    let status = if body.ok {
+        database::READY
+    } else {
+        database::FAILED
+    };
+    databases::finish_restore(&state.db, id, status, body.message.as_deref()).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}

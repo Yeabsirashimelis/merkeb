@@ -3,7 +3,7 @@
 
 use crate::auth::AgentAuth;
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{agents, apps, logs, releases, secrets};
+use crate::repo::{agents, apps, databases, logs, releases, secrets};
 use crate::state::AppState;
 use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
@@ -46,6 +46,17 @@ pub async fn spec(
     let mut apps = apps::specs_for_agent(&state.db, agent.id).await?;
     // Secrets join the environment here, and win over merkeb.toml on a clash.
     for app in &mut apps {
+        // The address of the app's database, unless a secret replaces it.
+        if let Some(stored) = databases::ready_for_app(&state.db, app.app_id).await? {
+            match crate::routes::databases::url(&state, &stored) {
+                Ok(url) => {
+                    app.config
+                        .env
+                        .insert(shared::database::URL_ENV.to_string(), url);
+                }
+                Err(e) => eprintln!("Database of app '{}' was skipped: {e}", app.name),
+            }
+        }
         for (name, sealed) in secrets::sealed_for_app(&state.db, app.app_id).await? {
             match state.vault.unseal(&sealed) {
                 Ok(value) => {
@@ -55,7 +66,12 @@ pub async fn spec(
             }
         }
     }
-    Ok(HttpResponse::Ok().json(SpecResponse { revision, apps }))
+    let databases = crate::routes::databases::specs_for_agent(&state, agent.id).await?;
+    Ok(HttpResponse::Ok().json(SpecResponse {
+        revision,
+        apps,
+        databases,
+    }))
 }
 
 /// `POST /agent/report` — the agent's view of itself and its apps.

@@ -10,6 +10,7 @@ use std::fmt;
 use std::str::FromStr;
 use uuid::Uuid;
 
+pub mod database;
 pub mod runtime;
 
 /// Header carrying the agent API key on every agent request.
@@ -361,6 +362,9 @@ pub struct SpecResponse {
     /// Opaque marker. Passing it back makes the next request wait for a change.
     pub revision: u64,
     pub apps: Vec<AppSpec>,
+    /// Databases this agent looks after.
+    #[serde(default)]
+    pub databases: Vec<database::DatabaseSpec>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]

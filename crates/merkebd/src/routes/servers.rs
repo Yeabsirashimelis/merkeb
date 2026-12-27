@@ -98,6 +98,13 @@ pub async fn remove_server(
         )));
     }
 
+    let databases = crate::repo::databases::count_for_agent(&state.db, server.id).await?;
+    if databases > 0 && !query.force {
+        return Err(ApiError::conflict(format!(
+            "Server '{name}' still has {databases} database(s). Delete them first with `merkeb db delete`, or remove the server with --force: merkeb then forgets them and their backups, and the data stays on the server."
+        )));
+    }
+
     agents::delete(&state.db, server.id).await?;
     state.notify_agents();
     Ok(HttpResponse::Ok().json(serde_json::json!({ "removed": name })))

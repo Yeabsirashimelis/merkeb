@@ -5,45 +5,84 @@ Deploy apps to your own servers with one command.
 *Merkeb* (መርከብ) is the Amharic word for "ship".
 
 merkeb is a small platform you install on a Linux machine you control: a
-VPS, a home server, a spare computer. After that, `merkeb deploy` in a project
-directory uploads the code, builds it, starts it, restarts it if it crashes,
-and puts it behind HTTPS on your domain. There is no hosting account and no
-per-app bill: the servers are yours.
+VPS, a home server, a spare computer. There is no hosting account and no
+per-app bill: the servers are yours. Three commands take you from a fresh
+server to a running app:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeabsirashimelis/merkeb/master/install.sh | sh   # 1. the CLI, on your computer
+merkeb setup root@203.0.113.10    # 2. your server, once
+merkeb deploy                     # 3. in your project
+```
+
+You do not write a config file, install Node.js or Python on the server,
+create a database, pick ports or set up certificates. `merkeb deploy` looks
+at the project and does those things. This is a project with a Next.js
+front end and an API that uses PostgreSQL, deployed for the first time:
 
 ```
 $ merkeb deploy
-→ Packing shop…
-→ Uploading release v3 (41 files, 212 KB)…
-→ Waiting for the app to start…
-12:04:10 sys Building: npm install
-12:04:16 sys Starting: npm start
-12:04:17 sys Listening on port 3000, health check /healthz passed
-✔ shop is running (release v3)
-  https://shop.example.com
+✔ Found 2 services in shop
+
+→ backend: Hono
+  runtime  node@24 (installed on the server for you)
+  build    npm ci --include=dev && npx prisma generate && npm run build
+  release  npx prisma migrate deploy (runs before each start)
+  command  npm start
+  database PostgreSQL (created on the server for you, backed up daily)
+
+→ frontend: Next.js
+  runtime  node@24 (installed on the server for you)
+  build    npm ci --include=dev && npm run build
+  command  npm start
+  serves   backend under /api
+  env      NEXT_PUBLIC_API_URL = ${url}/api
+
+✔ Database 'shop_backend' is ready. The app finds it in DATABASE_URL.
+✔ shop-backend is running (release v1)
+✔ shop-frontend is running (release v1)
+
+✔ shop is live:
+  backend      https://shop-backend.203.0.113.10.sslip.io
+  frontend     https://shop-frontend.203.0.113.10.sslip.io
 ```
 
 ## What you get
 
-- **One-command deploys** from your laptop. No Git server, no Docker, no SSH
-  session: the CLI packs the directory and the server does the rest.
-- **Automatic HTTPS** for your domains, with certificates issued and renewed
-  by Caddy.
-- **Crash recovery**: apps are restarted with a growing delay, and come back
-  by themselves after a server reboot.
-- **Health checks**: an app that stops answering is restarted.
+- **Deploys with no configuration.** merkeb recognises Node.js, Python, Go
+  and Rust projects and the common frameworks, and works out the build,
+  the migrations and the start command. What it decided is written to
+  `merkeb.toml`, which you can edit.
+- **The right runtime, installed for you.** The Node.js, Python, Go, Rust,
+  Bun or Deno version the project asks for is installed on the server by
+  the first deploy that needs it.
+- **A working HTTPS address at once.** Every app gets
+  `https://<app>.<server-ip>.sslip.io` with a real certificate, and your
+  own domains with one more command.
+- **Databases.** A project that uses PostgreSQL gets a database on the
+  server, backed up every day, with `merkeb db backup`, `restore` and
+  `download` when you need them.
+- **Front end and API together.** A project with several services deploys
+  from its root, and the `localhost` addresses the services use to find
+  each other are replaced with the real ones.
+- **Secrets** encrypted on the server and out of your repository. A local
+  `.env` is offered for import on the first deploy and never uploaded.
+- **Crash recovery and health checks**: apps are restarted with a growing
+  delay, restarted when they stop answering, and come back by themselves
+  after a reboot.
 - **Rollback** to any recent release in seconds, without uploading anything.
-- **Encrypted secrets** that stay on the server and out of your repository.
 - **Logs** streamed to your terminal with `merkeb logs -f`.
+- **Static sites** served straight from the build output.
 - **Several servers and several users**. Each user sees only their own apps.
 
-Apps run directly on the server as ordinary processes, so anything that
-starts with a command works: Node.js, Python, Go, Rust, a static binary.
+Apps run directly on the server as ordinary processes: no Docker, no Git
+server, no SSH session. Anything that starts with a command works.
 
 ## Quick start
 
 You need a Linux server with systemd that you can reach over SSH as root (or
-as a user with passwordless sudo). Node.js, Python, Go and the other
-[supported runtimes](#runtimes) are installed for you on the first deploy.
+as a user with passwordless sudo), with ports 80, 443 and 8443 open in its
+firewall. A machine with 1 GB of memory is enough to start.
 
 **1. Install the CLI on your computer**
 
@@ -65,32 +104,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 merkeb setup root@203.0.113.10
 ```
 
-This installs everything on the server over SSH, asks you to choose an
+This installs merkeb on the server over SSH, asks you to choose an
 administrator username and password, and logs you in. It takes a few
-minutes. Open ports 80, 443 and 8443 in the server's firewall.
+minutes and is done once per server. A server with less than 2 GB of memory
+also gets 2 GB of swap space, so builds are not killed for lack of memory
+(`--no-swap` skips this).
 
-A server with less than 2 GB of memory also gets 2 GB of swap space, so
-builds are not killed for lack of memory (`--no-swap` skips this).
-
-**3. Deploy an app**
+**3. Deploy**
 
 ```sh
 cd my-project
 merkeb deploy
 ```
 
-The first deploy looks at the project, works out how to build and run it
-(see [what merkeb recognises](#what-merkeb-recognises)) and writes that to
-`merkeb.toml`, which you can edit. If the project has a `.env` file, it
-offers to store its values on the server as encrypted secrets; the file
-itself is never uploaded. `merkeb init` writes `merkeb.toml` without
-deploying, if you want to look first.
+The first deploy:
 
-The deploy ends by printing the app's address, for example
-`https://my-project.203.0.113.10.sslip.io`. It works without any DNS setup
-and has a real certificate, usually within a minute of the first deploy.
+- works out how to build and run the project (see
+  [what merkeb recognises](#what-merkeb-recognises)) and writes it to
+  `merkeb.toml`;
+- installs the [runtime](#runtimes) the project needs;
+- creates a PostgreSQL [database](#databases) if the project uses one;
+- offers to store the values of a `.env` file as encrypted secrets. Example
+  values such as `your-api-key` are left out, and a placeholder
+  `JWT_SECRET` or `SESSION_SECRET` is replaced by a generated one;
+- builds the project, runs its migrations and starts it;
+- prints its address, for example
+  `https://my-project.203.0.113.10.sslip.io`. It needs no DNS setup and has
+  a real certificate, usually within a minute.
 
-**4. Use your own domain**
+Later deploys are the same command. `merkeb init` writes `merkeb.toml`
+without deploying, if you want to look first.
+
+**Use your own domain**
 
 Point the domain's DNS at the server, then:
 
@@ -107,7 +152,7 @@ usually within a minute.
 | --- | --- |
 | `merkeb setup user@host` | Install merkeb on your first server and log in |
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
-| `merkeb deploy` | Upload this project, build it and run it |
+| `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them |
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
@@ -416,6 +461,12 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 - On Windows, apps are stopped immediately rather than asked to shut down
   first.
 - Apps restart when the agent restarts, including on upgrades.
+- Every release runs in a fresh directory. Files an app writes next to its
+  code, such as uploads or a SQLite file, are gone after the next deploy:
+  keep such data in a database, or in a directory outside the app's own.
+- A deploy stops the running release before it builds the new one, so a
+  build that fails leaves the app down until `merkeb rollback` or the next
+  deploy.
 - Databases are PostgreSQL, on the same server as the app. Installing it
   automatically is tested on Ubuntu; the installer also covers Fedora-like
   and Arch-like systems.

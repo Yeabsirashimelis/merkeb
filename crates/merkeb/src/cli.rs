@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 
 /// Deploy apps to your own servers with one command.
 #[derive(Debug, Parser)]
@@ -97,6 +98,9 @@ pub enum Commands {
         /// Do not give a new app an automatic address
         #[arg(long)]
         no_domain: bool,
+        /// Do not create the database the project was found to need
+        #[arg(long)]
+        no_database: bool,
         /// On the first deploy, store the variables in .env as secrets without asking
         #[arg(long, conflicts_with = "no_import_env")]
         import_env: bool,
@@ -152,6 +156,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: DomainAction,
     },
+    /// Manage databases on the server, their backups and restores
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Manage the servers apps run on
     Server {
         #[command(subcommand)]
@@ -181,6 +190,66 @@ pub enum EnvAction {
     List,
     /// Remove a variable
     Remove { key: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbAction {
+    /// Create a PostgreSQL database on the server. In an app's directory it is
+    /// named after the app and the app is given its address in DATABASE_URL
+    Create {
+        name: Option<String>,
+        /// Server to create it on
+        #[arg(short, long)]
+        server: Option<String>,
+    },
+    /// List your databases
+    List,
+    /// Print the address of a database, password included
+    Url { name: Option<String> },
+    /// Give the app in this directory the address of a database
+    Connect { name: Option<String> },
+    /// Stop giving the app in this directory the address of a database
+    Disconnect { name: Option<String> },
+    /// Back a database up now. One is made every day without asking
+    Backup {
+        name: Option<String>,
+        /// Also save the backup on this computer, optionally at this path
+        #[arg(long, value_name = "FILE", num_args = 0..=1)]
+        download: Option<Option<PathBuf>>,
+    },
+    /// List the backups of a database
+    Backups { name: Option<String> },
+    /// Save a backup on this computer: the newest, or the one given
+    Download {
+        /// Start of the backup's id, from `merkeb db backups`
+        backup: Option<String>,
+        /// Database, when you have several
+        #[arg(long)]
+        db: Option<String>,
+        /// Where to save it
+        #[arg(long, value_name = "FILE")]
+        to: Option<PathBuf>,
+    },
+    /// Replace the contents of a database with a backup or a dump file
+    Restore {
+        name: Option<String>,
+        /// Start of the backup's id, from `merkeb db backups`
+        #[arg(long, conflicts_with = "file")]
+        backup: Option<String>,
+        /// A dump on this computer: from `merkeb db download`, `pg_dump`, or SQL
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Delete a database, its contents and its backups
+    Delete {
+        name: String,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

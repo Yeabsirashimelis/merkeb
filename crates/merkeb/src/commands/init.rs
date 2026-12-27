@@ -67,6 +67,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         health_path: None,
         stop_timeout: None,
         id: None,
+        database: detect::database(dir).map(str::to_string),
         mounts: None,
         env: None,
     })
@@ -110,6 +111,9 @@ pub fn describe(config: &MerkebConfig) {
         Some(dir) if dir == "." => output::hint("serves   the files in this directory"),
         Some(dir) => output::hint(&format!("serves   the files in {dir}/ after the build")),
         None => output::hint(&format!("command  {}", config.command)),
+    }
+    if config.database.is_some() {
+        output::hint("database PostgreSQL (created on the server for you, backed up daily)");
     }
     for (path, service) in config.mounts.iter().flatten() {
         output::hint(&format!("serves   {service} under {path}"));

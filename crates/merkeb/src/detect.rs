@@ -488,6 +488,71 @@ fn detect_rust(dir: &Path) -> Detected {
 
 // ── Which version of the language the project wants ────────────────────────
 
+/// Whether a database address points at this computer or at a container
+/// next to the app, as opposed to a database hosted somewhere.
+fn is_local_database(url: &str) -> bool {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    // A name without a dot is a container or this machine.
+    !host.contains('.') || host.starts_with("127.")
+}
+
+/// The database the project in `dir` needs merkeb to create: `postgres`
+/// when it uses PostgreSQL and is not already set up with one hosted
+/// elsewhere.
+pub fn database(dir: &Path) -> Option<&'static str> {
+    let read = |file: &str| fs::read_to_string(dir.join(file)).ok();
+    let address = [".env", ".env.example", ".env.sample"]
+        .iter()
+        .filter_map(|file| read(file))
+        .find_map(|content| {
+            crate::commands::init::parse_dotenv(&content).remove(shared::database::URL_ENV)
+        })
+        .filter(|address| !address.is_empty());
+    if let Some(address) = &address {
+        let postgres = address.starts_with("postgres");
+        return (postgres && is_local_database(address)).then_some(shared::database::POSTGRES);
+    }
+
+    let mut schemas: Vec<String> = ["prisma/schema.prisma", "schema.prisma"]
+        .iter()
+        .filter_map(|file| read(file))
+        .collect();
+    if let Ok(entries) = fs::read_dir(dir.join("prisma/schema")) {
+        schemas.extend(
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok()),
+        );
+    }
+    let prisma = schemas
+        .iter()
+        .flat_map(|schema| schema.lines())
+        .any(|line| {
+            let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            line == "provider=\"postgresql\"" || line == "provider=\"postgres\""
+        });
+
+    let node = Package::read(dir).has_any(&["pg", "postgres", "pg-promise", "@prisma/adapter-pg"]);
+    let python = ["psycopg2", "psycopg2-binary", "psycopg", "asyncpg"]
+        .iter()
+        .any(|package| python_requires(dir, package));
+    let go = read("go.mod").is_some_and(|file| {
+        file.contains("github.com/lib/pq") || file.contains("github.com/jackc/pgx")
+    });
+    let rust = read("Cargo.toml").is_some_and(|file| {
+        file.contains("tokio-postgres")
+            || file.contains("\"postgres\"")
+            || file.contains("postgres =")
+    });
+
+    (prisma || node || python || go || rust).then_some(shared::database::POSTGRES)
+}
+
 fn default_version(tool: &str) -> String {
     runtime::default_version(tool)
         .unwrap_or("latest")
@@ -905,6 +970,55 @@ mod tests {
         assert_eq!(node_from_engines("<=22", 24), Some(22));
         assert_eq!(node_from_engines("18 || 20", 24), Some(18));
         assert_eq!(node_from_engines("*", 24), None);
+    }
+
+    #[test]
+    fn projects_that_use_postgres_get_a_database() {
+        let found = |files: &[(&str, &str)]| {
+            let dir = project(files);
+            let found = database(&dir);
+            fs::remove_dir_all(dir).ok();
+            found
+        };
+        let prisma = "datasource db {\n  provider = \"postgresql\"\n}\n";
+        assert_eq!(found(&[("prisma/schema.prisma", prisma)]), Some("postgres"));
+        assert_eq!(
+            found(&[("package.json", r#"{"dependencies":{"pg":"8"}}"#)]),
+            Some("postgres")
+        );
+        assert_eq!(
+            found(&[("requirements.txt", "flask\npsycopg2-binary==2.9\n")]),
+            Some("postgres")
+        );
+        assert_eq!(
+            found(&[("package.json", r#"{"dependencies":{"express":"5"}}"#)]),
+            None
+        );
+        assert_eq!(
+            found(&[(
+                "prisma/schema.prisma",
+                "datasource db {\n  provider = \"sqlite\"\n}\n"
+            )]),
+            None
+        );
+
+        // The address used in development says more than the packages do.
+        let local = "DATABASE_URL=\"postgresql://dev:dev@localhost:5432/shop?schema=public\"\n";
+        assert_eq!(found(&[(".env", local)]), Some("postgres"));
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=postgres://u:p@db:5432/shop\n")]),
+            Some("postgres")
+        );
+        // A database hosted elsewhere is kept.
+        let hosted = "DATABASE_URL=postgresql://u:p@ep-cool.eu-central-1.aws.example.tech/shop\n";
+        assert_eq!(
+            found(&[(".env", hosted), ("prisma/schema.prisma", prisma)]),
+            None
+        );
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=mysql://root@localhost/shop\n")]),
+            None
+        );
     }
 
     #[test]

@@ -168,6 +168,41 @@ are `.git`, `node_modules`, `target`, `__pycache__`, virtual environments,
 `id` and `server` are added to `merkeb.toml` on the first deploy so later
 deploys update the same app.
 
+### Projects with several services
+
+A project with a front end and an API in sibling directories deploys from its
+root with the same `merkeb deploy`. Each directory that holds an app becomes
+a service with its own `merkeb.toml`, and the root gets one that names them:
+
+```toml
+name = "shop"
+services = ["backend", "frontend"]
+```
+
+merkeb then looks for the `http://localhost:<port>` addresses the services
+use to find each other during development, and replaces each one that is the
+fallback or value of an environment variable:
+
+```toml
+# frontend/merkeb.toml
+[mounts]
+"/api" = "backend"             # /api on this app's address goes to the backend
+
+[env]
+NEXT_PUBLIC_API_URL = "${url}/api"   # was http://localhost:3001/api
+```
+
+`${url}` is the app's own address and `${backend.url}` that of another
+service. Serving the API under a path of the front end's address keeps the
+browser on one origin, so nothing cross-origin has to be configured. When the
+front end has routes of its own under that path, it gets `${backend.url}`
+instead. An address written straight into the code, with no environment
+variable, cannot be changed from outside: merkeb points it out when it
+matters.
+
+Other commands (`logs`, `secret`, `rollback` and so on) work inside a
+service's directory, on that service.
+
 ### What merkeb recognises
 
 | Project | Found by | What it does |

@@ -4,6 +4,7 @@ mod logs;
 mod process;
 mod proxy;
 mod release;
+mod runtime;
 mod supervisor;
 
 use crate::client::ServerClient;

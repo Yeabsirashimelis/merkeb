@@ -14,6 +14,8 @@ pub const DEFAULT_PORT: i64 = 3000;
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct MerkebConfig {
     pub name: String,
+    /// Language to install on the server before building: `node@22`,
+    /// `python@3.12, node@22`, or `system` to use what the server has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     /// Command that starts the app. It must listen on `$PORT`.
@@ -53,6 +55,7 @@ impl MerkebConfig {
             env: self.env.clone().unwrap_or_default(),
             health_path: self.health_path.clone(),
             stop_timeout: self.stop_timeout,
+            runtime: self.runtime.clone().filter(|r| !r.trim().is_empty()),
         }
     }
 
@@ -85,6 +88,11 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
     }
     if config.command.trim().is_empty() {
         bail!("`command` in {CONFIG_FILE} cannot be empty");
+    }
+    if let Some(runtime) = &config.runtime
+        && let Err(reason) = shared::runtime::parse(runtime)
+    {
+        bail!("`runtime` in {CONFIG_FILE}: {reason}");
     }
     Ok(config)
 }

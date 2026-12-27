@@ -1,6 +1,7 @@
 use crate::client::ServerClient;
 use crate::logs::LogSink;
 use crate::process::{ProcessTree, describe_exit};
+use crate::runtime::Runtimes;
 use anyhow::{Context, Result, bail};
 use shared::{AppSpec, PORT_ENV};
 use std::collections::BTreeMap;
@@ -19,10 +20,11 @@ pub struct Releases {
     root: PathBuf,
     client: Option<ServerClient>,
     logs: LogSink,
+    runtimes: Runtimes,
 }
 
-/// The environment an app (and its build step) runs with.
-pub fn app_env(spec: &AppSpec) -> BTreeMap<String, String> {
+/// The variables an app asks for, before its runtimes are added.
+fn app_env(spec: &AppSpec) -> BTreeMap<String, String> {
     let mut env = spec.config.env.clone();
     env.insert(PORT_ENV.to_string(), spec.config.port.to_string());
     env
@@ -30,7 +32,25 @@ pub fn app_env(spec: &AppSpec) -> BTreeMap<String, String> {
 
 impl Releases {
     pub fn new(root: PathBuf, client: Option<ServerClient>, logs: LogSink) -> Self {
-        Self { root, client, logs }
+        let runtimes = Runtimes::new(&root, logs.clone());
+        Self {
+            root,
+            client,
+            logs,
+            runtimes,
+        }
+    }
+
+    /// The environment an app (and its build step) runs with. Installs the
+    /// runtimes the release asks for the first time they are needed.
+    pub async fn env(&self, spec: &AppSpec) -> Result<BTreeMap<String, String>> {
+        let mut env = self
+            .runtimes
+            .env_for(spec.app_id, spec.config.runtime.as_deref())
+            .await?;
+        // What the app sets itself wins over what a runtime provides.
+        env.extend(app_env(spec));
+        Ok(env)
     }
 
     fn app_dir(&self, app_id: Uuid) -> PathBuf {
@@ -103,9 +123,10 @@ impl Releases {
     }
 
     async fn build(&self, spec: &AppSpec, build: &str, dir: &Path) -> Result<()> {
+        let env = self.env(spec).await?;
         self.logs.system(spec.app_id, format!("Building: {build}"));
 
-        let mut tree = ProcessTree::spawn(build, dir, &app_env(spec))
+        let mut tree = ProcessTree::spawn(build, dir, &env)
             .with_context(|| format!("Failed to run build command `{build}`"))?;
         let stdout = tree
             .take_stdout()

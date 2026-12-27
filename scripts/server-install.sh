@@ -222,6 +222,98 @@ ensure_build_tools() {
     fi
 }
 
+# Let the agent install PostgreSQL the first time a database is asked for.
+# The agent has no privileges: it may run this one script as root, which
+# takes no arguments, and afterwards creates databases as a PostgreSQL role
+# that can do nothing else.
+ensure_database_installer() {
+    local dir=/usr/local/lib/merkeb
+    mkdir -p "$dir"
+    cat > "$dir/install-postgres" <<'INSTALLER'
+#!/bin/sh
+# Installs PostgreSQL and gives the merkeb agent a role in it that may
+# create databases. Written by the merkeb installer; run by the agent.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+
+if ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq postgresql >/dev/null
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q postgresql-server >/dev/null
+        [ -f /var/lib/pgsql/data/PG_VERSION ] || postgresql-setup --initdb >/dev/null
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --noconfirm --quiet --needed postgresql >/dev/null
+        [ -f /var/lib/postgres/data/PG_VERSION ] || su postgres -s /bin/sh -c "initdb -D /var/lib/postgres/data" >/dev/null
+    else
+        echo "PostgreSQL cannot be installed here: no apt-get, dnf or pacman" >&2
+        exit 1
+    fi
+fi
+systemctl enable --now postgresql >/dev/null 2>&1 || true
+
+run_sql() { su postgres -s /bin/sh -c "psql -X -q -tA -v ON_ERROR_STOP=1"; }
+
+tries=0
+until echo "SELECT 1" | run_sql >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 60 ]; then
+        echo "PostgreSQL did not start" >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+if [ "$(echo "SELECT 1 FROM pg_roles WHERE rolname = 'RUN_USER'" | run_sql)" != "1" ]; then
+    echo "CREATE ROLE RUN_USER LOGIN CREATEROLE CREATEDB" | run_sql
+fi
+
+# Apps connect over localhost with a password. Some systems only allow the
+# system user of the same name there.
+hba="$(echo "SHOW hba_file" | run_sql)"
+if [ -f "$hba" ] && ! grep -Eq '^host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1/32[[:space:]]+(scram-sha-256|md5)' "$hba"; then
+    new="$(mktemp)"
+    {
+        echo "# Added by merkeb: apps connect over localhost with a password."
+        echo "host all all 127.0.0.1/32 md5"
+        echo "host all all ::1/128 md5"
+        cat "$hba"
+    } > "$new"
+    cat "$new" > "$hba"
+    rm -f "$new"
+    echo "SELECT pg_reload_conf()" | run_sql >/dev/null
+fi
+INSTALLER
+    sed -i "s/RUN_USER/$RUN_USER/g" "$dir/install-postgres"
+    chown root:root "$dir/install-postgres"
+    chmod 755 "$dir/install-postgres"
+
+    if ! command -v sudo >/dev/null; then
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null; then
+            dnf install -y -q sudo >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null; then
+            pacman -S --noconfirm --quiet --needed sudo >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -d /etc/sudoers.d ]; then
+        local rule=/etc/sudoers.d/merkeb-databases
+        echo "$RUN_USER ALL=(root) NOPASSWD: $dir/install-postgres \"\"" > "$rule.new"
+        chmod 440 "$rule.new"
+        if visudo -cf "$rule.new" >/dev/null 2>&1; then
+            mv "$rule.new" "$rule"
+        else
+            rm -f "$rule.new"
+            echo "warning: could not allow the agent to install PostgreSQL. \`merkeb db create\` will not work on this server." >&2
+        fi
+    else
+        echo "warning: sudo is not available. \`merkeb db create\` will not work on this server." >&2
+    fi
+}
+
 install_agent() {
     [ -n "$SERVER_URL" ] || fail "SERVER_URL is required for the agent"
     [ -n "$API_KEY" ] || fail "API_KEY is required for the agent"
@@ -229,6 +321,7 @@ install_agent() {
     install_binaries merkeb-agent
     ensure_swap
     ensure_build_tools
+    ensure_database_installer
 
     local proxy_lines=""
     if [ "$WITH_PROXY" = "yes" ] && setup_proxy; then
@@ -297,6 +390,7 @@ upgrade() {
             install_binaries merkebd merkeb-agent
             ensure_swap
             ensure_build_tools
+            ensure_database_installer
             systemctl restart merkebd
             wait_for_port "$(sed -n 's/^MERKEB_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/merkebd.env")" || fail "merkebd did not come back"
             systemctl restart merkeb-agent
@@ -312,6 +406,7 @@ upgrade() {
         install_binaries merkeb-agent
         ensure_swap
         ensure_build_tools
+        ensure_database_installer
         systemctl restart merkeb-agent
         say "Upgraded the agent"
     fi

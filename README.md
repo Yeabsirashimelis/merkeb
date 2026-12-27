@@ -42,8 +42,8 @@ starts with a command works: Node.js, Python, Go, Rust, a static binary.
 ## Quick start
 
 You need a Linux server with systemd that you can reach over SSH as root (or
-as a user with passwordless sudo), and whatever your apps need to build and
-run installed on it (for example Node.js).
+as a user with passwordless sudo). Node.js, Python, Go and the other
+[supported runtimes](#runtimes) are installed for you on the first deploy.
 
 **1. Install the CLI on your computer**
 
@@ -73,7 +73,7 @@ minute. Open ports 80, 443 and 8443 in the server's firewall.
 
 ```sh
 cd my-project
-merkeb init       # writes merkeb.toml: name, start command, build command, port
+merkeb init       # writes merkeb.toml: name, runtime, start and build commands, port
 merkeb deploy
 ```
 
@@ -119,6 +119,7 @@ Every command has `--help`.
 
 ```toml
 name = "shop"
+runtime = "node@22"            # optional: installed on the server for you
 command = "npm start"          # how to start the app
 build = "npm install"          # optional: runs on the server before the first start
 port = 3000                    # the port your app listens on
@@ -136,6 +137,26 @@ Files listed in `.gitignore` or `.merkebignore` are not uploaded, and neither
 are `.git`, `node_modules`, `target`, `__pycache__` or virtual environments.
 `id` and `server` are added to `merkeb.toml` on the first deploy so later
 deploys update the same app.
+
+### Runtimes
+
+`runtime` names the language your app needs and its version. The first
+deploy that asks for a version installs it on the server, in merkeb's own
+directory, without touching anything else on the machine. Later deploys
+reuse it.
+
+| Runtime | Example | Version taken from |
+| --- | --- | --- |
+| Node.js | `node@22` | `.nvmrc`, `.node-version`, `engines.node` in `package.json` |
+| Python | `python@3.12` | `.python-version`, `runtime.txt` |
+| Go | `go@1.23` | the `go` line in `go.mod` |
+| Rust | `rust@stable` | `rust-toolchain.toml`, `rust-toolchain` |
+| Bun, Deno | `bun@latest`, `deno@latest` | |
+
+`merkeb init` fills this in from the files in the last column, and picks a
+current version when the project does not say. Write several separated by
+commas when an app needs more than one (`"python@3.12, node@22"`), and
+`"system"` to run with what is already installed on the server.
 
 ## How it works
 
@@ -190,7 +211,7 @@ Apps restart when their server's agent restarts.
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
 | `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files |
 | `/var/lib/merkeb/server/` | Database, uploaded releases, TLS certificate, keys |
-| `/var/lib/merkeb/agent/` | Unpacked releases of the apps on this server |
+| `/var/lib/merkeb/agent/` | Unpacked releases of the apps on this server, and the runtimes installed for them |
 
 Services: `merkebd`, `merkeb-agent` and `caddy`. Their logs are in
 `journalctl -u <service>`.

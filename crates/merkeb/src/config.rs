@@ -47,6 +47,10 @@ pub struct MerkebConfig {
     /// Set by the first deploy. Ties this directory to an app on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    /// `postgres` gives the app a PostgreSQL database on its server, created
+    /// by the first deploy, with its address in `DATABASE_URL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     /// Paths of this app's address that another service of the project
     /// answers: `"/api" = "backend"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +133,13 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
         && let Err(reason) = shared::runtime::parse(runtime)
     {
         bail!("`runtime` in {CONFIG_FILE}: {reason}");
+    }
+    if let Some(engine) = &config.database
+        && engine != shared::database::POSTGRES
+    {
+        bail!(
+            "`database = \"{engine}\"` in {CONFIG_FILE} is not supported. Use `database = \"postgres\"`."
+        );
     }
     Ok(config)
 }

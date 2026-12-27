@@ -12,10 +12,10 @@ mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
-    Commands, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
+    Commands, DbAction, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    app_cmd, auth_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
+    app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
     server_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
@@ -35,6 +35,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             server,
             no_wait,
             no_domain,
+            no_database,
             import_env,
             no_import_env,
         } => {
@@ -47,6 +48,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 server,
                 no_wait,
                 no_domain,
+                no_database,
                 import_env,
             })
             .await
@@ -73,6 +75,23 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             } => secret_cmd::set(assignment, no_restart).await,
             SecretAction::List => secret_cmd::list().await,
             SecretAction::Remove { name, no_restart } => secret_cmd::remove(name, no_restart).await,
+        },
+        Commands::Db { action } => match action {
+            DbAction::Create { name, server } => db_cmd::create(name, server).await,
+            DbAction::List => db_cmd::list().await,
+            DbAction::Url { name } => db_cmd::url(name).await,
+            DbAction::Connect { name } => db_cmd::connect(name, true).await,
+            DbAction::Disconnect { name } => db_cmd::connect(name, false).await,
+            DbAction::Backup { name, download } => db_cmd::backup(name, download).await,
+            DbAction::Backups { name } => db_cmd::backups(name).await,
+            DbAction::Download { backup, db, to } => db_cmd::download(db, backup, to).await,
+            DbAction::Restore {
+                name,
+                backup,
+                file,
+                yes,
+            } => db_cmd::restore(name, backup, file, yes).await,
+            DbAction::Delete { name, yes } => db_cmd::delete(name, yes).await,
         },
         Commands::Domain { action } => match action {
             DomainAction::Add { domain } => domain_cmd::add(domain).await,

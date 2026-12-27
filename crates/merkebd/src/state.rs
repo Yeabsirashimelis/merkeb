@@ -51,6 +51,19 @@ impl AppState {
             .join(format!("{release_id}.tar.gz"))
     }
 
+    /// Where the backups of a database are stored.
+    pub fn backup_dir(&self, database_id: Uuid) -> PathBuf {
+        self.config
+            .data_dir
+            .join("backups")
+            .join(database_id.to_string())
+    }
+
+    pub fn backup_path(&self, database_id: Uuid, backup_id: Uuid) -> PathBuf {
+        self.backup_dir(database_id)
+            .join(format!("{backup_id}.dump"))
+    }
+
     pub fn app_artifact_dir(&self, app_id: Uuid) -> PathBuf {
         self.config
             .data_dir

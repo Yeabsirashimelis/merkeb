@@ -2,6 +2,7 @@ use crate::config::AgentConfig;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response};
+use shared::database::{DatabaseReport, JobResult};
 use shared::{AGENT_KEY_HEADER, AgentReport, ErrorBody, LogLine, SpecResponse};
 use std::path::Path;
 use std::time::Duration;
@@ -93,7 +94,86 @@ impl ServerClient {
 
     /// Download a release archive to `dest`.
     pub async fn download_release(&self, release_id: Uuid, dest: &Path) -> Result<u64> {
-        let url = format!("{}/agent/releases/{release_id}/artifact", self.base);
+        self.download(
+            format!("{}/agent/releases/{release_id}/artifact", self.base),
+            dest,
+        )
+        .await
+    }
+
+    /// Download a database backup to `dest`.
+    pub async fn download_backup(&self, backup_id: Uuid, dest: &Path) -> Result<u64> {
+        self.download(format!("{}/agent/backups/{backup_id}", self.base), dest)
+            .await
+    }
+
+    /// Send a finished database backup.
+    pub async fn upload_backup(&self, backup_id: Uuid, file: &Path) -> Result<()> {
+        let body = tokio::fs::File::open(file)
+            .await
+            .with_context(|| format!("Failed to open {}", file.display()))?;
+        let response = self
+            .request(
+                self.http
+                    .put(format!("{}/agent/backups/{backup_id}", self.base)),
+            )
+            .body(body)
+            .send()
+            .await?;
+        Self::check(response).await?;
+        Ok(())
+    }
+
+    async fn post_json<T: serde::Serialize>(&self, path: String, body: &T) -> Result<()> {
+        let response = self
+            .request(self.http.post(format!("{}{path}", self.base)))
+            .timeout(Duration::from_secs(20))
+            .json(body)
+            .send()
+            .await?;
+        Self::check(response).await?;
+        Ok(())
+    }
+
+    pub async fn database_status(
+        &self,
+        database_id: Uuid,
+        status: &str,
+        message: Option<String>,
+        port: Option<i64>,
+    ) -> Result<()> {
+        let report = DatabaseReport {
+            status: status.to_string(),
+            message,
+            port,
+        };
+        self.post_json(format!("/agent/databases/{database_id}/status"), &report)
+            .await
+    }
+
+    pub async fn backup_failed(&self, backup_id: Uuid, message: String) -> Result<()> {
+        let result = JobResult {
+            ok: false,
+            message: Some(message),
+        };
+        self.post_json(format!("/agent/backups/{backup_id}/failed"), &result)
+            .await
+    }
+
+    pub async fn restore_done(
+        &self,
+        restore_id: Uuid,
+        ok: bool,
+        message: Option<String>,
+    ) -> Result<()> {
+        self.post_json(
+            format!("/agent/restores/{restore_id}"),
+            &JobResult { ok, message },
+        )
+        .await
+    }
+
+    async fn download(&self, url: String, dest: &Path) -> Result<u64> {
         let response = Self::check(self.request(self.http.get(url)).send().await?).await?;
 
         let mut file = tokio::fs::File::create(dest)

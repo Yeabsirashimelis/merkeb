@@ -124,6 +124,17 @@ async fn main() -> std::io::Result<()> {
     let bind = config.bind.clone();
     let state = web::Data::new(AppState::new(db, config, vault));
 
+    // Automatic database backups.
+    let backup_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Err(e) = routes::databases::schedule_backups(&backup_state).await {
+                eprintln!("Scheduling database backups failed: {e}");
+            }
+        }
+    });
+
     let server = HttpServer::new(move || {
         App::new()
             .app_data(state.clone())

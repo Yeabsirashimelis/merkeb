@@ -1,0 +1,557 @@
+//! `merkeb db …`: databases on the server, their backups and restores.
+
+use crate::api::{self, ApiClient};
+use crate::config::{self, MerkebConfig};
+use crate::output;
+use anyhow::{Context, Result, bail};
+use shared::database::{
+    self, BackupInfo, CreateDatabase, DatabaseInfo, DatabaseUrl, RestoreInfo, RestoreRequest,
+};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Longest wait for the server to do database work. The first database
+/// installs PostgreSQL, which is slow on a small server.
+const WAIT: Duration = Duration::from_secs(25 * 60);
+
+/// The app in the current directory, when there is one that was deployed.
+fn local_app() -> Option<MerkebConfig> {
+    if !config::config_exists() {
+        return None;
+    }
+    config::load_config().ok().filter(|app| app.id.is_some())
+}
+
+fn explain_old_server(error: anyhow::Error) -> anyhow::Error {
+    if api::is_not_found(&error) && error.to_string().contains("answered 404") {
+        error.context(
+            "This server runs an older merkeb without databases. Upgrade it with `merkeb server upgrade user@host`",
+        )
+    } else {
+        error
+    }
+}
+
+/// Work out which database a command is about: the one named, the one the
+/// app in this directory uses, or the only one there is.
+async fn resolve(client: &ApiClient, name: Option<String>) -> Result<DatabaseInfo> {
+    if let Some(name) = name {
+        return client
+            .get(&format!("/databases/{name}"))
+            .await
+            .map_err(explain_old_server);
+    }
+    let mut databases: Vec<DatabaseInfo> =
+        client.get("/databases").await.map_err(explain_old_server)?;
+    if let Some(app) = local_app()
+        && let Some(position) = databases.iter().position(|d| d.apps.contains(&app.name))
+    {
+        return Ok(databases.remove(position));
+    }
+    match databases.len() {
+        0 => bail!("You have no databases. Create one with `merkeb db create`."),
+        1 => Ok(databases.remove(0)),
+        _ => bail!(
+            "Which database? Name one of: {}",
+            databases
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Wait for a database that is being created.
+async fn wait_until_ready(client: &ApiClient, name: &str) -> Result<DatabaseInfo> {
+    let started = Instant::now();
+    let mut explained = false;
+    loop {
+        let info: DatabaseInfo = client.get(&format!("/databases/{name}")).await?;
+        match info.status.as_str() {
+            database::READY => return Ok(info),
+            database::FAILED => bail!(
+                "The database '{name}' could not be created: {}\n  Run the command again to retry.",
+                info.message.as_deref().unwrap_or("no reason given")
+            ),
+            _ => {}
+        }
+        if !explained && started.elapsed() > Duration::from_secs(6) {
+            output::hint(
+                "PostgreSQL is being installed on the server. This happens once and takes a minute or two.",
+            );
+            explained = true;
+        }
+        if started.elapsed() > WAIT {
+            bail!(
+                "The database '{name}' is still not ready. Is the server online? Check with `merkeb server list`."
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Make sure the app has its database: create it, or connect the app to the
+/// one of that name, and wait until it can be used. Returns the database
+/// when it was created just now.
+pub async fn ensure_for_app(
+    client: &ApiClient,
+    app: &MerkebConfig,
+    app_id: Uuid,
+) -> Result<Option<DatabaseInfo>> {
+    let name = database::name_for_app(&app.name);
+    let existing: Option<DatabaseInfo> = match client.get(&format!("/databases/{name}")).await {
+        Ok(info) => Some(info),
+        Err(e) if api::is_not_found(&e) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(info) = &existing
+        && info.status == database::READY
+        && info.apps.contains(&app.name)
+    {
+        return Ok(None);
+    }
+
+    if existing.is_none() {
+        output::info(&format!("Creating the PostgreSQL database '{name}'…"));
+    }
+    let _: DatabaseInfo = client
+        .post(
+            "/databases",
+            &CreateDatabase {
+                name: name.clone(),
+                server: None,
+                app: Some(app_id),
+            },
+        )
+        .await
+        .map_err(explain_old_server)?;
+    let info = wait_until_ready(client, &name).await?;
+    if existing.is_some() {
+        return Ok(None);
+    }
+    output::success(&format!(
+        "Database '{name}' is ready. The app finds it in {}.",
+        database::URL_ENV
+    ));
+    Ok(Some(info))
+}
+
+/// `merkeb db create [name]`
+pub async fn create(name: Option<String>, server: Option<String>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    // Without a name, the database is the one of the app in this directory.
+    // A database that was named is connected to nothing: the app may well
+    // have one already.
+    let (name, app) = match (name, local_app()) {
+        (Some(name), _) => (name, None),
+        (None, Some(app)) => (database::name_for_app(&app.name), Some(app)),
+        (None, None) => bail!("Give the database a name: `merkeb db create <name>`"),
+    };
+    database::validate_name(&name).map_err(anyhow::Error::msg)?;
+
+    output::info(&format!("Creating the PostgreSQL database '{name}'…"));
+    let _: DatabaseInfo = client
+        .post(
+            "/databases",
+            &CreateDatabase {
+                name: name.clone(),
+                server,
+                app: app.as_ref().and_then(|app| app.id),
+            },
+        )
+        .await
+        .map_err(explain_old_server)?;
+    let info = wait_until_ready(&client, &name).await?;
+
+    output::success(&format!(
+        "Database '{name}' is ready on server '{}'",
+        info.server
+    ));
+    match &app {
+        Some(app) => output::hint(&format!(
+            "{} finds it in {}. It is backed up every day.",
+            app.name,
+            database::URL_ENV
+        )),
+        None => output::hint(
+            "Run `merkeb db connect` in an app's directory to give that app its address.",
+        ),
+    }
+    Ok(())
+}
+
+fn size(bytes: i64) -> String {
+    match bytes {
+        b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / 1024.0 / 1024.0),
+        b if b >= 1024 => format!("{} KB", b / 1024),
+        b => format!("{b} B"),
+    }
+}
+
+/// `merkeb db list`
+pub async fn list() -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let databases: Vec<DatabaseInfo> =
+        client.get("/databases").await.map_err(explain_old_server)?;
+    if databases.is_empty() {
+        output::info("No databases.");
+        output::hint("Create one with `merkeb db create`.");
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<10} {:<12} {:<18} APPS",
+        "NAME", "STATUS", "SERVER", "LAST BACKUP"
+    );
+    for db in &databases {
+        println!(
+            "{:<28} {:<10} {:<12} {:<18} {}",
+            db.name,
+            db.status.to_lowercase(),
+            db.server,
+            db.last_backup
+                .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "none yet".to_string()),
+            if db.apps.is_empty() {
+                "-".to_string()
+            } else {
+                db.apps.join(", ")
+            }
+        );
+        if let Some(message) = &db.message {
+            output::hint(message);
+        }
+    }
+    Ok(())
+}
+
+/// `merkeb db url [name]`
+pub async fn url(name: Option<String>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    let url: DatabaseUrl = client.get(&format!("/databases/{}/url", db.name)).await?;
+    println!("{}", url.url);
+    if std::io::stdout().is_terminal() {
+        output::hint(
+            "This address works on the server only: the database does not listen to the internet.",
+        );
+    }
+    Ok(())
+}
+
+/// `merkeb db connect [name]` and `merkeb db disconnect [name]`
+pub async fn connect(name: Option<String>, connect: bool) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let app = config::load_config()?;
+    let app_id = app.require_id()?;
+    let db = resolve(&client, name).await?;
+    let path = format!("/databases/{}/apps/{app_id}", db.name);
+    if connect {
+        let _: DatabaseInfo = client.put(&path, &serde_json::json!({})).await?;
+        output::success(&format!(
+            "{} now finds '{}' in {}",
+            app.name,
+            db.name,
+            database::URL_ENV
+        ));
+    } else {
+        let _: DatabaseInfo = client.delete_json(&path).await?;
+        output::success(&format!(
+            "{} is no longer given the address of '{}'",
+            app.name, db.name
+        ));
+    }
+    Ok(())
+}
+
+async fn wait_for_backup(client: &ApiClient, db: &str, id: Uuid) -> Result<BackupInfo> {
+    let started = Instant::now();
+    loop {
+        let backup: BackupInfo = client.get(&format!("/databases/{db}/backups/{id}")).await?;
+        match backup.status.as_str() {
+            database::READY => return Ok(backup),
+            database::FAILED => bail!(
+                "The backup failed: {}",
+                backup.message.as_deref().unwrap_or("no reason given")
+            ),
+            _ => {}
+        }
+        if started.elapsed() > WAIT {
+            bail!("The backup is still not finished. Is the server online?");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn short(id: Uuid) -> String {
+    id.simple().to_string()[..8].to_string()
+}
+
+fn backup_file_name(db: &str, backup: &BackupInfo) -> String {
+    format!("{db}-{}.dump", backup.created_at.format("%Y-%m-%d-%H%M%S"))
+}
+
+async fn download_to(
+    client: &ApiClient,
+    db: &str,
+    backup: &BackupInfo,
+    to: Option<PathBuf>,
+) -> Result<()> {
+    let mut path = to.unwrap_or_else(|| PathBuf::from(backup_file_name(db, backup)));
+    if path.is_dir() {
+        path = path.join(backup_file_name(db, backup));
+    }
+    let bytes = client
+        .download(
+            &format!("/databases/{db}/backups/{}/file", backup.id),
+            &path,
+        )
+        .await?;
+    output::success(&format!(
+        "Saved {} ({})",
+        path.display(),
+        size(bytes as i64)
+    ));
+    output::hint("Restore it anywhere with `pg_restore`, or here with `merkeb db restore --file`.");
+    Ok(())
+}
+
+/// `merkeb db backup [name] [--download [file]]`
+pub async fn backup(name: Option<String>, download: Option<Option<PathBuf>>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    output::info(&format!("Backing up '{}'…", db.name));
+    let requested: BackupInfo = client
+        .post_empty(&format!("/databases/{}/backups", db.name))
+        .await?;
+    let backup = wait_for_backup(&client, &db.name, requested.id).await?;
+    output::success(&format!(
+        "Backup {} stored on the server ({})",
+        short(backup.id),
+        size(backup.size)
+    ));
+    if let Some(to) = download {
+        download_to(&client, &db.name, &backup, to).await?;
+    }
+    Ok(())
+}
+
+/// `merkeb db backups [name]`
+pub async fn backups(name: Option<String>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    let backups: Vec<BackupInfo> = client
+        .get(&format!("/databases/{}/backups", db.name))
+        .await?;
+    if backups.is_empty() {
+        output::info(&format!("'{}' has no backups yet.", db.name));
+        output::hint("One is made every day. Make one now with `merkeb db backup`.");
+        return Ok(());
+    }
+    println!(
+        "{:<10} {:<18} {:<16} {:<10} STATUS",
+        "BACKUP", "MADE (UTC)", "WHY", "SIZE"
+    );
+    for backup in &backups {
+        println!(
+            "{:<10} {:<18} {:<16} {:<10} {}",
+            short(backup.id),
+            backup.created_at.format("%Y-%m-%d %H:%M"),
+            backup.reason,
+            size(backup.size),
+            match &backup.message {
+                Some(message) => format!("{}: {message}", backup.status.to_lowercase()),
+                None => backup.status.to_lowercase(),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Find a backup by the start of its id, or the newest finished one.
+async fn pick_backup(client: &ApiClient, db: &str, id: Option<&str>) -> Result<BackupInfo> {
+    let backups: Vec<BackupInfo> = client.get(&format!("/databases/{db}/backups")).await?;
+    let ready = backups
+        .into_iter()
+        .filter(|backup| backup.status == database::READY);
+    match id {
+        None => ready
+            .max_by_key(|backup| backup.created_at)
+            .with_context(|| format!("'{db}' has no finished backup")),
+        Some(id) => {
+            let wanted = id.to_lowercase().replace('-', "");
+            let mut matches: Vec<BackupInfo> = ready
+                .filter(|backup| backup.id.simple().to_string().starts_with(&wanted))
+                .collect();
+            match matches.len() {
+                0 => bail!(
+                    "No finished backup of '{db}' starts with '{id}'. See `merkeb db backups`."
+                ),
+                1 => Ok(matches.remove(0)),
+                _ => bail!("Several backups start with '{id}'. Give more of the id."),
+            }
+        }
+    }
+}
+
+/// `merkeb db download [backup] [--to file]`
+pub async fn download(name: Option<String>, id: Option<String>, to: Option<PathBuf>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    let backup = pick_backup(&client, &db.name, id.as_deref()).await?;
+    download_to(&client, &db.name, &backup, to).await
+}
+
+fn confirm(question: &str, expected: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("This needs a confirmation. Add --yes to go ahead without being asked.");
+    }
+    print!("{question} ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim() == expected)
+}
+
+/// `merkeb db restore [name] [--backup id | --file path]`
+pub async fn restore(
+    name: Option<String>,
+    backup: Option<String>,
+    file: Option<PathBuf>,
+    yes: bool,
+) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    if backup.is_none() && file.is_none() {
+        bail!(
+            "Say what to restore: `--backup <id>` for one of `merkeb db backups`, or `--file <path>` for a dump on this computer."
+        );
+    }
+
+    if let Some(file) = &file {
+        existing_file(file)?;
+    }
+    let what = match (&backup, &file) {
+        (_, Some(file)) => format!("the file {}", file.display()),
+        (Some(id), None) => format!("backup {id}"),
+        _ => unreachable!(),
+    };
+    if !yes {
+        output::warn(&format!(
+            "Everything in '{}' will be replaced by {what}.",
+            db.name
+        ));
+        output::hint("What it holds now is saved as a backup first, so this can be undone.");
+        if !confirm(
+            &format!("  Type the database name ({}) to go ahead:", db.name),
+            &db.name,
+        )? {
+            bail!("Nothing was changed.");
+        }
+    }
+
+    let chosen = match file {
+        Some(file) => {
+            output::info(&format!("Uploading {}…", file.display()));
+            let uploaded: BackupInfo = client
+                .upload(&format!("/databases/{}/backups", db.name), &file)
+                .await?;
+            uploaded
+        }
+        None => pick_backup(&client, &db.name, backup.as_deref()).await?,
+    };
+
+    output::info(&format!("Restoring '{}'…", db.name));
+    let requested: RestoreInfo = client
+        .post(
+            &format!("/databases/{}/restores", db.name),
+            &RestoreRequest { backup: chosen.id },
+        )
+        .await?;
+    let started = Instant::now();
+    let restore = loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let restore: RestoreInfo = client
+            .get(&format!("/databases/{}/restores/{}", db.name, requested.id))
+            .await?;
+        if restore.status != database::PENDING {
+            break restore;
+        }
+        if started.elapsed() > WAIT {
+            bail!("The restore is still not finished. Is the server online?");
+        }
+    };
+    if restore.status != database::READY {
+        bail!(
+            "The restore failed: {}",
+            restore.message.as_deref().unwrap_or("no reason given")
+        );
+    }
+    output::success(&format!("'{}' now holds {what}", db.name));
+    if let Some(note) = &restore.message {
+        output::warn(note);
+    }
+    output::hint(&format!(
+        "What it held before is backup {}. Undo with `merkeb db restore --backup {}`.",
+        short(restore.safety_backup),
+        short(restore.safety_backup)
+    ));
+    Ok(())
+}
+
+/// `merkeb db delete <name>`
+pub async fn delete(name: String, yes: bool) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, Some(name)).await?;
+    if !yes {
+        output::warn(&format!(
+            "The database '{}', everything in it and its backups on the server will be deleted for good.",
+            db.name
+        ));
+        output::hint("Keep a copy first with `merkeb db backup --download`.");
+        if !confirm(
+            &format!("  Type the database name ({}) to delete it:", db.name),
+            &db.name,
+        )? {
+            bail!("Nothing was deleted.");
+        }
+    }
+    let _: DatabaseInfo = client
+        .delete_json(&format!("/databases/{}", db.name))
+        .await?;
+
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match client
+            .get::<DatabaseInfo>(&format!("/databases/{}", db.name))
+            .await
+        {
+            Err(e) if api::is_not_found(&e) => break,
+            Err(e) => return Err(e),
+            Ok(info) if info.status != database::DELETING => bail!(
+                "The database could not be deleted: {}",
+                info.message.as_deref().unwrap_or("no reason given")
+            ),
+            Ok(_) => {}
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            output::warn(
+                "The server has not confirmed yet. The database goes as soon as it is online.",
+            );
+            return Ok(());
+        }
+    }
+    output::success(&format!("Database '{}' is deleted", db.name));
+    Ok(())
+}
+
+/// The path an upload reads from, checked before anything is asked or sent.
+fn existing_file(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        bail!("There is no file at {}", path.display());
+    }
+    Ok(())
+}

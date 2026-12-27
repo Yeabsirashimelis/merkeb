@@ -14,6 +14,9 @@ pub const SUPPORTED: &[(&str, &str)] = &[
     ("rust", "stable"),
     ("bun", "latest"),
     ("deno", "latest"),
+    // Package managers a Node.js project may ask for next to `node`.
+    ("pnpm", "latest"),
+    ("yarn", "latest"),
 ];
 
 /// Written instead of a runtime to use whatever is installed on the server.
@@ -115,6 +118,17 @@ mod tests {
             ["python@3.12", "node@20.11.0"]
         );
         assert_eq!(names("rust"), ["rust@stable"]);
+    }
+
+    #[test]
+    fn package_managers_install_next_to_node() {
+        let runtimes = parse("node@24, pnpm@9.1.0").unwrap();
+        assert_eq!(runtimes.len(), 2);
+        assert_eq!(
+            (runtimes[1].tool.as_str(), runtimes[1].version.as_str()),
+            ("pnpm", "9.1.0")
+        );
+        assert!(parse("node@22, yarn").is_ok());
     }
 
     #[test]

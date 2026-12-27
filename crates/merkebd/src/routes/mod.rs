@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod agent_api;
 pub mod apps;
+pub mod databases;
 pub mod servers;
 pub mod settings;
 
@@ -62,7 +63,73 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::delete().to(settings::remove_domain),
         )
         .route("/apps/{id}/mounts", web::put().to(settings::set_mounts))
+        // Databases
+        .route("/databases", web::get().to(databases::list))
+        .route("/databases", web::post().to(databases::create))
+        .route("/databases/{name}", web::get().to(databases::get))
+        .route("/databases/{name}", web::delete().to(databases::delete))
+        .route("/databases/{name}/url", web::get().to(databases::get_url))
+        .route(
+            "/databases/{name}/apps/{app}",
+            web::put().to(databases::attach),
+        )
+        .route(
+            "/databases/{name}/apps/{app}",
+            web::delete().to(databases::detach),
+        )
+        .route(
+            "/databases/{name}/backups",
+            web::get().to(databases::list_backups),
+        )
+        .route(
+            "/databases/{name}/backups",
+            web::post().to(databases::request_backup),
+        )
+        .route(
+            "/databases/{name}/backups",
+            web::put().to(databases::upload_backup),
+        )
+        .route(
+            "/databases/{name}/backups/{id}",
+            web::get().to(databases::get_backup),
+        )
+        .route(
+            "/databases/{name}/backups/{id}",
+            web::delete().to(databases::delete_backup),
+        )
+        .route(
+            "/databases/{name}/backups/{id}/file",
+            web::get().to(databases::download_backup),
+        )
+        .route(
+            "/databases/{name}/restores",
+            web::post().to(databases::request_restore),
+        )
+        .route(
+            "/databases/{name}/restores/{id}",
+            web::get().to(databases::get_restore),
+        )
         // Agents
+        .route(
+            "/agent/databases/{id}/status",
+            web::post().to(databases::agent_status),
+        )
+        .route(
+            "/agent/backups/{id}",
+            web::put().to(databases::agent_upload_backup),
+        )
+        .route(
+            "/agent/backups/{id}",
+            web::get().to(databases::agent_download_backup),
+        )
+        .route(
+            "/agent/backups/{id}/failed",
+            web::post().to(databases::agent_backup_failed),
+        )
+        .route(
+            "/agent/restores/{id}",
+            web::post().to(databases::agent_restore_done),
+        )
         .route("/agent/spec", web::get().to(agent_api::spec))
         .route("/agent/report", web::post().to(agent_api::report))
         .route("/agent/logs", web::post().to(agent_api::push_logs))

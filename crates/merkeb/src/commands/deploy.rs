@@ -1,5 +1,5 @@
 use crate::api::{ApiClient, is_not_found};
-use crate::commands::init;
+use crate::commands::{db_cmd, init};
 use crate::config::{self, MerkebConfig};
 use crate::detect;
 use crate::output;
@@ -24,6 +24,8 @@ pub struct DeployOptions {
     pub server: Option<String>,
     pub no_wait: bool,
     pub no_domain: bool,
+    /// Do not create the database the project was found to need.
+    pub no_database: bool,
     /// Whether to store `.env` as secrets on the first deploy. `None` asks.
     pub import_env: Option<bool>,
 }
@@ -106,6 +108,8 @@ async fn import_dotenv(
             .env
             .as_ref()
             .is_some_and(|env| env.contains_key(name))
+            // The same goes for the address of the database merkeb creates.
+            || (config.database.is_some() && name == shared::database::URL_ENV)
     };
     let variables: Vec<(String, String)> = dotenv_variables(&content)
         .into_iter()
@@ -278,6 +282,9 @@ async fn prepare(client: &ApiClient, options: &DeployOptions) -> Result<(MerkebC
         println!();
         config
     };
+    if options.no_database && config.database.take().is_some() {
+        config::save_config(&config)?;
+    }
     let (app_id, created) = ensure_app(
         client,
         &mut config,
@@ -285,6 +292,9 @@ async fn prepare(client: &ApiClient, options: &DeployOptions) -> Result<(MerkebC
         options.no_domain,
     )
     .await?;
+    if config.database.is_some() {
+        db_cmd::ensure_for_app(client, &config, app_id).await?;
+    }
     if created {
         import_dotenv(client, &config, app_id, options.import_env).await?;
     }

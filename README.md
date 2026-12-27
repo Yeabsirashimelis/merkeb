@@ -117,6 +117,7 @@ usually within a minute.
 | `merkeb env set KEY=VALUE` / `list` / `remove` | Plain settings, stored in `merkeb.toml` |
 | `merkeb secret set NAME[=VALUE]` / `list` / `remove` | Encrypted settings, stored on the server |
 | `merkeb domain add name` / `list` / `remove` | Domains served over HTTPS |
+| `merkeb db create` / `list` / `backup` / `restore` / … | [Databases](#databases) on the server |
 | `merkeb delete` | Stop the app and delete it |
 | `merkeb server add name user@host` | Add another server |
 | `merkeb server list` / `remove` / `upgrade user@host` | Manage servers |
@@ -203,6 +204,57 @@ matters.
 Other commands (`logs`, `secret`, `rollback` and so on) work inside a
 service's directory, on that service.
 
+### Databases
+
+An app that uses PostgreSQL gets a database on its own server:
+
+```toml
+database = "postgres"
+```
+
+The first `merkeb deploy` writes that line when it sees PostgreSQL in the
+project (a Prisma schema, the `pg`, `psycopg` or `asyncpg` packages, a
+`postgres://` address in `.env`, and so on) and no address of a database
+hosted elsewhere. It then creates the database, named after the app, and
+gives the app its address in `DATABASE_URL`. PostgreSQL itself is installed
+on the server the first time a database is needed. Pass `--no-database` to
+skip all of this.
+
+The database listens on the server only, not on the internet, has its own
+user and password, and cannot be opened by the users of other databases.
+Deleting an app leaves its database alone; only `merkeb db delete` removes
+one.
+
+| Command | What it does |
+| --- | --- |
+| `merkeb db create [name]` | Create a database. Without a name: the one of the app in this directory |
+| `merkeb db list` | Your databases, the apps using them, the last backup |
+| `merkeb db backup [--download [file]]` | Back up now, and optionally save the backup on your computer |
+| `merkeb db backups` | The backups kept on the server |
+| `merkeb db download [backup] [--to file]` | Save the newest (or a given) backup on your computer |
+| `merkeb db restore --backup <id>` | Replace the contents with a backup |
+| `merkeb db restore --file <dump>` | Replace the contents with a dump from your computer |
+| `merkeb db connect [name]` / `disconnect` | Give the app in this directory a database's address, or stop |
+| `merkeb db url` | Print the address, password included |
+| `merkeb db delete <name>` | Delete a database, its contents and its backups |
+
+Commands that take no name work on the database of the app in the current
+directory.
+
+**Backups.** Every database is backed up once a day and the last seven
+daily backups are kept. Backups you ask for are kept until the database is
+deleted. They are stored by `merkebd` under `/var/lib/merkeb/server/backups`
+in `pg_dump`'s archive format, so a downloaded backup can be loaded anywhere
+with `pg_restore`. Backups on the same disk do not survive losing the
+server: download one now and then, or copy that directory elsewhere.
+
+**Restores.** Before a restore changes anything, what the database holds
+is saved as a backup, and the command prints how to go back to it. `--file`
+takes an archive made by `pg_dump -Fc` or plain SQL, gzipped or not, which
+is how you move an existing database in. Statements a dump from elsewhere
+contains that do not apply here, such as other owners, are skipped and
+reported.
+
 ### What merkeb recognises
 
 | Project | Found by | What it does |
@@ -243,6 +295,7 @@ reuse it.
 | Go | `go@1.23` | the `go` line in `go.mod` |
 | Rust | `rust@stable` | `rust-toolchain.toml`, `rust-toolchain` |
 | Bun, Deno | `bun@latest`, `deno@latest` | |
+| pnpm, Yarn | `node@24, pnpm@9` | `packageManager` in `package.json`, the lockfile |
 
 `merkeb init` fills this in from the files in the last column, and picks a
 current version when the project does not say. Write several separated by
@@ -282,6 +335,12 @@ terminates HTTPS and forwards each domain to its app's port.
 - The first account registered on a server is its administrator. After that,
   registration is closed and the administrator adds accounts with
   `merkeb user add`.
+- Databases accept connections from the server itself only. Each has its
+  own user and a generated password, kept encrypted like a secret, and other
+  databases' users cannot connect to it. The agent creates them as a
+  PostgreSQL role that may create roles and databases and is not a
+  superuser. The one thing it may run as root is the fixed script that
+  installs PostgreSQL (`/usr/local/lib/merkeb/install-postgres`).
 - Apps run as the unprivileged `merkeb` user. They are not isolated from
   each other: only give accounts to people you would give a shell on the
   server.
@@ -301,7 +360,7 @@ Apps restart when their server's agent restarts.
 | --- | --- |
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
 | `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files |
-| `/var/lib/merkeb/server/` | Database, uploaded releases, TLS certificate, keys |
+| `/var/lib/merkeb/server/` | merkeb's own records, uploaded releases, database backups, TLS certificate, keys |
 | `/var/lib/merkeb/agent/` | Unpacked releases of the apps on this server, and the runtimes installed for them |
 
 Services: `merkebd`, `merkeb-agent` and `caddy`. Their logs are in
@@ -357,6 +416,9 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 - On Windows, apps are stopped immediately rather than asked to shut down
   first.
 - Apps restart when the agent restarts, including on upgrades.
+- Databases are PostgreSQL, on the same server as the app. Installing it
+  automatically is tested on Ubuntu; the installer also covers Fedora-like
+  and Arch-like systems.
 - One process per app: there is no scaling across servers or zero-downtime
   switch between releases yet.
 

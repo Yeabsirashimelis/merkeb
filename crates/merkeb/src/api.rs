@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shared::ErrorBody;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 /// A request the server rejected, with the message it gave.
 #[derive(Debug)]
@@ -173,6 +175,54 @@ impl ApiClient {
             .json()
             .await
             .context("Unexpected response from the server")
+    }
+
+    /// Upload a file as it is, without holding it in memory.
+    pub async fn upload<T: DeserializeOwned>(&self, path: &str, file: &Path) -> Result<T> {
+        let body = tokio::fs::File::open(file)
+            .await
+            .with_context(|| format!("Could not open {}", file.display()))?;
+        let builder = self
+            .request(Method::PUT, path)
+            .timeout(Duration::from_secs(6 * 60 * 60))
+            .header("content-type", "application/octet-stream")
+            .body(body);
+        let response = self.send(builder).await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
+    /// Download to a file. Returns the number of bytes written.
+    pub async fn download(&self, path: &str, to: &Path) -> Result<u64> {
+        let builder = self
+            .request(Method::GET, path)
+            .timeout(Duration::from_secs(6 * 60 * 60));
+        let mut response = self.send(builder).await?;
+        let partial = to.with_extension("part");
+        let mut file = tokio::fs::File::create(&partial)
+            .await
+            .with_context(|| format!("Could not create {}", partial.display()))?;
+        let mut size = 0u64;
+        let written: Result<()> = async {
+            while let Some(chunk) = response.chunk().await.context("Download interrupted")? {
+                size += chunk.len() as u64;
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+        drop(file);
+        if let Err(e) = written {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&partial, to)
+            .await
+            .with_context(|| format!("Could not write {}", to.display()))?;
+        Ok(size)
     }
 }
 

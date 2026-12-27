@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod database;
 mod logs;
 mod process;
 mod proxy;
@@ -148,6 +149,7 @@ async fn run(config: AgentConfig) -> Result<()> {
         .clone()
         .map(|dir| proxy::Proxy::new(dir, config.caddy_reload.clone()));
     tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
+    let databases = database::Databases::new(client.clone(), &config.data_dir);
 
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();
     let mut revision: Option<u64> = None;
@@ -174,6 +176,7 @@ async fn run(config: AgentConfig) -> Result<()> {
                 if let Some(proxy) = &proxy {
                     proxy.apply(&spec.apps).await;
                 }
+                databases.apply(spec.databases);
                 reconcile(spec.apps, &mut apps, &ctx);
             }
             Err(e) => {

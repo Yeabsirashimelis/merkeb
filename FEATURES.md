@@ -8,10 +8,20 @@ to use the features listed as done.
 ### Deploying
 - [x] `merkeb deploy` packs the project, uploads it, builds it and starts it
 - [x] `build` step run on the server before the first start of a release
-- [x] `merkeb init` detects Node.js, Python, Go and Rust projects
+- [x] Deploying with no `merkeb.toml`: Node.js, Python, Go and Rust projects
+      and their common frameworks are recognised, with build, migration and
+      start commands worked out (`merkeb init` writes the file without deploying)
+- [x] Runtimes installed on the server per project: Node.js, Python, Go, Rust,
+      Bun, Deno, pnpm, Yarn
+- [x] `release` command run before each start, for migrations
+- [x] Static sites served from the build output
+- [x] Projects with several services deployed from their root, with the
+      addresses they use to reach each other filled in
+- [x] `.env` offered for import as secrets on the first deploy, placeholders
+      left out
 - [x] `.gitignore` and `.merkebignore` respected when packing
 - [x] Releases kept on the server; `merkeb releases`, `merkeb rollback [version]`
-- [x] Port conflicts between apps on the same server are refused
+- [x] Ports chosen by the server, so apps on one server never collide
 
 ### Running
 - [x] Supervision: restart on crash with a growing delay, give up after 5
@@ -27,7 +37,15 @@ to use the features listed as done.
 - [x] Environment variables in `merkeb.toml` (`merkeb env`)
 - [x] Encrypted secrets stored on the server (`merkeb secret`)
 
+### Databases
+- [x] PostgreSQL databases on the app's server, created by the deploy that
+      needs one, installed on first use (`merkeb db`)
+- [x] Daily backups, backups on demand, download, restore from a backup or a
+      dump file, with the previous contents saved first
+
 ### Reaching apps
+- [x] An HTTPS address for every app without DNS setup
+- [x] One app served under a path of another's address (`[mounts]`)
 - [x] Custom domains (`merkeb domain`)
 - [x] Automatic HTTPS through Caddy, managed by the agent
 
@@ -36,6 +54,7 @@ to use the features listed as done.
 - [x] `merkeb server add name user@host`: add more servers
 - [x] `merkeb server upgrade user@host`
 - [x] systemd services, started at boot
+- [x] Swap space and build tools added by the setup where they are missing
 - [x] Agents connect out to the control server; they have no listening port
 
 ### Accounts and security
@@ -58,6 +77,8 @@ to use the features listed as done.
 - [ ] One-command server install on Windows (the agent already runs there
       when started by hand)
 - [ ] Zero-downtime deploys: start the new release before stopping the old
+- [ ] A directory per app that survives deploys, for uploaded files
+- [ ] Databases other than PostgreSQL, and backups copied off the server
 - [ ] Web dashboard
 - [ ] CPU and memory metrics per app
 - [ ] Teams and roles beyond administrator and user

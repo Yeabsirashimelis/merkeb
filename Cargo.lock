@@ -1619,7 +1619,7 @@ checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
 name = "merkeb"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "merkeb-agent"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "merkebd"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "actix-web",
  "bcrypt",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "serde",

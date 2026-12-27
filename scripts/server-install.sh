@@ -20,6 +20,7 @@ SERVER_URL="${SERVER_URL:-}"      # agent: where merkebd is
 API_KEY="${API_KEY:-}"            # agent: key from `merkeb server create`
 CA_CERT="${CA_CERT:-}"            # agent: certificate of merkebd, when self-signed
 WITH_PROXY="${WITH_PROXY:-yes}"   # agent: install Caddy so apps can have domains
+WITH_SWAP="${WITH_SWAP:-yes}"     # agent: add swap space when memory is short
 
 PREFIX=/usr/local/bin
 ETC=/etc/merkeb
@@ -172,11 +173,62 @@ setup_proxy() {
     say "Caddy is running and serves app domains"
 }
 
+# Builds need far more memory than running an app does. On a small server,
+# add swap space so `npm run build` and the like are not killed halfway.
+ensure_swap() {
+    [ "$WITH_SWAP" = "yes" ] || return 0
+    local memory swap free
+    memory="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+    swap="$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+    [ "$memory" -lt 2000 ] || return 0
+    [ "$swap" -lt 500 ] || return 0
+    [ ! -e /swapfile ] || return 0
+    free="$(df -Pm / | awk 'NR == 2 {print $4}')"
+    if [ "$free" -lt 6000 ]; then
+        echo "warning: this server has ${memory} MB of memory and too little free disk for swap space. Large builds may run out of memory." >&2
+        return 0
+    fi
+
+    # fallocate is instant, but some filesystems cannot swap on such a file.
+    fallocate -l 2G /swapfile 2>/dev/null \
+        || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+    chmod 600 /swapfile
+    if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+        grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        say "Small server (${memory} MB of memory): added 2 GB of swap space for builds"
+    else
+        rm -f /swapfile
+        echo "warning: swap space could not be turned on. Large builds may run out of memory." >&2
+    fi
+}
+
+# A compiler, make and git: packages with native parts (many npm and pip
+# packages, anything in Rust or Go with C code) cannot be built without them.
+ensure_build_tools() {
+    if command -v cc >/dev/null && command -v make >/dev/null && command -v git >/dev/null; then
+        return 0
+    fi
+    say "Installing build tools (compiler, make, git)"
+    if command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null; then
+        dnf install -y -q gcc gcc-c++ make git >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null; then
+        pacman -S --noconfirm --quiet --needed base-devel git >/dev/null 2>&1 || true
+    fi
+    if ! command -v cc >/dev/null; then
+        echo "warning: build tools could not be installed. Apps whose packages compile native code will fail to build." >&2
+    fi
+}
+
 install_agent() {
     [ -n "$SERVER_URL" ] || fail "SERVER_URL is required for the agent"
     [ -n "$API_KEY" ] || fail "API_KEY is required for the agent"
     ensure_user
     install_binaries merkeb-agent
+    ensure_swap
+    ensure_build_tools
 
     local proxy_lines=""
     if [ "$WITH_PROXY" = "yes" ] && setup_proxy; then
@@ -243,6 +295,8 @@ upgrade() {
         if [ -f /etc/systemd/system/merkeb-agent.service ]; then
             # Both live here: install both before the upload directory is removed.
             install_binaries merkebd merkeb-agent
+            ensure_swap
+            ensure_build_tools
             systemctl restart merkebd
             wait_for_port "$(sed -n 's/^MERKEB_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/merkebd.env")" || fail "merkebd did not come back"
             systemctl restart merkeb-agent
@@ -256,6 +310,8 @@ upgrade() {
     if [ -f /etc/systemd/system/merkeb-agent.service ]; then
         found=1
         install_binaries merkeb-agent
+        ensure_swap
+        ensure_build_tools
         systemctl restart merkeb-agent
         say "Upgraded the agent"
     fi

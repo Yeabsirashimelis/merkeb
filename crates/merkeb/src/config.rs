@@ -7,7 +7,6 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub const CONFIG_FILE: &str = "merkeb.toml";
-pub const DEFAULT_PORT: i64 = 3000;
 
 /// The contents of `merkeb.toml`. Scalar fields come first so the file
 /// serializes with `[env]` at the end, as TOML requires.
@@ -23,6 +22,8 @@ pub struct MerkebConfig {
     /// Command run once on the server after each upload, e.g. `npm install`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Port the app listens on. Leave it out and the server picks a free
+    /// one and passes it to the app as `$PORT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<i64>,
     /// Server the app was first deployed to.
@@ -42,16 +43,13 @@ pub struct MerkebConfig {
 }
 
 impl MerkebConfig {
-    pub fn port_or_default(&self) -> i64 {
-        self.port.unwrap_or(DEFAULT_PORT)
-    }
-
     /// What the server needs to build and run this project.
     pub fn release_config(&self) -> ReleaseConfig {
         ReleaseConfig {
             command: self.command.clone(),
             build: self.build.clone().filter(|b| !b.trim().is_empty()),
-            port: self.port_or_default(),
+            // 0 asks the server to choose.
+            port: self.port.unwrap_or(0),
             env: self.env.clone().unwrap_or_default(),
             health_path: self.health_path.clone(),
             stop_timeout: self.stop_timeout,
@@ -109,7 +107,7 @@ mod tests {
     #[test]
     fn minimal_file_gets_defaults() {
         let config = parse_config("name = \"web\"\ncommand = \"node server.js\"\n").unwrap();
-        assert_eq!(config.port_or_default(), 3000);
+        assert_eq!(config.release_config().port, 0);
         assert!(config.id.is_none());
 
         let release = config.release_config();
@@ -134,7 +132,7 @@ B_KEY = "two"
 A_KEY = "one"
 "#;
         let config = parse_config(source).unwrap();
-        assert_eq!(config.port_or_default(), 4000);
+        assert_eq!(config.release_config().port, 4000);
         assert_eq!(config.release_config().env["A_KEY"], "one");
 
         let written = toml::to_string_pretty(&config).unwrap();

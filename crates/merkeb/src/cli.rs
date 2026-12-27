@@ -45,6 +45,9 @@ pub struct InstallArgs {
     /// Do not install Caddy (apps will have no domains or HTTPS)
     #[arg(long)]
     pub no_proxy: bool,
+    /// Do not add swap space on servers with little memory
+    #[arg(long)]
+    pub no_swap: bool,
 }
 
 #[derive(Debug, Args)]
@@ -91,6 +94,9 @@ pub enum Commands {
         /// Return as soon as the upload finishes instead of waiting for the app to start
         #[arg(long)]
         no_wait: bool,
+        /// Do not give a new app an automatic address
+        #[arg(long)]
+        no_domain: bool,
     },
     /// Show the app's status
     Status,
@@ -194,7 +200,10 @@ pub enum SecretAction {
 #[derive(Debug, Subcommand)]
 pub enum DomainAction {
     /// Attach a domain: merkeb domain add app.example.com
-    Add { domain: String },
+    Add {
+        /// Your domain. Leave it out for an automatic address on the server's IP.
+        domain: Option<String>,
+    },
     /// List the app's domains
     List,
     /// Detach a domain

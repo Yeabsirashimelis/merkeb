@@ -1,4 +1,4 @@
-use crate::config::{self, CONFIG_FILE, DEFAULT_PORT, MerkebConfig};
+use crate::config::{self, CONFIG_FILE, MerkebConfig};
 use crate::output;
 use anyhow::{Context, Result, bail};
 use shared::runtime;
@@ -342,7 +342,7 @@ pub fn init_project() -> Result<()> {
         runtime: Some(detected.runtime.clone()),
         command: detected.command,
         build: detected.build,
-        port: Some(DEFAULT_PORT),
+        port: None,
         server: None,
         health_path: None,
         stop_timeout: None,
@@ -362,7 +362,7 @@ pub fn init_project() -> Result<()> {
     if let Some(build) = &config.build {
         output::hint(&format!("build    {build}"));
     }
-    output::hint(&format!("port     {}", config.port_or_default()));
+    output::hint("port     chosen by the server and given to the app as $PORT");
     if imported > 0 {
         output::hint(&format!(
             "env      {imported} variable(s) imported from .env"
@@ -370,6 +370,9 @@ pub fn init_project() -> Result<()> {
     }
     println!();
     output::info("Your app must listen on the port in the PORT environment variable.");
+    output::hint(
+        "If it always listens on a fixed port instead, add `port = <number>` to merkeb.toml.",
+    );
     output::hint("Check the command and build step in merkeb.toml, then run `merkeb deploy`.");
     Ok(())
 }

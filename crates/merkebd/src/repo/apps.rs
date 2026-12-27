@@ -134,6 +134,44 @@ pub async fn port_conflict(
     row.map(|row| row.try_get("name")).transpose()
 }
 
+/// First port handed to apps that do not ask for one.
+const FIRST_AUTOMATIC_PORT: i64 = 10000;
+
+/// A port for an app that left the choice to the server: the one its last
+/// release had, so the port stays the same across deploys, or else the
+/// lowest one no other app on the server is using.
+pub async fn choose_port(db: &Db, agent_id: Uuid, app_id: Uuid) -> Result<i64, Error> {
+    let rows = sqlx::query(
+        "SELECT r.port FROM apps a
+         JOIN releases r ON r.id = a.current_release_id
+         WHERE a.agent_id = $1 AND a.id != $2",
+    )
+    .bind(agent_id)
+    .bind(app_id)
+    .fetch_all(db)
+    .await?;
+    let taken: std::collections::HashSet<i64> = rows
+        .iter()
+        .map(|row| row.try_get("port"))
+        .collect::<Result<_, Error>>()?;
+
+    let previous =
+        sqlx::query("SELECT port FROM releases WHERE app_id = $1 ORDER BY version DESC LIMIT 1")
+            .bind(app_id)
+            .fetch_optional(db)
+            .await?;
+    if let Some(row) = previous {
+        let port: i64 = row.try_get("port")?;
+        if !taken.contains(&port) {
+            return Ok(port);
+        }
+    }
+
+    Ok((FIRST_AUTOMATIC_PORT..=65535)
+        .find(|port| !taken.contains(port))
+        .unwrap_or(FIRST_AUTOMATIC_PORT))
+}
+
 /// Make `release_id` the release that should run, and ask for it to be started.
 pub async fn activate_release(db: &Db, app_id: Uuid, release_id: Uuid) -> Result<(), Error> {
     sqlx::query(
@@ -417,6 +455,21 @@ mod tests {
         let specs = specs_for_agent(&db, agent_id).await.unwrap();
         assert_eq!(specs[0].desired, DesiredState::Stopped);
         assert_eq!(specs[0].generation, 2);
+    }
+
+    #[tokio::test]
+    async fn chosen_ports_are_free_and_stay_with_the_app() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, first) = deployed(&db, "alice", "web", 10000).await;
+        let (_, _, second) = deployed(&db, "alice", "api", 10001).await;
+
+        // A redeploy keeps the port the app already has.
+        assert_eq!(choose_port(&db, agent_id, first).await.unwrap(), 10000);
+        assert_eq!(choose_port(&db, agent_id, second).await.unwrap(), 10001);
+
+        // A new app gets the lowest port nobody holds.
+        let third = create(&db, user_id, "worker", agent_id).await.unwrap();
+        assert_eq!(choose_port(&db, agent_id, third).await.unwrap(), 10002);
     }
 
     #[tokio::test]

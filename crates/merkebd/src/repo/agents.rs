@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 const SERVER_QUERY: &str =
     "SELECT a.id, a.name, a.status, a.last_heartbeat, a.hostname, a.os, a.arch,
-            a.version, a.created_at, a.proxy,
+            a.version, a.created_at, a.proxy, a.address,
             (SELECT COUNT(*) FROM apps WHERE apps.agent_id = a.id) AS app_count
      FROM agents a";
 
@@ -24,6 +24,7 @@ fn server_from_row(row: &SqliteRow) -> Result<ServerInfo, Error> {
         version: row.try_get("version")?,
         apps: row.try_get("app_count")?,
         proxy: row.try_get("proxy")?,
+        address: row.try_get("address")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -101,6 +102,28 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Remember the public address the agent's machine was last seen at.
+pub async fn set_address(db: &Db, id: Uuid, address: Option<&str>) -> Result<(), Error> {
+    sqlx::query("UPDATE agents SET address = $2 WHERE id = $1 AND address IS NOT $2")
+        .bind(id)
+        .bind(address)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether the server can serve domains, and its public address if known.
+pub async fn reach(db: &Db, id: Uuid) -> Result<(bool, Option<String>), Error> {
+    let row = sqlx::query("SELECT proxy, address FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(match row {
+        Some(row) => (row.try_get("proxy")?, row.try_get("address")?),
+        None => (false, None),
+    })
 }
 
 /// Whether the agent on this server manages a reverse proxy.

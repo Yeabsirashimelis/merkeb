@@ -66,18 +66,25 @@ merkeb setup root@203.0.113.10
 ```
 
 This installs everything on the server over SSH, asks you to choose an
-administrator username and password, and logs you in. It takes about a
-minute. Open ports 80, 443 and 8443 in the server's firewall.
+administrator username and password, and logs you in. It takes a few
+minutes. Open ports 80, 443 and 8443 in the server's firewall.
+
+A server with less than 2 GB of memory also gets 2 GB of swap space, so
+builds are not killed for lack of memory (`--no-swap` skips this).
 
 **3. Deploy an app**
 
 ```sh
 cd my-project
-merkeb init       # writes merkeb.toml: name, runtime, start and build commands, port
+merkeb init       # writes merkeb.toml: name, runtime, start and build commands
 merkeb deploy
 ```
 
-**4. Give it a domain**
+The deploy ends by printing the app's address, for example
+`https://my-project.203.0.113.10.sslip.io`. It works without any DNS setup
+and has a real certificate, usually within a minute of the first deploy.
+
+**4. Use your own domain**
 
 Point the domain's DNS at the server, then:
 
@@ -122,7 +129,7 @@ name = "shop"
 runtime = "node@22"            # optional: installed on the server for you
 command = "npm start"          # how to start the app
 build = "npm install"          # optional: runs on the server before the first start
-port = 3000                    # the port your app listens on
+port = 3000                    # optional: only for apps that listen on a fixed port
 health_path = "/healthz"       # optional: must answer 2xx when the app is healthy
 stop_timeout = 10              # optional: seconds between SIGTERM and SIGKILL
 
@@ -130,13 +137,24 @@ stop_timeout = 10              # optional: seconds between SIGTERM and SIGKILL
 NODE_ENV = "production"
 ```
 
-The app is started with `PORT` set to the port above, plus everything in
-`[env]` and every secret. Secrets win when a name appears in both.
+The app is started with `PORT` set to the port it must listen on, plus
+everything in `[env]` and every secret. Secrets win when a name appears in
+both. Without `port`, the server picks a free port for the app and keeps it
+across deploys, so several apps on one server never collide.
 
 Files listed in `.gitignore` or `.merkebignore` are not uploaded, and neither
 are `.git`, `node_modules`, `target`, `__pycache__` or virtual environments.
 `id` and `server` are added to `merkeb.toml` on the first deploy so later
 deploys update the same app.
+
+### Addresses
+
+A new app gets `<name>.<server ip>.sslip.io` on its first deploy, when the
+server has a public IPv4 address. [sslip.io](https://sslip.io) is a public
+DNS service that answers such a name with the address inside it. `merkeb
+deploy --no-domain` skips it, `merkeb domain remove` takes it away, and
+`merkeb domain add` with no name gives it (back) to an app. Your own domains
+work next to it or instead of it.
 
 ### Runtimes
 

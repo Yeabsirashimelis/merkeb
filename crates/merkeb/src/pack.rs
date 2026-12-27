@@ -14,6 +14,10 @@ const ALWAYS_SKIPPED: &[&str] = &[
     "__pycache__",
     ".venv",
     "venv",
+    // Local settings and passwords. The first deploy offers to store them
+    // as secrets instead.
+    ".env",
+    ".env.local",
 ];
 
 /// Extra ignore file, with `.gitignore` syntax, for things that are committed

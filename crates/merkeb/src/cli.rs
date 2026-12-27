@@ -97,6 +97,12 @@ pub enum Commands {
         /// Do not give a new app an automatic address
         #[arg(long)]
         no_domain: bool,
+        /// On the first deploy, store the variables in .env as secrets without asking
+        #[arg(long, conflicts_with = "no_import_env")]
+        import_env: bool,
+        /// On the first deploy, leave .env alone without asking
+        #[arg(long)]
+        no_import_env: bool,
     },
     /// Show the app's status
     Status,

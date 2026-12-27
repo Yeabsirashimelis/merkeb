@@ -1,22 +1,34 @@
 use crate::api::{ApiClient, is_not_found};
+use crate::commands::init;
 use crate::config::{self, MerkebConfig};
 use crate::output;
 use crate::pack;
 use anyhow::{Context, Result, bail};
-use shared::{AppInfo, AppStatus, CreateApp, DesiredState, LogEntry};
+use shared::{AppInfo, AppStatus, CreateApp, DesiredState, LogEntry, SecretChange, SecretValue};
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// How long `merkeb deploy` waits for the app to come up. Builds can be slow.
 const WAIT_LIMIT: Duration = Duration::from_secs(20 * 60);
 
+pub struct DeployOptions {
+    /// Server to deploy to, for the first deploy.
+    pub server: Option<String>,
+    pub no_wait: bool,
+    pub no_domain: bool,
+    /// Whether to store `.env` as secrets on the first deploy. `None` asks.
+    pub import_env: Option<bool>,
+}
+
 /// Create the app on the server the first time this project is deployed.
+/// Returns its id and whether it was created just now.
 async fn ensure_app(
     client: &ApiClient,
     config: &mut MerkebConfig,
     server: Option<String>,
     no_domain: bool,
-) -> Result<Uuid> {
+) -> Result<(Uuid, bool)> {
     if let Some(id) = config.id {
         match client.get::<AppInfo>(&format!("/apps/{id}")).await {
             Ok(app) => {
@@ -28,7 +40,7 @@ async fn ensure_app(
                         app.server.as_deref().unwrap_or("no server")
                     );
                 }
-                return Ok(id);
+                return Ok((id, false));
             }
             Err(e) if is_not_found(&e) => {
                 output::warn(
@@ -57,7 +69,72 @@ async fn ensure_app(
         app.name,
         app.server.as_deref().unwrap_or("?")
     ));
-    Ok(app.id)
+    Ok((app.id, true))
+}
+
+/// Variables a local `.env` holds that the deployed app should get: all of
+/// them except the port, which the server decides.
+fn dotenv_variables(content: &str) -> Vec<(String, String)> {
+    init::parse_dotenv(content)
+        .into_iter()
+        .filter(|(name, value)| name != shared::PORT_ENV && !value.is_empty())
+        .collect()
+}
+
+/// On the first deploy, offer to store what is in `.env` on the server as
+/// secrets. The file itself is never uploaded.
+async fn import_dotenv(client: &ApiClient, app_id: Uuid, choice: Option<bool>) -> Result<()> {
+    let Ok(content) = std::fs::read_to_string(".env") else {
+        return Ok(());
+    };
+    let variables = dotenv_variables(&content);
+    if variables.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = variables.iter().map(|(name, _)| name.as_str()).collect();
+
+    let import = match choice {
+        Some(choice) => choice,
+        None if std::io::stdin().is_terminal() => {
+            output::info(&format!(
+                "Found .env with {} variable(s): {}",
+                names.len(),
+                names.join(", ")
+            ));
+            print!("  Store them on the server as encrypted secrets? [Y/n] ");
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            !answer.trim().to_lowercase().starts_with('n')
+        }
+        None => false,
+    };
+    if !import {
+        output::hint(
+            ".env was left alone. Give the app what it needs with `merkeb secret set NAME=VALUE`.",
+        );
+        return Ok(());
+    }
+
+    let mut stored = 0;
+    for (name, value) in &variables {
+        let saved: Result<SecretChange> = client
+            .put(
+                &format!("/apps/{app_id}/secrets/{name}?restart=false"),
+                &SecretValue {
+                    value: value.clone(),
+                },
+            )
+            .await;
+        match saved {
+            Ok(_) => stored += 1,
+            Err(e) => output::warn(&format!("{name} was not stored: {e:#}")),
+        }
+    }
+    output::success(&format!(
+        "Stored {stored} variable(s) from .env as secrets. Change them with `merkeb secret set`."
+    ));
+    Ok(())
 }
 
 /// Id of the newest log line, so only lines from this deploy are shown.
@@ -156,10 +233,22 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
-pub async fn deploy_project(server: Option<String>, no_wait: bool, no_domain: bool) -> Result<()> {
+pub async fn deploy_project(options: DeployOptions) -> Result<()> {
     let client = ApiClient::from_login()?;
-    let mut config = config::load_config()?;
-    let app_id = ensure_app(&client, &mut config, server, no_domain).await?;
+    // No merkeb.toml yet: work the project out and write one.
+    let mut config = if config::config_exists() {
+        config::load_config()?
+    } else {
+        let config = init::create_config()?;
+        println!();
+        config
+    };
+    let (app_id, created) =
+        ensure_app(&client, &mut config, options.server, options.no_domain).await?;
+    if created {
+        import_dotenv(&client, app_id, options.import_env).await?;
+    }
+    let no_wait = options.no_wait;
 
     output::info(&format!("Packing {}…", config.name));
     let dir = std::env::current_dir()?;
@@ -205,4 +294,22 @@ pub async fn deploy_project(server: Option<String>, no_wait: bool, no_domain: bo
         print_running(&app);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_port_and_blank_values_are_not_taken_from_dotenv() {
+        let variables =
+            dotenv_variables("PORT=3001\nDATABASE_URL=postgres://x\nEMPTY=\nKEY='abc'\n");
+        assert_eq!(
+            variables,
+            vec![
+                ("DATABASE_URL".to_string(), "postgres://x".to_string()),
+                ("KEY".to_string(), "abc".to_string()),
+            ]
+        );
+    }
 }

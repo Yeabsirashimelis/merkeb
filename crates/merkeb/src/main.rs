@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod commands;
 mod config;
+mod detect;
 mod output;
 mod pack;
 mod releases;
@@ -33,7 +34,22 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             server,
             no_wait,
             no_domain,
-        } => deploy::deploy_project(server, no_wait, no_domain).await,
+            import_env,
+            no_import_env,
+        } => {
+            let import_env = match (import_env, no_import_env) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            deploy::deploy_project(deploy::DeployOptions {
+                server,
+                no_wait,
+                no_domain,
+                import_env,
+            })
+            .await
+        }
         Commands::Status => app_cmd::status().await,
         Commands::Apps => app_cmd::list().await,
         Commands::Logs { follow, lines } => logs::show_logs(follow, lines).await,

@@ -256,3 +256,10 @@ cargo test --workspace     # the end-to-end test needs Node.js
 ```
 
 The binaries are `target/release/merkeb`, `merkebd` and `merkeb-agent`.
+
+## License
+
+Copyright 2026 Yeabsirashimelis.
+
+merkeb is released under the [Apache License 2.0](LICENSE). You may use, change
+and share it, as long as you keep the copyright and license notices.

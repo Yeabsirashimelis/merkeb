@@ -10,7 +10,8 @@ const APP_QUERY: &str =
     "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
             ag.name AS server_name, ag.status AS server_status,
-            r.version AS release_version, r.port AS release_port, r.command AS release_command
+            r.version AS release_version, r.port AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
+                 ELSE r.command END AS release_command
      FROM apps a
      LEFT JOIN agents ag ON ag.id = a.agent_id
      LEFT JOIN releases r ON r.id = a.current_release_id";
@@ -270,7 +271,7 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.generation, a.desired,
                 r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
-                r.health_path, r.stop_timeout, r.runtime
+                r.health_path, r.stop_timeout, r.runtime, r.release_command, r.static_dir
          FROM apps a
          JOIN releases r ON r.id = a.current_release_id
          WHERE a.agent_id = $1 AND r.ready = 1
@@ -299,6 +300,8 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                     health_path: row.try_get("health_path")?,
                     stop_timeout: row.try_get("stop_timeout")?,
                     runtime: row.try_get("runtime")?,
+                    release_command: row.try_get("release_command")?,
+                    static_dir: row.try_get("static_dir")?,
                 },
                 domains: Vec::new(),
             })
@@ -327,6 +330,8 @@ mod tests {
             health_path: None,
             stop_timeout: None,
             runtime: None,
+            release_command: None,
+            static_dir: None,
         }
     }
 

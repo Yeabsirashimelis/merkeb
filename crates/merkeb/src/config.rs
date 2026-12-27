@@ -17,11 +17,20 @@ pub struct MerkebConfig {
     /// `python@3.12, node@22`, or `system` to use what the server has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
-    /// Command that starts the app. It must listen on `$PORT`.
-    pub command: String,
     /// Command run once on the server after each upload, e.g. `npm install`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Command run after the build and before the app starts, on every
+    /// deploy: database migrations and the like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// Command that starts the app. It must listen on `$PORT`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// Directory of files to serve instead of running a command, for sites
+    /// that are only files once built: `dist`, or `.` for the project itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#static: Option<String>,
     /// Port the app listens on. Leave it out and the server picks a free
     /// one and passes it to the app as `$PORT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +63,8 @@ impl MerkebConfig {
             health_path: self.health_path.clone(),
             stop_timeout: self.stop_timeout,
             runtime: self.runtime.clone().filter(|r| !r.trim().is_empty()),
+            release_command: self.release.clone().filter(|r| !r.trim().is_empty()),
+            static_dir: self.r#static.clone().filter(|s| !s.trim().is_empty()),
         }
     }
 
@@ -84,8 +95,17 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
     if config.name.trim().is_empty() {
         bail!("`name` in {CONFIG_FILE} cannot be empty");
     }
-    if config.command.trim().is_empty() {
-        bail!("`command` in {CONFIG_FILE} cannot be empty");
+    let serves_files = config
+        .r#static
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if config.command.trim().is_empty() && !serves_files {
+        bail!(
+            "{CONFIG_FILE} needs `command` (how to start the app) or `static` (a directory of files to serve)"
+        );
+    }
+    if !config.command.trim().is_empty() && serves_files {
+        bail!("{CONFIG_FILE} has both `command` and `static`. Keep one of them.");
     }
     if let Some(runtime) = &config.runtime
         && let Err(reason) = shared::runtime::parse(runtime)

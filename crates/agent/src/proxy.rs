@@ -128,6 +128,8 @@ mod tests {
                 health_path: None,
                 stop_timeout: None,
                 runtime: None,
+                release_command: None,
+                static_dir: None,
             },
             domains: domains.iter().map(|d| d.to_string()).collect(),
         }

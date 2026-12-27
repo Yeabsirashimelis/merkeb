@@ -76,9 +76,15 @@ builds are not killed for lack of memory (`--no-swap` skips this).
 
 ```sh
 cd my-project
-merkeb init       # writes merkeb.toml: name, runtime, start and build commands
 merkeb deploy
 ```
+
+The first deploy looks at the project, works out how to build and run it
+(see [what merkeb recognises](#what-merkeb-recognises)) and writes that to
+`merkeb.toml`, which you can edit. If the project has a `.env` file, it
+offers to store its values on the server as encrypted secrets; the file
+itself is never uploaded. `merkeb init` writes `merkeb.toml` without
+deploying, if you want to look first.
 
 The deploy ends by printing the app's address, for example
 `https://my-project.203.0.113.10.sslip.io`. It works without any DNS setup
@@ -122,13 +128,15 @@ Every command has `--help`.
 
 ## merkeb.toml
 
-`merkeb init` writes this file by looking at your project. Edit it freely.
+The first deploy (or `merkeb init`) writes this file by looking at your
+project. Edit it freely.
 
 ```toml
 name = "shop"
 runtime = "node@22"            # optional: installed on the server for you
+build = "npm ci && npm run build"   # optional: runs once per deploy
+release = "npx prisma migrate deploy"   # optional: runs after the build, before the start
 command = "npm start"          # how to start the app
-build = "npm install"          # optional: runs on the server before the first start
 port = 3000                    # optional: only for apps that listen on a fixed port
 health_path = "/healthz"       # optional: must answer 2xx when the app is healthy
 stop_timeout = 10              # optional: seconds between SIGTERM and SIGKILL
@@ -142,10 +150,40 @@ everything in `[env]` and every secret. Secrets win when a name appears in
 both. Without `port`, the server picks a free port for the app and keeps it
 across deploys, so several apps on one server never collide.
 
+A site that is only files once built has `static` instead of `command`:
+
+```toml
+name = "docs"
+runtime = "node@22"
+build = "npm ci && npm run build"
+static = "dist"                # serve this directory; "." for the project itself
+```
+
+Unknown paths get `index.html`, as single-page apps need, or `404.html`
+when the site has one. Dotfiles and `merkeb.toml` are never served.
+
 Files listed in `.gitignore` or `.merkebignore` are not uploaded, and neither
-are `.git`, `node_modules`, `target`, `__pycache__` or virtual environments.
+are `.git`, `node_modules`, `target`, `__pycache__`, virtual environments,
+`.env` and `.env.local`.
 `id` and `server` are added to `merkeb.toml` on the first deploy so later
 deploys update the same app.
+
+### What merkeb recognises
+
+| Project | Found by | What it does |
+| --- | --- | --- |
+| Node.js | `package.json` | Installs with npm, pnpm, yarn or bun, whichever the lockfile or `packageManager` says; runs the `build` script; starts with the `start` script |
+| Next.js, Nuxt, NestJS, Express, Hono and the like | their package | The same, started with their production server |
+| Prisma | `prisma` in `package.json` | `prisma generate` during the build; `prisma migrate deploy` before each start when the project has migrations |
+| Vite, Create React App, Astro, Vue CLI, Gatsby, Docusaurus, Eleventy, Next.js with `output: "export"` | their package and no server of their own | Builds, then serves the output directory as a static site |
+| Plain HTML | `index.html` | Serves the directory |
+| Django | `manage.py` | `migrate` before each start; gunicorn when it is in the requirements |
+| FastAPI, Flask | `FastAPI(` or `Flask(` in the code | uvicorn or gunicorn when present, their own runner otherwise |
+| Other Python | `requirements.txt`, `pyproject.toml`, `main.py` | A virtual environment per release; runs the entry file |
+| Go | `go.mod` | `go build`, runs the binary |
+| Rust | `Cargo.toml` | `cargo build --release`, runs the binary |
+
+Anything else works too: write `command` (and `build`) yourself.
 
 ### Addresses
 

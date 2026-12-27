@@ -67,6 +67,9 @@ pub async fn create_app(
     };
 
     let id = apps::create(&state.db, user.id, &name, server.id).await?;
+    if body.auto_domain != Some(false) {
+        crate::routes::settings::attach_automatic_domain(&state, id, &name, server.id).await?;
+    }
     let app = owned_app(&state, id, &user).await?;
     Ok(HttpResponse::Created().json(app))
 }
@@ -150,7 +153,8 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
     if config.command.trim().is_empty() {
         return Err(ApiError::bad_request("`command` cannot be empty"));
     }
-    if !(1..=65535).contains(&config.port) {
+    // 0 asks the server to choose the port.
+    if !(0..=65535).contains(&config.port) {
         return Err(ApiError::bad_request("`port` must be between 1 and 65535"));
     }
     if let Some(path) = &config.health_path
@@ -193,6 +197,7 @@ pub async fn create_release(
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
     let app = owned_app(&state, app_id, &user).await?;
+    let mut body = body.into_inner();
     validate_release(&body)?;
 
     let agent_id = apps::agent_of(&state.db, app_id, user.id).await?.ok_or_else(|| {
@@ -202,6 +207,9 @@ pub async fn create_release(
         ))
     })?;
 
+    if body.port == 0 {
+        body.port = apps::choose_port(&state.db, agent_id, app_id).await?;
+    }
     if let Some(other) = apps::port_conflict(&state.db, agent_id, body.port, app_id).await? {
         return Err(ApiError::conflict(format!(
             "Port {} is already used by '{other}' on this server. Change `port` in merkeb.toml.",
@@ -210,7 +218,8 @@ pub async fn create_release(
     }
 
     let (id, version) = releases::create(&state.db, app_id, &body).await?;
-    Ok(HttpResponse::Created().json(serde_json::json!({ "id": id, "version": version })))
+    Ok(HttpResponse::Created()
+        .json(serde_json::json!({ "id": id, "version": version, "port": body.port })))
 }
 
 /// `PUT /apps/{id}/releases/{release}/artifact` — step two: upload the gzipped

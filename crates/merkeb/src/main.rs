@@ -29,7 +29,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Whoami => auth_cmd::whoami().await,
 
         Commands::Init => init::init_project(),
-        Commands::Deploy { server, no_wait } => deploy::deploy_project(server, no_wait).await,
+        Commands::Deploy {
+            server,
+            no_wait,
+            no_domain,
+        } => deploy::deploy_project(server, no_wait, no_domain).await,
         Commands::Status => app_cmd::status().await,
         Commands::Apps => app_cmd::list().await,
         Commands::Logs { follow, lines } => logs::show_logs(follow, lines).await,

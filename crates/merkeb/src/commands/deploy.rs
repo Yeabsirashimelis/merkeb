@@ -15,6 +15,7 @@ async fn ensure_app(
     client: &ApiClient,
     config: &mut MerkebConfig,
     server: Option<String>,
+    no_domain: bool,
 ) -> Result<Uuid> {
     if let Some(id) = config.id {
         match client.get::<AppInfo>(&format!("/apps/{id}")).await {
@@ -42,6 +43,7 @@ async fn ensure_app(
     let request = CreateApp {
         name: config.name.clone(),
         server: server.or_else(|| config.server.clone()),
+        auto_domain: no_domain.then_some(false),
     };
     let app: AppInfo = client.post("/apps", &request).await?;
 
@@ -126,6 +128,17 @@ pub async fn wait_until_running(
     }
 }
 
+/// A server from before ports could be chosen for the app refuses port 0.
+fn explain_old_server(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string().contains("`port` must be between") {
+        error.context(
+            "This server runs an older merkeb that needs a port. Upgrade it with `merkeb server upgrade user@host`, or add `port = 3000` to merkeb.toml",
+        )
+    } else {
+        error
+    }
+}
+
 pub fn print_running(app: &AppInfo) {
     output::success(&format!(
         "{} is running (release v{})",
@@ -143,10 +156,10 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
-pub async fn deploy_project(server: Option<String>, no_wait: bool) -> Result<()> {
+pub async fn deploy_project(server: Option<String>, no_wait: bool, no_domain: bool) -> Result<()> {
     let client = ApiClient::from_login()?;
     let mut config = config::load_config()?;
-    let app_id = ensure_app(&client, &mut config, server).await?;
+    let app_id = ensure_app(&client, &mut config, server, no_domain).await?;
 
     output::info(&format!("Packing {}…", config.name));
     let dir = std::env::current_dir()?;
@@ -160,7 +173,8 @@ pub async fn deploy_project(server: Option<String>, no_wait: bool) -> Result<()>
             &format!("/apps/{app_id}/releases"),
             &config.release_config(),
         )
-        .await?;
+        .await
+        .map_err(explain_old_server)?;
     let release_id = release["id"]
         .as_str()
         .context("The server did not return a release id")?;

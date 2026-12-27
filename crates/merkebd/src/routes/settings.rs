@@ -131,6 +131,33 @@ async fn domain_state(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiRes
     })
 }
 
+/// What `merkeb domain add` sends to ask for the automatic address.
+pub const AUTOMATIC: &str = "auto";
+
+/// Give the app `<name>.<server ip>.sslip.io`, an address that works without
+/// any DNS setup. Returns `None` when the server has no reverse proxy or no
+/// public IPv4 address to build one from.
+pub(crate) async fn attach_automatic_domain(
+    state: &AppState,
+    app_id: Uuid,
+    app_name: &str,
+    agent_id: Uuid,
+) -> ApiResult<Option<String>> {
+    let (true, Some(ip)) = agents::reach(&state.db, agent_id).await? else {
+        return Ok(None);
+    };
+    // Another user's app can hold the plain name: try numbered ones.
+    for attempt in 0..20 {
+        let domain = crate::address::automatic_domain(app_name, &ip, attempt);
+        if domains::add(&state.db, app_id, &domain).await?
+            || domains::belongs_to(&state.db, app_id, &domain).await?
+        {
+            return Ok(Some(domain));
+        }
+    }
+    Ok(None)
+}
+
 /// `GET /apps/{id}/domains`
 pub async fn list_domains(
     state: web::Data<AppState>,
@@ -150,8 +177,23 @@ pub async fn add_domain(
     body: web::Json<DomainRequest>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
-    let domain = normalize_domain(&body.domain)?;
+    let app = owned_app(&state, app_id, &user).await?;
+
+    let wanted = body.domain.trim();
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case(AUTOMATIC) {
+        let added = match apps::agent_of(&state.db, app_id, user.id).await? {
+            Some(agent_id) => attach_automatic_domain(&state, app_id, &app.name, agent_id).await?,
+            None => None,
+        };
+        if added.is_none() {
+            return Err(ApiError::bad_request(
+                "This app's server has no automatic address to offer: it needs the reverse proxy and a public IPv4 address. Add a domain of your own with `merkeb domain add app.example.com`.",
+            ));
+        }
+        state.notify_agents();
+        return Ok(HttpResponse::Created().json(domain_state(&state, app_id, &user).await?));
+    }
+    let domain = normalize_domain(wanted)?;
 
     if !domains::add(&state.db, app_id, &domain).await? {
         return Err(if domains::belongs_to(&state.db, app_id, &domain).await? {

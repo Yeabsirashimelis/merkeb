@@ -244,6 +244,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     settings.push(("API_KEY", key.api_key));
     settings.push(("CA_CERT", certificate));
     settings.push(("WITH_PROXY", proxy_setting(&args.install)));
+    settings.push(("WITH_SWAP", swap_setting(&args.install)));
     run_install(&remote, &info, &settings)?;
 
     let online = wait_online(&client, &args.name).await?;
@@ -256,6 +257,10 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
 
 fn proxy_setting(args: &InstallArgs) -> String {
     if args.no_proxy { "no" } else { "yes" }.to_string()
+}
+
+fn swap_setting(args: &InstallArgs) -> String {
+    if args.no_swap { "no" } else { "yes" }.to_string()
 }
 
 async fn reach(client: &ApiClient) -> Result<()> {
@@ -299,6 +304,7 @@ pub async fn add_server(
         settings.push(("CA_CERT", certificate.clone()));
     }
     settings.push(("WITH_PROXY", proxy_setting(&args)));
+    settings.push(("WITH_SWAP", swap_setting(&args)));
     run_install(&remote, &info, &settings)?;
 
     let online = wait_online(&client, &name).await?;
@@ -337,6 +343,7 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     ));
     let mut settings = binary_source(&remote, &info, &args, &names)?;
     settings.push(("ROLE", "upgrade".to_string()));
+    settings.push(("WITH_SWAP", swap_setting(&args)));
     run_install(&remote, &info, &settings)?;
     output::success(&format!("{} is upgraded.", remote.target));
     Ok(())

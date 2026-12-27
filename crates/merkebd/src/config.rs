@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// | `MERKEB_OPEN_REGISTRATION` | `false`           | Let anyone register, not just the first user |
 /// | `MERKEB_MAX_UPLOAD_MB`     | `512`             | Largest release archive accepted             |
 /// | `MERKEB_KEEP_RELEASES`     | `10`              | Release archives kept per app                |
+/// | `MERKEB_PUBLIC_HOST`       | first TLS host    | Address of this server as the internet sees it |
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -21,6 +22,9 @@ pub struct Config {
     pub open_registration: bool,
     pub max_upload_bytes: u64,
     pub keep_releases: i64,
+    /// Name or address clients reach this server at. Apps on the same
+    /// machine get their automatic addresses from it.
+    pub public_host: Option<String>,
 }
 
 impl Config {
@@ -47,12 +51,30 @@ impl Config {
             open_registration: env_flag("MERKEB_OPEN_REGISTRATION"),
             max_upload_bytes: env_number("MERKEB_MAX_UPLOAD_MB", 512) * 1024 * 1024,
             keep_releases: env_number("MERKEB_KEEP_RELEASES", 10).max(2) as i64,
+            public_host: public_host(
+                env::var("MERKEB_PUBLIC_HOST").ok(),
+                env::var("MERKEB_TLS_HOSTS").ok(),
+            ),
         })
     }
 
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("merkeb.db")
     }
+}
+
+/// The explicit public host, or else the first name the installer asked a
+/// certificate for that is not this machine talking to itself.
+fn public_host(explicit: Option<String>, tls_hosts: Option<String>) -> Option<String> {
+    let clean = |value: &str| {
+        let value = value.trim();
+        (!value.is_empty() && value != "localhost" && value != "127.0.0.1")
+            .then(|| value.to_string())
+    };
+    explicit
+        .as_deref()
+        .and_then(clean)
+        .or_else(|| tls_hosts?.split(',').find_map(clean))
 }
 
 fn env_flag(name: &str) -> bool {

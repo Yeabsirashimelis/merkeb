@@ -5,7 +5,7 @@ use crate::auth::AgentAuth;
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{agents, apps, logs, releases, secrets};
 use crate::state::AppState;
-use actix_web::{HttpResponse, web};
+use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
 use shared::{AgentReport, LogLine, SpecResponse};
 use std::time::Duration;
@@ -62,9 +62,14 @@ pub async fn spec(
 pub async fn report(
     state: web::Data<AppState>,
     agent: AgentAuth,
+    request: HttpRequest,
     body: web::Json<AgentReport>,
 ) -> ApiResult<HttpResponse> {
     agents::update_info(&state.db, agent.id, &body).await?;
+
+    let peer = request.peer_addr().map(|address| address.ip());
+    let address = crate::address::agent_address(peer, state.config.public_host.as_deref()).await;
+    agents::set_address(&state.db, agent.id, address.as_deref()).await?;
 
     let mut applied = 0;
     for app in &body.apps {

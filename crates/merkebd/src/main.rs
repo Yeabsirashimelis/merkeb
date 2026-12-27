@@ -1,3 +1,4 @@
+mod address;
 mod auth;
 mod config;
 mod db;
@@ -37,6 +38,7 @@ working directory):
   MERKEB_OPEN_REGISTRATION  let anyone register an account
   MERKEB_MAX_UPLOAD_MB      largest release archive (default 512)
   MERKEB_KEEP_RELEASES      releases kept per app (default 10)
+  MERKEB_PUBLIC_HOST        address of this server as the internet sees it
 ";
 
 /// merkebd has no options beyond these; anything else is a mistake worth

@@ -189,6 +189,9 @@ pub struct ServerInfo {
     /// Whether the agent manages a reverse proxy, which domains need.
     #[serde(default)]
     pub proxy: bool,
+    /// Public IPv4 address of the server, when merkebd could work it out.
+    #[serde(default)]
+    pub address: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -199,6 +202,10 @@ pub struct CreateApp {
     pub name: String,
     /// Server to run on. Optional when exactly one server exists.
     pub server: Option<String>,
+    /// Give the app a working address on the server's own IP when it has one.
+    /// Defaults to yes.
+    #[serde(default)]
+    pub auto_domain: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -229,6 +236,7 @@ pub struct ReleaseConfig {
     pub command: String,
     #[serde(default)]
     pub build: Option<String>,
+    /// Port the app listens on. 0 asks the server to choose a free one.
     pub port: i64,
     #[serde(default)]
     pub env: BTreeMap<String, String>,

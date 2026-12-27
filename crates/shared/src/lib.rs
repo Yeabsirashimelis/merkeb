@@ -10,6 +10,8 @@ use std::fmt;
 use std::str::FromStr;
 use uuid::Uuid;
 
+pub mod runtime;
+
 /// Header carrying the agent API key on every agent request.
 pub const AGENT_KEY_HEADER: &str = "X-Agent-Key";
 
@@ -235,6 +237,10 @@ pub struct ReleaseConfig {
     /// Seconds to wait after SIGTERM before killing the process.
     #[serde(default)]
     pub stop_timeout: Option<i64>,
+    /// Language runtimes to install before building, e.g. `node@22`.
+    /// See [`runtime::parse`]. `None` runs with what the server has.
+    #[serde(default)]
+    pub runtime: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

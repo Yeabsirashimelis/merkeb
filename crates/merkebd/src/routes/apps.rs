@@ -165,6 +165,11 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
             "`stop_timeout` must be between 0 and 600 seconds",
         ));
     }
+    if let Some(runtime) = &config.runtime
+        && let Err(reason) = shared::runtime::parse(runtime)
+    {
+        return Err(ApiError::bad_request(format!("`runtime`: {reason}")));
+    }
     for key in config.env.keys() {
         let valid = !key.is_empty()
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -361,6 +366,7 @@ mod tests {
             env: BTreeMap::new(),
             health_path: None,
             stop_timeout: None,
+            runtime: None,
         }
     }
 

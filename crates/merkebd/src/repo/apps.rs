@@ -232,7 +232,7 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.generation, a.desired,
                 r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
-                r.health_path, r.stop_timeout
+                r.health_path, r.stop_timeout, r.runtime
          FROM apps a
          JOIN releases r ON r.id = a.current_release_id
          WHERE a.agent_id = $1 AND r.ready = 1
@@ -260,6 +260,7 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                     env: serde_json::from_str(&env).unwrap_or_default(),
                     health_path: row.try_get("health_path")?,
                     stop_timeout: row.try_get("stop_timeout")?,
+                    runtime: row.try_get("runtime")?,
                 },
                 domains: Vec::new(),
             })
@@ -287,6 +288,7 @@ mod tests {
             env: BTreeMap::from([("KEY".to_string(), "value".to_string())]),
             health_path: None,
             stop_timeout: None,
+            runtime: None,
         }
     }
 

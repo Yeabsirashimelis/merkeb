@@ -2,7 +2,7 @@
 
 use crate::logs::LogSink;
 use crate::process::{ProcessTree, describe_exit};
-use crate::release::{Releases, app_env};
+use crate::release::Releases;
 use shared::{AppReport, AppSpec, AppStatus, DesiredState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -231,7 +231,16 @@ async fn run_generation(
         _ = target.changed() => return Next::TargetChanged,
     };
 
-    let env = app_env(spec);
+    let env = match ctx.releases.env(spec).await {
+        Ok(env) => env,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            ctx.logs
+                .system(spec.app_id, format!("Deploy failed: {reason}"));
+            ctx.report(spec, AppStatus::FAILED, None, 0, reason);
+            return Next::Settled;
+        }
+    };
     let stop_timeout = spec
         .config
         .stop_timeout
@@ -417,6 +426,7 @@ mod tests {
                 env: BTreeMap::new(),
                 health_path: None,
                 stop_timeout: Some(1),
+                runtime: None,
             },
             domains: Vec::new(),
         }

@@ -127,6 +127,7 @@ mod tests {
                 env: BTreeMap::new(),
                 health_path: None,
                 stop_timeout: None,
+                runtime: None,
             },
             domains: domains.iter().map(|d| d.to_string()).collect(),
         }

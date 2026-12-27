@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 /// Written into a release directory once it is unpacked and built.
 const READY_MARKER: &str = ".merkeb-ready";
+/// The file-server configuration written into a static site's release.
+const STATIC_CONFIG: &str = ".merkeb-static.caddy";
 /// Old release directories kept per app besides the current one.
 const KEEP_OLD_RELEASES: usize = 2;
 
@@ -114,7 +116,19 @@ impl Releases {
             .as_deref()
             .filter(|b| !b.trim().is_empty())
         {
-            self.build(spec, build, &dir).await?;
+            self.run_step(spec, "Building", "build", build, &dir)
+                .await?;
+        }
+
+        // Migrations and the like: once per release, before it first starts.
+        if let Some(release) = spec
+            .config
+            .release_command
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            self.run_step(spec, "Running", "release command", release, &dir)
+                .await?;
         }
 
         tokio::fs::write(dir.join(READY_MARKER), spec.release_version.to_string()).await?;
@@ -122,12 +136,21 @@ impl Releases {
         Ok(dir)
     }
 
-    async fn build(&self, spec: &AppSpec, build: &str, dir: &Path) -> Result<()> {
+    /// Run one command of a deploy to completion, with its output in the
+    /// app's log. `verb` introduces it there; `what` names it in errors.
+    async fn run_step(
+        &self,
+        spec: &AppSpec,
+        verb: &str,
+        what: &str,
+        command: &str,
+        dir: &Path,
+    ) -> Result<()> {
         let env = self.env(spec).await?;
-        self.logs.system(spec.app_id, format!("Building: {build}"));
+        self.logs.system(spec.app_id, format!("{verb}: {command}"));
 
-        let mut tree = ProcessTree::spawn(build, dir, &env)
-            .with_context(|| format!("Failed to run build command `{build}`"))?;
+        let mut tree = ProcessTree::spawn(command, dir, &env)
+            .with_context(|| format!("Failed to run {what} `{command}`"))?;
         let stdout = tree
             .take_stdout()
             .map(|out| self.logs.pipe(spec.app_id, "stdout", out));
@@ -135,16 +158,43 @@ impl Releases {
             .take_stderr()
             .map(|err| self.logs.pipe(spec.app_id, "stderr", err));
 
-        let status = tree.wait().await.context("Build command did not finish")?;
+        let status = tree
+            .wait()
+            .await
+            .with_context(|| format!("The {what} did not finish"))?;
         for task in [stdout, stderr].into_iter().flatten() {
             let _ = task.await;
         }
 
         if !status.success() {
-            bail!("build failed ({})", describe_exit(&status));
+            bail!("{what} failed ({})", describe_exit(&status));
         }
-        self.logs.system(spec.app_id, "Build finished");
+        if what == "build" {
+            self.logs.system(spec.app_id, "Build finished");
+        }
         Ok(())
+    }
+
+    /// The command that runs the release in `dir`: the app's own, or for a
+    /// static site a file server over the directory it was built into.
+    pub async fn start_command(&self, spec: &AppSpec, dir: &Path) -> Result<String> {
+        let Some(static_dir) = spec.config.static_dir.as_deref() else {
+            return Ok(spec.config.command.clone());
+        };
+
+        let root = dir.join(static_dir);
+        if !root.is_dir() {
+            bail!(
+                "there is no `{static_dir}` directory to serve. Check `static` in merkeb.toml and that the build writes there"
+            );
+        }
+        let config = dir.join(STATIC_CONFIG);
+        tokio::fs::write(&config, static_site_config(&root))
+            .await
+            .with_context(|| format!("Failed to write {}", config.display()))?;
+        Ok(format!(
+            "caddy run --adapter caddyfile --config {STATIC_CONFIG}"
+        ))
     }
 
     /// Delete old release directories, keeping the current one and a few
@@ -174,6 +224,28 @@ impl Releases {
     pub async fn remove_app(&self, app_id: Uuid) {
         let _ = tokio::fs::remove_dir_all(self.app_dir(app_id)).await;
     }
+}
+
+/// Caddy configuration for serving the files in `root` on the app's port.
+///
+/// A site with a `404.html` is a set of pages: unknown paths get that page.
+/// Without one it is taken for a single-page app, whose own router handles
+/// every path, so unknown paths get `index.html`.
+fn static_site_config(root: &Path) -> String {
+    // Dotfiles and merkeb.toml travel with the project but are not the site.
+    const FILES: &str = "\tfile_server {\n\t\thide .* merkeb.toml\n\t}\n";
+    let pages = if root.join("404.html").is_file() {
+        format!(
+            "\ttry_files {{path}} {{path}}.html {{path}}/index.html\n{FILES}\thandle_errors {{\n\t\t@missing expression {{err.status_code}} == 404\n\t\trewrite @missing /404.html\n\t{}\t}}\n",
+            FILES.replace('\n', "\n\t").trim_end_matches('\t')
+        )
+    } else {
+        format!("\ttry_files {{path}} {{path}}.html {{path}}/index.html /index.html\n{FILES}")
+    };
+    format!(
+        "{{\n\tadmin off\n\tauto_https off\n}}\n\n:{{$PORT}} {{\n\troot * \"{}\"\n\tencode zstd gzip\n{pages}}}\n",
+        root.display()
+    )
 }
 
 /// Unpack a gzipped tar archive into `dest`. The tar crate refuses entries
@@ -247,6 +319,30 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dest.join("src").join("server.js")).unwrap(),
             "console.log('hi')"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn static_sites_fall_back_to_the_app_or_to_the_404_page() {
+        let dir = scratch("static");
+
+        let single_page = static_site_config(&dir);
+        assert!(single_page.contains(":{$PORT} {"), "{single_page}");
+        assert!(single_page.contains("{path}/index.html /index.html\n"));
+        assert!(single_page.contains("hide .* merkeb.toml"));
+        assert!(!single_page.contains("handle_errors"));
+
+        fs::write(dir.join("404.html"), "gone").unwrap();
+        let pages = static_site_config(&dir);
+        assert!(pages.contains("{path}/index.html\n"), "{pages}");
+        assert!(pages.contains("rewrite @missing /404.html"));
+        // Braces balance, or Caddy refuses the file.
+        assert_eq!(pages.matches('{').count(), pages.matches('}').count());
+        assert_eq!(
+            single_page.matches('{').count(),
+            single_page.matches('}').count()
         );
 
         fs::remove_dir_all(&dir).ok();

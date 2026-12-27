@@ -246,16 +246,29 @@ async fn run_generation(
         .stop_timeout
         .map(|secs| Duration::from_secs(secs.max(0) as u64))
         .unwrap_or(DEFAULT_STOP_TIMEOUT);
+    let command = match ctx.releases.start_command(spec, &dir).await {
+        Ok(command) => command,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            ctx.logs
+                .system(spec.app_id, format!("Deploy failed: {reason}"));
+            ctx.report(spec, AppStatus::FAILED, None, 0, reason);
+            return Next::Settled;
+        }
+    };
     let mut restarts: u32 = 0;
     let mut consecutive: u32 = 0;
 
     loop {
-        ctx.logs
-            .system(spec.app_id, format!("Starting: {}", spec.config.command));
-        let mut tree = match ProcessTree::spawn(&spec.config.command, &dir, &env) {
+        let starting = match &spec.config.static_dir {
+            Some(static_dir) => format!("Serving the files in {static_dir}"),
+            None => format!("Starting: {command}"),
+        };
+        ctx.logs.system(spec.app_id, starting);
+        let mut tree = match ProcessTree::spawn(&command, &dir, &env) {
             Ok(tree) => tree,
             Err(e) => {
-                let reason = format!("could not start `{}`: {e}", spec.config.command);
+                let reason = format!("could not start `{command}`: {e}");
                 ctx.logs.system(spec.app_id, reason.clone());
                 ctx.report(spec, AppStatus::FAILED, None, restarts, reason);
                 return Next::Settled;
@@ -427,6 +440,8 @@ mod tests {
                 health_path: None,
                 stop_timeout: Some(1),
                 runtime: None,
+                release_command: None,
+                static_dir: None,
             },
             domains: Vec::new(),
         }

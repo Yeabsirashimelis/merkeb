@@ -15,9 +15,9 @@ pub async fn create(db: &Db, app_id: Uuid, config: &ReleaseConfig) -> Result<(Uu
     // wrote to the database in between, because SQLite refuses to turn a
     // read transaction into a write one once the data has moved on.
     let next: (i64,) = sqlx::query_as(
-        "INSERT INTO releases (id, app_id, version, command, build, port, env, health_path, stop_timeout, runtime, created_at)
+        "INSERT INTO releases (id, app_id, version, command, build, port, env, health_path, stop_timeout, runtime, release_command, static_dir, created_at)
          VALUES ($1, $2, (SELECT COALESCE(MAX(version), 0) + 1 FROM releases WHERE app_id = $2),
-                 $3, $4, $5, $6, $7, $8, $9, $10)
+                 $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING version",
     )
     .bind(id)
@@ -29,6 +29,8 @@ pub async fn create(db: &Db, app_id: Uuid, config: &ReleaseConfig) -> Result<(Uu
     .bind(&config.health_path)
     .bind(config.stop_timeout)
     .bind(&config.runtime)
+    .bind(&config.release_command)
+    .bind(&config.static_dir)
     .bind(Utc::now())
     .fetch_one(db)
     .await?;

@@ -249,6 +249,14 @@ pub struct ReleaseConfig {
     /// See [`runtime::parse`]. `None` runs with what the server has.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// Command run after the build and before the first start of a release,
+    /// such as database migrations.
+    #[serde(default)]
+    pub release_command: Option<String>,
+    /// Directory inside the release to serve as static files. When set,
+    /// `command` is empty and the agent serves the files itself.
+    #[serde(default)]
+    pub static_dir: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

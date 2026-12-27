@@ -150,8 +150,29 @@ pub async fn stop_app(
 }
 
 fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
-    if config.command.trim().is_empty() {
-        return Err(ApiError::bad_request("`command` cannot be empty"));
+    match config.static_dir.as_deref().map(str::trim) {
+        None if config.command.trim().is_empty() => {
+            return Err(ApiError::bad_request("`command` cannot be empty"));
+        }
+        None => {}
+        Some(dir) => {
+            if !config.command.trim().is_empty() {
+                return Err(ApiError::bad_request(
+                    "Give `command` or `static`, not both",
+                ));
+            }
+            // A path inside the release: nothing absolute, nothing that climbs out.
+            let inside = !dir.is_empty()
+                && !dir.starts_with(['/', '\\'])
+                && !dir.contains(':')
+                && !dir.split(['/', '\\']).any(|part| part == "..")
+                && !dir.contains(['"', '\n', '{', '}']);
+            if !inside {
+                return Err(ApiError::bad_request(
+                    "`static` must be a directory inside the project, such as \"dist\"",
+                ));
+            }
+        }
     }
     // 0 asks the server to choose the port.
     if !(0..=65535).contains(&config.port) {
@@ -376,6 +397,8 @@ mod tests {
             health_path: None,
             stop_timeout: None,
             runtime: None,
+            release_command: None,
+            static_dir: None,
         }
     }
 

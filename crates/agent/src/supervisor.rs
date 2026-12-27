@@ -444,6 +444,7 @@ mod tests {
                 static_dir: None,
             },
             domains: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 

@@ -326,6 +326,34 @@ pub struct AppSpec {
     pub config: ReleaseConfig,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Other apps served under a path of this app's domains.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+}
+
+/// Another app on the same server, reachable under `path` of the domains
+/// of the app that lists it.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Mount {
+    /// Path prefix such as `/api`. Requests keep it when forwarded.
+    pub path: String,
+    /// Name of the mounted app.
+    pub app: String,
+    pub port: i64,
+}
+
+/// One entry of [`MountsRequest`].
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct MountTarget {
+    pub path: String,
+    /// Id of the app to serve under the path.
+    pub app: Uuid,
+}
+
+/// The complete list of mounts an app should have.
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub struct MountsRequest {
+    pub mounts: Vec<MountTarget>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

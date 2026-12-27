@@ -24,15 +24,7 @@ pub fn render(specs: &[AppSpec]) -> String {
     let mut sites: Vec<(&str, String)> = specs
         .iter()
         .filter(|spec| spec.desired == DesiredState::Running && !spec.domains.is_empty())
-        .map(|spec| {
-            let site = format!(
-                "# {}\n{} {{\n\treverse_proxy 127.0.0.1:{}\n}}\n",
-                spec.name,
-                spec.domains.join(", "),
-                spec.config.port
-            );
-            (spec.name.as_str(), site)
-        })
+        .map(|spec| (spec.name.as_str(), site(spec)))
         .collect();
     sites.sort();
 
@@ -43,6 +35,32 @@ pub fn render(specs: &[AppSpec]) -> String {
         config.push_str(&site);
     }
     config
+}
+
+/// The site block of one app: its domains go to its port, except the paths
+/// other apps are mounted under, which go to theirs.
+fn site(spec: &AppSpec) -> String {
+    let domains = spec.domains.join(", ");
+    let port = spec.config.port;
+    if spec.mounts.is_empty() {
+        return format!(
+            "# {}\n{domains} {{\n\treverse_proxy 127.0.0.1:{port}\n}}\n",
+            spec.name
+        );
+    }
+
+    let mut site = format!("# {}\n{domains} {{\n", spec.name);
+    for (number, mount) in spec.mounts.iter().enumerate() {
+        // Both `/api` itself and everything below it.
+        site.push_str(&format!(
+            "\t# {}\n\t@mount{number} path {} {}/*\n\thandle @mount{number} {{\n\t\treverse_proxy 127.0.0.1:{}\n\t}}\n",
+            mount.app, mount.path, mount.path, mount.port
+        ));
+    }
+    site.push_str(&format!(
+        "\thandle {{\n\t\treverse_proxy 127.0.0.1:{port}\n\t}}\n}}\n"
+    ));
+    site
 }
 
 impl Proxy {
@@ -132,7 +150,25 @@ mod tests {
                 static_dir: None,
             },
             domains: domains.iter().map(|d| d.to_string()).collect(),
+            mounts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mounted_apps_answer_under_their_path() {
+        let mut web = spec("web", 3000, &["shop.example.com"], DesiredState::Running);
+        web.mounts = vec![shared::Mount {
+            path: "/api".to_string(),
+            app: "api".to_string(),
+            port: 4000,
+        }];
+        let config = render(&[web]);
+        assert!(
+            config.contains(
+                "shop.example.com {\n\t# api\n\t@mount0 path /api /api/*\n\thandle @mount0 {\n\t\treverse_proxy 127.0.0.1:4000\n\t}\n\thandle {\n\t\treverse_proxy 127.0.0.1:3000\n\t}\n}\n"
+            ),
+            "{config}"
+        );
     }
 
     #[test]

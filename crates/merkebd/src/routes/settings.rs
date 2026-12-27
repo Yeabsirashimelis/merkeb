@@ -2,12 +2,12 @@
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{agents, apps, domains, secrets};
+use crate::repo::{agents, apps, domains, mounts, secrets};
 use crate::routes::apps::owned_app;
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use serde::Deserialize;
-use shared::{DomainChange, DomainRequest, SecretChange, SecretValue};
+use shared::{DomainChange, DomainRequest, MountsRequest, SecretChange, SecretValue};
 use uuid::Uuid;
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -225,9 +225,79 @@ pub async fn remove_domain(
     Ok(HttpResponse::Ok().json(domain_state(&state, app_id, &user).await?))
 }
 
+/// A mount path: `/api`, `/api/v1`. Lowercase letters, digits, `-` and `_`.
+pub fn normalize_mount_path(input: &str) -> ApiResult<String> {
+    let path = input.trim().trim_end_matches('/');
+    let valid = path.starts_with('/')
+        && path.len() <= 100
+        && path[1..].split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                && part != "."
+                && part != ".."
+        });
+    if valid {
+        Ok(path.to_string())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "'{}' is not a path to mount an app under. Use one like /api.",
+            input.trim()
+        )))
+    }
+}
+
+/// `PUT /apps/{id}/mounts` — set which other apps are served under paths of
+/// this app's domains. The list replaces what was there.
+pub async fn set_mounts(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<Uuid>,
+    body: web::Json<MountsRequest>,
+) -> ApiResult<HttpResponse> {
+    let host = path.into_inner();
+    owned_app(&state, host, &user).await?;
+    let host_agent = apps::agent_of(&state.db, host, user.id).await?;
+
+    let mut wanted: Vec<(String, Uuid)> = Vec::new();
+    for target in &body.mounts {
+        let mount_path = normalize_mount_path(&target.path)?;
+        if target.app == host {
+            return Err(ApiError::bad_request("An app cannot be mounted on itself"));
+        }
+        let app = owned_app(&state, target.app, &user).await?;
+        if apps::agent_of(&state.db, target.app, user.id).await? != host_agent {
+            return Err(ApiError::bad_request(format!(
+                "'{}' runs on another server, so it cannot be served under {mount_path} here",
+                app.name
+            )));
+        }
+        if wanted.iter().any(|(path, _)| *path == mount_path) {
+            return Err(ApiError::bad_request(format!(
+                "{mount_path} is listed twice"
+            )));
+        }
+        wanted.push((mount_path, target.app));
+    }
+
+    mounts::replace(&state.db, host, &wanted).await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(mounts::for_host(&state.db, host).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_paths_are_checked() {
+        assert_eq!(normalize_mount_path(" /api/ ").unwrap(), "/api");
+        assert_eq!(normalize_mount_path("/api/v1").unwrap(), "/api/v1");
+        for bad in ["", "/", "api", "/a b", "/../x", "/a//b", "/a{b}"] {
+            assert!(normalize_mount_path(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn domains_are_normalised_and_checked() {

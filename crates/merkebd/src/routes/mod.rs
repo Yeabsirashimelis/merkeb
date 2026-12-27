@@ -61,6 +61,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/apps/{id}/domains/{domain}",
             web::delete().to(settings::remove_domain),
         )
+        .route("/apps/{id}/mounts", web::put().to(settings::set_mounts))
         // Agents
         .route("/agent/spec", web::get().to(agent_api::spec))
         .route("/agent/report", web::post().to(agent_api::report))

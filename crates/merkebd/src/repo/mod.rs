@@ -2,6 +2,7 @@ pub mod agents;
 pub mod apps;
 pub mod domains;
 pub mod logs;
+pub mod mounts;
 pub mod releases;
 pub mod secrets;
 pub mod users;

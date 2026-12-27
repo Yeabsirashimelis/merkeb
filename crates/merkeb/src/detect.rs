@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 /// How to build and run a project, as far as its files tell.
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default, Clone)]
 pub struct Detected {
     /// What the project is, for people: "Next.js", "Django", "Vite static site".
     pub kind: String,

@@ -1,11 +1,18 @@
 use crate::api::{ApiClient, is_not_found};
 use crate::commands::init;
 use crate::config::{self, MerkebConfig};
+use crate::detect;
 use crate::output;
 use crate::pack;
+use crate::project::{self, Project};
 use anyhow::{Context, Result, bail};
-use shared::{AppInfo, AppStatus, CreateApp, DesiredState, LogEntry, SecretChange, SecretValue};
+use shared::{
+    AppInfo, AppStatus, CreateApp, DesiredState, LogEntry, MountTarget, MountsRequest,
+    SecretChange, SecretValue,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -83,11 +90,27 @@ fn dotenv_variables(content: &str) -> Vec<(String, String)> {
 
 /// On the first deploy, offer to store what is in `.env` on the server as
 /// secrets. The file itself is never uploaded.
-async fn import_dotenv(client: &ApiClient, app_id: Uuid, choice: Option<bool>) -> Result<()> {
+async fn import_dotenv(
+    client: &ApiClient,
+    config: &MerkebConfig,
+    app_id: Uuid,
+    choice: Option<bool>,
+) -> Result<()> {
     let Ok(content) = std::fs::read_to_string(".env") else {
         return Ok(());
     };
-    let variables = dotenv_variables(&content);
+    // What merkeb.toml sets is already taken care of, and a secret of the
+    // same name would override it with the value used on this computer.
+    let configured = |name: &str| {
+        config
+            .env
+            .as_ref()
+            .is_some_and(|env| env.contains_key(name))
+    };
+    let variables: Vec<(String, String)> = dotenv_variables(&content)
+        .into_iter()
+        .filter(|(name, _)| !configured(name))
+        .collect();
     if variables.is_empty() {
         return Ok(());
     }
@@ -233,8 +256,20 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
-pub async fn deploy_project(options: DeployOptions) -> Result<()> {
-    let client = ApiClient::from_login()?;
+/// The address people reach an app at: its own domain when it has one,
+/// otherwise the automatic one.
+pub fn public_url(app: &AppInfo) -> Option<String> {
+    app.domains
+        .iter()
+        .rev()
+        .find(|domain| !domain.ends_with(".sslip.io"))
+        .or(app.domains.first())
+        .map(|domain| format!("https://{domain}"))
+}
+
+/// Step one of a deploy, in the app's directory: make sure it has a
+/// `merkeb.toml` and an app on the server.
+async fn prepare(client: &ApiClient, options: &DeployOptions) -> Result<(MerkebConfig, Uuid)> {
     // No merkeb.toml yet: work the project out and write one.
     let mut config = if config::config_exists() {
         config::load_config()?
@@ -243,12 +278,117 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
         println!();
         config
     };
-    let (app_id, created) =
-        ensure_app(&client, &mut config, options.server, options.no_domain).await?;
+    let (app_id, created) = ensure_app(
+        client,
+        &mut config,
+        options.server.clone(),
+        options.no_domain,
+    )
+    .await?;
     if created {
-        import_dotenv(&client, app_id, options.import_env).await?;
+        import_dotenv(client, &config, app_id, options.import_env).await?;
     }
-    let no_wait = options.no_wait;
+    Ok((config, app_id))
+}
+
+/// The other services of the project that `config` mounts or refers to,
+/// looked up through the project file in the parent directory.
+async fn sibling_apps(
+    client: &ApiClient,
+    config: &MerkebConfig,
+) -> Result<BTreeMap<String, AppInfo>> {
+    let mut names: BTreeSet<String> = config
+        .mounts
+        .iter()
+        .flatten()
+        .map(|(_, s)| s.clone())
+        .collect();
+    for value in config.env.iter().flatten().map(|(_, value)| value) {
+        names.extend(project::referenced_services(value));
+    }
+    let mut apps = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(apps);
+    }
+
+    let here = std::env::current_dir()?;
+    let root = here
+        .parent()
+        .context("This app refers to other services, but it has no parent directory")?;
+    let project = project::load(root)?.with_context(|| {
+        format!(
+            "merkeb.toml refers to the service(s) {}, but the parent directory is not a merkeb project",
+            names.iter().cloned().collect::<Vec<_>>().join(", ")
+        )
+    })?;
+    for name in names {
+        if !project.services.contains(&name) {
+            bail!(
+                "merkeb.toml refers to the service '{name}', which the project does not have (it has {})",
+                project.services.join(", ")
+            );
+        }
+        let not_deployed = || {
+            format!(
+                "The service '{name}' has not been deployed yet. Run `merkeb deploy` in the project root to deploy them together."
+            )
+        };
+        let id = config::load_config_in(&root.join(&name))
+            .ok()
+            .and_then(|sibling| sibling.id)
+            .with_context(not_deployed)?;
+        let app: AppInfo = client
+            .get(&format!("/apps/{id}"))
+            .await
+            .with_context(not_deployed)?;
+        apps.insert(name, app);
+    }
+    Ok(apps)
+}
+
+/// Step two of a deploy, in the app's directory: upload the project as a new
+/// release and wait for it to run.
+async fn release(
+    client: &ApiClient,
+    config: &MerkebConfig,
+    app_id: Uuid,
+    no_wait: bool,
+) -> Result<Option<AppInfo>> {
+    let siblings = sibling_apps(client, config).await?;
+
+    if let Some(mounts) = &config.mounts {
+        let request = MountsRequest {
+            mounts: mounts
+                .iter()
+                .map(|(path, service)| MountTarget {
+                    path: path.clone(),
+                    app: siblings[service].id,
+                })
+                .collect(),
+        };
+        let _: serde_json::Value = client
+            .put(&format!("/apps/{app_id}/mounts"), &request)
+            .await?;
+    }
+
+    // Fill in the addresses the configuration refers to.
+    let mut release_config = config.release_config();
+    if release_config
+        .env
+        .values()
+        .any(|value| value.contains("${"))
+    {
+        let own: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
+        let own_url = public_url(&own);
+        let urls: BTreeMap<String, String> = siblings
+            .iter()
+            .filter_map(|(name, app)| Some((name.clone(), public_url(app)?)))
+            .collect();
+        for (name, value) in release_config.env.iter_mut() {
+            *value = project::expand(value, own_url.as_deref(), &urls)
+                .with_context(|| format!("Could not fill in {name} in merkeb.toml"))?;
+        }
+    }
 
     output::info(&format!("Packing {}…", config.name));
     let dir = std::env::current_dir()?;
@@ -258,10 +398,7 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
     let size_kb = archive.bytes.len() / 1024;
 
     let release: serde_json::Value = client
-        .post(
-            &format!("/apps/{app_id}/releases"),
-            &config.release_config(),
-        )
+        .post(&format!("/apps/{app_id}/releases"), &release_config)
         .await
         .map_err(explain_old_server)?;
     let release_id = release["id"]
@@ -269,7 +406,7 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
         .context("The server did not return a release id")?;
     let version = release["version"].as_i64().unwrap_or(0);
 
-    let after = last_log_id(&client, app_id).await;
+    let after = last_log_id(client, app_id).await;
 
     output::info(&format!(
         "Uploading release v{version} ({} files, {size_kb} KB)…",
@@ -285,14 +422,134 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
     if no_wait {
         output::success(&format!("Release v{version} uploaded."));
         output::hint("Check progress with `merkeb status` or `merkeb logs -f`.");
-        return Ok(());
+        return Ok(None);
     }
 
     output::info("Waiting for the app to start…");
-    let app = wait_until_running(&client, app_id, after).await?;
+    let app = wait_until_running(client, app_id, after).await?;
     if app.status == AppStatus::RUNNING {
         print_running(&app);
     }
+    Ok(Some(app))
+}
+
+/// Write the project file and a `merkeb.toml` for each service that has
+/// none, wired to the others, and say what was found.
+fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Result<Project> {
+    let folder = root
+        .file_name()
+        .context("Could not read the directory name")?
+        .to_string_lossy();
+    let name = init::app_name_from(&folder);
+    let wiring = project::wire(root, &services);
+
+    output::success(&format!("Found {} services in {name}", services.len()));
+    let mut notes = Vec::new();
+    for (service, detected) in services
+        .iter()
+        .map(|(service, detected)| (service.clone(), detected.clone()))
+    {
+        let dir = root.join(&service);
+        println!();
+        output::info(&format!("{service}: {}", detected.kind));
+        if dir.join(config::CONFIG_FILE).exists() {
+            output::hint("has a merkeb.toml already, which is kept");
+            continue;
+        }
+        let mut config = init::config_from(&dir, detected)?;
+        config.name = init::app_name_from(&format!("{name}-{service}"));
+        if let Some(found) = wiring.get(&service) {
+            project::apply_wiring(&mut config, found);
+            notes.extend(found.notes.iter().cloned());
+        }
+        config::save_config_in(&dir, &config)?;
+        init::describe(&config);
+    }
+    for note in notes {
+        output::warn(&note);
+    }
+
+    let project = Project {
+        name,
+        services: services.into_iter().map(|(service, _)| service).collect(),
+    };
+    project::save(root, &project)?;
+    println!();
+    Ok(project)
+}
+
+/// Deploy every service of a project: create the apps first, so each has an
+/// address the others can be given, then release them, the ones others
+/// depend on first.
+async fn deploy_services(
+    client: &ApiClient,
+    root: &Path,
+    project: Project,
+    options: DeployOptions,
+) -> Result<()> {
+    let mut prepared = Vec::new();
+    for service in &project.services {
+        std::env::set_current_dir(root.join(service))
+            .with_context(|| format!("Could not enter the service directory '{service}'"))?;
+        let (config, app_id) = prepare(client, &options).await?;
+        prepared.push((service.clone(), config, app_id));
+    }
+
+    let mut needed = BTreeSet::new();
+    for (_, config, _) in &prepared {
+        needed.extend(config.mounts.iter().flatten().map(|(_, s)| s.clone()));
+        for value in config.env.iter().flatten().map(|(_, value)| value) {
+            needed.extend(project::referenced_services(value));
+        }
+    }
+    prepared.sort_by_key(|(service, _, _)| !needed.contains(service));
+
+    let mut running = Vec::new();
+    for (service, config, app_id) in &prepared {
+        println!();
+        output::info(&format!("Deploying {service}…"));
+        std::env::set_current_dir(root.join(service))?;
+        if let Some(app) = release(client, config, *app_id, options.no_wait).await? {
+            running.push((service.clone(), app));
+        }
+    }
+    std::env::set_current_dir(root)?;
+
+    if !running.is_empty() {
+        println!();
+        output::success(&format!("{} is live:", project.name));
+        for (service, app) in &running {
+            let address =
+                public_url(app).unwrap_or_else(|| format!("port {}", app.port.unwrap_or(0)));
+            output::hint(&format!("{service:<12} {address}"));
+        }
+    }
+    Ok(())
+}
+
+pub async fn deploy_project(options: DeployOptions) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let root = std::env::current_dir()?;
+
+    // A project of several services, already set up or found just now.
+    let project = match project::load(&root)? {
+        Some(project) => Some(project),
+        None if !config::config_exists() => {
+            let services = project::detect_services(&root);
+            if services.is_empty() {
+                None
+            } else {
+                Some(create_project(&root, services)?)
+            }
+        }
+        None => None,
+    };
+    if let Some(project) = project {
+        return deploy_services(&client, &root, project, options).await;
+    }
+
+    let (config, app_id) = prepare(&client, &options).await?;
+    release(&client, &config, app_id, options.no_wait).await?;
     Ok(())
 }
 

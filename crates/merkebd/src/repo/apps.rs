@@ -1,4 +1,4 @@
-use super::{domains, parse_column};
+use super::{domains, mounts, parse_column};
 use crate::db::Db;
 use chrono::Utc;
 use shared::{AgentStatus, AppInfo, AppReport, AppSpec, DesiredState, ReleaseConfig};
@@ -304,11 +304,13 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                     static_dir: row.try_get("static_dir")?,
                 },
                 domains: Vec::new(),
+                mounts: Vec::new(),
             })
         })
         .collect::<Result<_, Error>>()?;
     for spec in &mut specs {
         spec.domains = domains::list(db, spec.app_id).await?;
+        spec.mounts = mounts::for_host(db, spec.app_id).await?;
     }
     Ok(specs)
 }

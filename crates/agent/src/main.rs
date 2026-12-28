@@ -1,3 +1,4 @@
+mod certs;
 mod client;
 mod config;
 mod database;
@@ -207,6 +208,7 @@ async fn run(config: AgentConfig) -> Result<()> {
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();
     let mut leaving: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
     let mut specs: Vec<AppSpec> = Vec::new();
+    let mut certificates = certs::Certificates::default();
     let mut moved = routes.watch();
     let mut revision: Option<u64> = None;
     let mut connected = false;
@@ -256,6 +258,9 @@ async fn run(config: AgentConfig) -> Result<()> {
             && let Some(failure) = proxy.apply(&specs, &routes.snapshot()).await
         {
             report_proxy_failure(&logs, &specs, &failure);
+        }
+        if proxy.is_some() {
+            certificates.look(&specs, &logs).await;
         }
         routes.mark_applied(version);
     }

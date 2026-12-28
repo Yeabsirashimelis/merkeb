@@ -532,6 +532,68 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
+/// Open each of the app's addresses the way its visitors will, and say
+/// what is in the way when one does not open. The app itself is running
+/// either way.
+async fn check_address(client: &ApiClient, app: &AppInfo) {
+    let urls: Vec<String> = app
+        .domains
+        .iter()
+        .map(|domain| format!("https://{domain}"))
+        .collect();
+    // All at once: each may wait a while for its certificate.
+    let asked: Vec<_> = urls
+        .iter()
+        .map(|url| {
+            let url = url.clone();
+            tokio::spawn(async move { crate::reach::address(&url).await })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for answer in asked {
+        answers.push(answer.await.unwrap_or(crate::reach::Address::Works));
+    }
+    let mut logs: Option<Vec<LogEntry>> = None;
+    for (url, answer) in urls.iter().zip(answers) {
+        match answer {
+            crate::reach::Address::Works => {}
+            crate::reach::Address::Unreachable => {
+                output::warn(&format!(
+                    "{url} does not open from this computer: nothing answers there on port 443."
+                ));
+                output::hint(
+                    "If it is a domain of your own, check that its DNS record points at the server. Otherwise allow incoming TCP 80 and 443 in your hosting provider's firewall (security group, network security group, security list).",
+                );
+            }
+            crate::reach::Address::NoCertificate => {
+                // The agent writes the reason into the app's log once it
+                // knows.
+                if logs.is_none() {
+                    logs = client
+                        .get::<Vec<LogEntry>>(&format!("/apps/{}/logs?limit=300", app.id))
+                        .await
+                        .ok();
+                }
+                let reason = logs.iter().flatten().rev().find(|line| {
+                    line.message
+                        .starts_with(&format!("{url} has no certificate yet"))
+                });
+                match reason {
+                    Some(reason) => output::warn(&reason.message),
+                    None => {
+                        output::warn(&format!(
+                            "{url} has no certificate yet, so browsers will refuse it for now."
+                        ));
+                        output::hint(
+                            "The server asks for one as soon as the address exists, which mostly takes under a minute. If it stays this way, `merkeb logs` says why within a few minutes.",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The address people reach an app at: its own domain when it has one,
 /// otherwise the automatic one.
 pub fn public_url(app: &AppInfo) -> Option<String> {
@@ -755,6 +817,7 @@ async fn release(
     let app = wait_until_running(client, app_id, after).await?;
     if app.status == AppStatus::RUNNING {
         print_running(&app);
+        check_address(client, &app).await;
     }
     Ok(Some(app))
 }

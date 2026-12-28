@@ -30,6 +30,7 @@ API_KEY="${API_KEY:-}"            # agent: key from `merkeb server create`
 CA_CERT="${CA_CERT:-}"            # agent: certificate of merkebd, when self-signed
 WITH_PROXY="${WITH_PROXY:-yes}"   # agent: install Caddy so apps can have domains
 WITH_SWAP="${WITH_SWAP:-yes}"     # agent: add swap space when memory is short
+ACME_EMAIL="${ACME_EMAIL:-}"      # agent: address given to the certificate authorities
 
 PREFIX=/usr/local/bin
 LIB=/usr/local/lib/merkeb
@@ -162,6 +163,49 @@ listener_on() {
     ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
 }
 
+# Let TCP ports through the firewall that runs on this server, when one
+# does. Where none is active nothing is changed. The firewall of a hosting
+# provider is outside the server and cannot be seen or opened from here.
+open_ports() {
+    local port opened=() tool=""
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        tool=ufw
+        for port in "$@"; do
+            ufw status | grep -Eq "^$port(/tcp)?[[:space:]]+ALLOW" && continue
+            ufw allow "$port/tcp" >/dev/null && opened+=("$port")
+        done
+    elif command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+        tool=firewalld
+        for port in "$@"; do
+            firewall-cmd --quiet --query-port="$port/tcp" 2>/dev/null && continue
+            firewall-cmd --quiet --permanent --add-port="$port/tcp" \
+                && firewall-cmd --quiet --add-port="$port/tcp" && opened+=("$port")
+        done
+    elif command -v iptables >/dev/null \
+        && iptables -S INPUT 2>/dev/null | grep -Eq -- '^-P INPUT (DROP|REJECT)|-j (REJECT|DROP)'; then
+        # Rules somebody wrote, or that came with the image (Oracle Cloud):
+        # the ports are allowed ahead of whatever refuses.
+        tool=iptables
+        for port in "$@"; do
+            iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null && continue
+            iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT && opened+=("$port")
+        done
+        if [ "${#opened[@]}" -gt 0 ]; then
+            # Kept over a restart where the system has a place for it.
+            if command -v netfilter-persistent >/dev/null; then
+                netfilter-persistent save >/dev/null 2>&1 || true
+            elif [ -f /etc/iptables/rules.v4 ]; then
+                iptables-save > /etc/iptables/rules.v4
+            elif [ -f /etc/sysconfig/iptables ]; then
+                iptables-save > /etc/sysconfig/iptables
+            else
+                warn "port(s) ${opened[*]} were opened in iptables, but this system keeps no rules file: they close again when the server restarts."
+            fi
+        fi
+    fi
+    [ "${#opened[@]}" -eq 0 ] || say "Opened port(s) ${opened[*]} in the server's firewall ($tool)"
+}
+
 # ── The control server ─────────────────────────────────────────────────────
 
 write_control_unit() {
@@ -226,6 +270,7 @@ install_control() {
     fi
     ensure_user
     install_binaries merkebd
+    open_ports "$API_PORT"
 
     # Settings somebody added by hand survive setting up again, and so does
     # a choice of certificate other than the one merkeb makes itself.
@@ -306,7 +351,42 @@ secure_caddy_admin() {
     rm -f "$new"
 }
 
+# Give Caddy the address certificate authorities may write to. With one,
+# Caddy also asks a second authority when the first refuses.
+set_caddy_email() {
+    [ -n "$ACME_EMAIL" ] || return 0
+    case "$ACME_EMAIL" in
+        *[!A-Za-z0-9._%+@-]* | *@*@* | @* | *@ ) fail "'$ACME_EMAIL' is not an email address" ;;
+        *@*.*) ;;
+        *) fail "'$ACME_EMAIL' is not an email address" ;;
+    esac
+    grep -qxF "	email $ACME_EMAIL" "$CADDY_FILE" && return 0
+    local new first
+    new="$(mktemp)"
+    first="$(grep -Ev '^[[:space:]]*(#|$)' "$CADDY_FILE" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+    if [ "$first" = "{" ]; then
+        # In the global options: in place of an address already there.
+        awk -v line="	email $ACME_EMAIL" '
+            !opened && /^[[:space:]]*\{[[:space:]]*$/ { print; print line; opened = 1; inside = 1; next }
+            inside && /^[[:space:]]*email[[:space:]]/ { next }
+            inside && /^\}/ { inside = 0 }
+            { print }' "$CADDY_FILE" > "$new"
+    else
+        {
+            echo "{"
+            echo "	email $ACME_EMAIL"
+            echo "}"
+            echo
+            cat "$CADDY_FILE"
+        } > "$new"
+    fi
+    cat "$new" > "$CADDY_FILE"
+    rm -f "$new"
+    say "Certificate authorities are given $ACME_EMAIL"
+}
+
 # Install Caddy and make it load the site files the agent writes. Prints
+
 # the lines for the agent's configuration.
 setup_proxy() {
     local taken port
@@ -349,6 +429,7 @@ setup_proxy() {
         printf '\n# Sites of apps deployed with merkeb.\n%s\n' "$import_line" >> "$CADDY_FILE"
     fi
     secure_caddy_admin || admin_ok=no
+    set_caddy_email
     cat > "$dropin" <<EOF
 # Written by the merkeb installer: a place for Caddy's command socket.
 [Service]
@@ -386,6 +467,7 @@ caddy_reload = \"caddy reload --config $CADDY_FILE --adapter caddyfile --address
         warn "$CADDY_FILE sets Caddy's 'admin' address itself, so merkeb left it. If it is a local port, every app on this server can change what Caddy serves."
         PROXY_LINES="caddy_dir = \"$CADDY_DIR\""
     fi
+    open_ports 80 443
     say "Caddy is running and serves app domains"
 }
 
@@ -665,6 +747,7 @@ upgrade_control() {
         echo "MERKEB_SETUP_TOKEN=$(new_setup_token)" >> "$ETC/merkebd.env"
     fi
     write_control_unit
+    open_ports "$port"
 
     systemctl daemon-reload
     systemctl start merkebd || true

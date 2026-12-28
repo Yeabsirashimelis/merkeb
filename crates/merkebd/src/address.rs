@@ -1,10 +1,11 @@
 //! Working addresses for apps that have no domain of their own.
 //!
-//! A new app gets `<app>.<server ip>.sslip.io`. sslip.io is a public DNS
+//! A new app gets `<app>.<server ip>.sslip.io` (an IPv6 address is written
+//! with dashes for its colons). sslip.io is a public DNS
 //! service that answers any such name with the address written inside it, so
 //! the name needs no DNS setup and Caddy can obtain a certificate for it.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The DNS zone that resolves `<anything>.<ipv4>.<zone>` to that address.
 pub const ZONE: &str = "sslip.io";
@@ -26,6 +27,25 @@ pub fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     reachable.then_some(v4)
 }
 
+/// `ip` as an IPv6 address the internet can reach, if it is one.
+pub fn public_ipv6(ip: IpAddr) -> Option<Ipv6Addr> {
+    let IpAddr::V6(v6) = ip.to_canonical() else {
+        return None;
+    };
+    let first = v6.segments()[0];
+    // Global unicast, without the range kept for examples.
+    let global = first & 0xe000 == 0x2000;
+    let documentation = first == 0x2001 && v6.segments()[1] == 0x0db8;
+    (global && !documentation).then_some(v6)
+}
+
+/// `ip` as text, when the internet can reach it.
+fn public(ip: IpAddr) -> Option<String> {
+    public_ipv4(ip)
+        .map(|v4| v4.to_string())
+        .or_else(|| public_ipv6(ip).map(|v6| v6.to_string()))
+}
+
 /// The public address of the machine an agent reported from.
 ///
 /// An agent on another machine is known by the address it connected from.
@@ -33,20 +53,42 @@ pub fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
 /// clients use for this server (`public_host`).
 pub async fn agent_address(peer: Option<IpAddr>, public_host: Option<&str>) -> Option<String> {
     match peer {
-        Some(ip) if !ip.to_canonical().is_loopback() => public_ipv4(ip).map(|ip| ip.to_string()),
-        _ => resolve(public_host?).await.map(|ip| ip.to_string()),
+        Some(ip) if !ip.to_canonical().is_loopback() => public(ip),
+        _ => resolve(public_host?).await,
     }
 }
 
-/// Turn a host name or address into a public IPv4 address.
-async fn resolve(host: &str) -> Option<Ipv4Addr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return public_ipv4(ip);
+/// Turn a host name or address into a public address, IPv4 when it has
+/// both.
+async fn resolve(host: &str) -> Option<String> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return public(ip);
     }
-    tokio::net::lookup_host((host, 0))
+    let found: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
         .await
         .ok()?
-        .find_map(|address| public_ipv4(address.ip()))
+        .map(|address| address.ip())
+        .collect();
+    found
+        .iter()
+        .find_map(|ip| public_ipv4(*ip).map(|v4| v4.to_string()))
+        .or_else(|| found.iter().find_map(|ip| public(*ip)))
+}
+
+/// Whether the DNS record of `domain` leads to the server at `ip`.
+pub async fn points_at(domain: &str, ip: &str) -> bool {
+    let Ok(wanted) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    match tokio::net::lookup_host((domain, 0)).await {
+        Ok(mut found) => found.any(|address| address.ip().to_canonical() == wanted),
+        Err(_) => false,
+    }
+}
+
+/// How an address is written inside a name of the zone.
+pub fn label(ip: &str) -> String {
+    ip.replace(':', "-")
 }
 
 /// The address offered to an app named `app` on the server at `ip`.
@@ -65,7 +107,7 @@ pub fn automatic_domain(app: &str, ip: &str, attempt: u32) -> String {
     if attempt > 0 {
         label = format!("{label}-{}", attempt + 1);
     }
-    format!("{label}.{ip}.{ZONE}")
+    format!("{label}.{}.{ZONE}", self::label(ip))
 }
 
 #[cfg(test)]
@@ -99,6 +141,32 @@ mod tests {
         ] {
             assert_eq!(public_ipv4(ip(private)), None, "{private}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_with_only_ipv6_gets_addresses_too() {
+        assert_eq!(
+            agent_address(Some(ip("2a01:4f8:c17:b8f::2")), None).await,
+            Some("2a01:4f8:c17:b8f::2".to_string())
+        );
+        // Not reachable from the internet: local, private, for examples.
+        for private in ["fe80::1", "fd00::1", "2001:db8::1", "::1"] {
+            assert_eq!(
+                agent_address(Some(ip(private)), None).await,
+                None,
+                "{private}"
+            );
+        }
+        assert_eq!(
+            automatic_domain("shop", "2a01:4f8:c17:b8f::2", 0),
+            "shop.2a01-4f8-c17-b8f--2.sslip.io"
+        );
+        assert_eq!(
+            agent_address(Some(ip("127.0.0.1")), Some("[2a01:4f8::1]")).await,
+            Some("2a01:4f8::1".to_string())
+        );
+        assert!(points_at("127.0.0.1", "127.0.0.1").await);
+        assert!(!points_at("127.0.0.1", "9.9.9.9").await);
     }
 
     #[tokio::test]

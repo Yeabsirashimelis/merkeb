@@ -46,6 +46,14 @@ pub async fn belongs_to(db: &Db, app_id: Uuid, domain: &str) -> Result<bool, Err
             .await?;
     Ok(row.0 > 0)
 }
+/// How many domains an app has.
+pub async fn count(db: &Db, app_id: Uuid) -> Result<i64, Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM domains WHERE app_id = $1")
+        .bind(app_id)
+        .fetch_one(db)
+        .await
+}
+
 /// Move the automatic addresses of the apps on a server to the address
 /// the server has now. A name that is taken there stays as it was.
 pub async fn follow_address(db: &Db, agent_id: Uuid, old: &str, new: &str) -> Result<u64, Error> {
@@ -56,8 +64,8 @@ pub async fn follow_address(db: &Db, agent_id: Uuid, old: &str, new: &str) -> Re
          WHERE domain LIKE '%' || $1
            AND app_id IN (SELECT id FROM apps WHERE agent_id = $3)",
     )
-    .bind(format!(".{old}.{zone}"))
-    .bind(format!(".{new}.{zone}"))
+    .bind(format!(".{}.{zone}", crate::address::label(old)))
+    .bind(format!(".{}.{zone}", crate::address::label(new)))
     .bind(agent_id)
     .execute(db)
     .await?;

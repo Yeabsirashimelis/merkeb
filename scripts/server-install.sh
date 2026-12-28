@@ -460,6 +460,16 @@ setup_proxy() {
         done
         say "Installing Caddy"
         packages caddy caddy caddy || true
+        # RHEL and its relatives do not carry Caddy: it comes from the
+        # repository its makers keep for them.
+        if ! command -v caddy >/dev/null && command -v dnf >/dev/null; then
+            say "Adding Caddy's own package repository, which this system needs for it"
+            if dnf install -y 'dnf-command(copr)' >/dev/null 2>&1 \
+                && dnf copr enable -y @caddy/caddy >/dev/null 2>&1; then
+                note_installed copr-caddy
+                packages caddy caddy caddy || true
+            fi
+        fi
         ! command -v caddy >/dev/null || note_installed caddy
     fi
     if ! command -v caddy >/dev/null; then
@@ -999,6 +1009,9 @@ remove_proxy() {
         elif command -v dnf >/dev/null; then
             dnf remove -y caddy >/dev/null 2>&1 \
                 || LEFT+=("the Caddy package, which could not be removed: dnf remove caddy")
+            if was_installed copr-caddy; then
+                dnf copr remove -y @caddy/caddy >/dev/null 2>&1 || true
+            fi
         elif command -v pacman >/dev/null; then
             pacman -Rns --noconfirm caddy >/dev/null 2>&1 \
                 || LEFT+=("the Caddy package, which could not be removed: pacman -Rns caddy")

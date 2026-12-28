@@ -67,6 +67,20 @@ pub fn lookup(_name: &str) -> Option<Identity> {
     None
 }
 
+/// Whether `path` belongs to the user `uid`.
+pub fn owned_by(path: &Path, uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.uid() == uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid);
+        true
+    }
+}
+
 /// The user of `app_id`, created the first time it is asked for.
 pub async fn ensure_user(app_id: Uuid, home: &Path) -> Result<Identity> {
     let name = user_name(app_id);

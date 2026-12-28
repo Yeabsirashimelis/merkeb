@@ -267,15 +267,22 @@ pub async fn wait_until_running(
         let app: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
 
         if !app.server_online {
-            output::warn(&format!(
-                "Server '{}' is offline. The app will start when it comes back.",
+            // Not a success: nothing was started, and a script that deploys
+            // must not go on as if it had been.
+            bail!(
+                "Server '{}' is offline, so the release was stored but is not running. It starts by itself when the server is back; check with `merkeb status`.",
                 app.server.as_deref().unwrap_or("?")
-            ));
-            return Ok(app);
+            );
         }
 
         match app.status {
             AppStatus::RUNNING => return Ok(app),
+            AppStatus::FAILED if app.serving.is_some() => {
+                bail!(
+                    "The deploy failed: {}\n  Your site was not interrupted. See the output above, or run `merkeb logs`.",
+                    app.message.as_deref().unwrap_or("no details")
+                );
+            }
             AppStatus::FAILED | AppStatus::CRASHED => {
                 bail!(
                     "The app did not start: {}\n  See the output above, or run `merkeb logs`.",

@@ -117,6 +117,10 @@ enum Owner {
     SomeoneElse,
 }
 
+/// The role every user of a merkeb database is a member of. PostgreSQL's
+/// login rule for apps names it, so the rule covers them and nobody else.
+const APPS_ROLE: &str = "merkeb_apps";
+
 /// A name as it goes into SQL. Names are checked to be plain before; the
 /// quotes keep one that is also an SQL word, like `user`, usable.
 fn ident(name: &str) -> String {
@@ -138,8 +142,14 @@ fn outgoing(name: &str) -> String {
 }
 
 /// The statements that create a database with a user of the same name that
-/// owns it. `role` and `database` say what is already there.
-fn create_statements(spec: &DatabaseSpec, role: Owner, database: Owner) -> Vec<String> {
+/// owns it. `role` and `database` say what is already there, `grouped`
+/// whether this server has the role apps log in through.
+fn create_statements(
+    spec: &DatabaseSpec,
+    role: Owner,
+    database: Owner,
+    grouped: bool,
+) -> Vec<String> {
     let name = ident(&spec.name);
     let password = &spec.password;
     let stamp = stamp(spec.id);
@@ -150,6 +160,9 @@ fn create_statements(spec: &DatabaseSpec, role: Owner, database: Owner) -> Vec<S
     }];
     // Being a member of the role is what lets the agent make it an owner.
     statements.push(format!("GRANT {name} TO CURRENT_USER"));
+    if grouped {
+        statements.push(format!("GRANT {APPS_ROLE} TO {name}"));
+    }
     statements.push(format!("COMMENT ON ROLE {name} IS '{stamp}'"));
     if database == Owner::Nobody {
         statements.push(format!("CREATE DATABASE {name} OWNER {name}"));
@@ -339,6 +352,16 @@ async fn database_exists(name: &str) -> Result<bool> {
         == "1")
 }
 
+/// Whether this server's PostgreSQL has the role apps log in through. One
+/// set up by an earlier version lets every local user log in instead.
+async fn grouped() -> Result<bool> {
+    Ok(sql(&format!(
+        "SELECT 1 FROM pg_roles WHERE rolname = '{APPS_ROLE}'"
+    ))
+    .await?
+        == "1")
+}
+
 /// Whose the role `name` is.
 async fn role_owner(name: &str, id: Uuid) -> Result<Owner> {
     let found = sql(&format!(
@@ -451,7 +474,8 @@ async fn create(spec: &DatabaseSpec) -> Result<i64> {
     {
         return Err(not_ours(name));
     }
-    for statement in create_statements(spec, role, database) {
+    let grouped = grouped().await?;
+    for statement in create_statements(spec, role, database, grouped) {
         sql(&statement).await?;
     }
     sql("SHOW port")
@@ -471,6 +495,12 @@ async fn claim(spec: &DatabaseSpec) -> Result<()> {
             let stamp = stamp(spec.id);
             sql(&format!("COMMENT ON DATABASE {} IS '{stamp}'", ident(name))).await?;
             sql(&format!("COMMENT ON ROLE {} IS '{stamp}'", ident(name))).await?;
+            // And closed to the users of other databases, as new ones are.
+            sql(&format!(
+                "REVOKE ALL ON DATABASE {} FROM PUBLIC",
+                ident(name)
+            ))
+            .await?;
             Ok(())
         }
         Owner::Nobody => bail!("The database '{name}' is not on this server any more"),
@@ -1162,10 +1192,11 @@ mod tests {
     #[test]
     fn a_new_database_gets_a_user_that_owns_it_and_is_stamped() {
         assert_eq!(
-            create_statements(&spec("shop", "s3cret"), Owner::Nobody, Owner::Nobody),
+            create_statements(&spec("shop", "s3cret"), Owner::Nobody, Owner::Nobody, true),
             [
                 "CREATE ROLE \"shop\" LOGIN PASSWORD 's3cret'".to_string(),
                 "GRANT \"shop\" TO CURRENT_USER".to_string(),
+                "GRANT merkeb_apps TO \"shop\"".to_string(),
                 format!("COMMENT ON ROLE \"shop\" IS '{STAMP}'"),
                 "CREATE DATABASE \"shop\" OWNER \"shop\"".to_string(),
                 format!("COMMENT ON DATABASE \"shop\" IS '{STAMP}'"),
@@ -1176,14 +1207,15 @@ mod tests {
 
     #[test]
     fn creating_again_only_resets_the_password() {
-        let statements = create_statements(&spec("shop", "new"), Owner::Ours, Owner::Ours);
+        let statements = create_statements(&spec("shop", "new"), Owner::Ours, Owner::Ours, false);
         assert_eq!(statements[0], "ALTER ROLE \"shop\" LOGIN PASSWORD 'new'");
         assert!(!statements.iter().any(|s| s.starts_with("CREATE")));
     }
 
     #[test]
     fn names_that_are_sql_words_are_quoted() {
-        let statements = create_statements(&spec("user", "abc"), Owner::Nobody, Owner::Nobody);
+        let statements =
+            create_statements(&spec("user", "abc"), Owner::Nobody, Owner::Nobody, false);
         assert!(statements.contains(&"CREATE DATABASE \"user\" OWNER \"user\"".to_string()));
         assert_eq!(incoming("user"), "user_mkb_new");
         assert_eq!(outgoing("user"), "user_mkb_old");

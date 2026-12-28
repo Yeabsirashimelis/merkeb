@@ -458,6 +458,16 @@ impl Releases {
         unit: Option<&str>,
     ) -> Result<Running> {
         let user = self.settle(spec.app_id).await?;
+        // A release built before apps had users of their own.
+        if let Some(owner) = user.clone()
+            && !sandbox::owned_by(dir, owner.uid)
+        {
+            let dir = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || sandbox::give(&dir, &owner))
+                .await
+                .context("permission task failed")?
+                .context("Failed to hand the release to the app's user")?;
+        }
         let env = self.env(spec, port).await?;
         let command = self.start_command(spec, dir).await?;
         let run_dir = self.run_dir(spec.app_id);

@@ -119,6 +119,16 @@ pub fn print_app(app: &AppInfo) {
             .map(|v| format!("v{v}"))
             .unwrap_or_else(|| "none".to_string()),
     );
+    // The latest release is not always the one visitors get: a deploy that
+    // failed, or is still building, leaves the one before it in place.
+    if let Some(serving) = app.serving
+        && app.release != Some(serving)
+    {
+        kv(
+            "Serving",
+            &format!("v{serving} (v{} is not live)", app.release.unwrap_or(0)),
+        );
+    }
     kv(
         "Port",
         &app.port
@@ -165,9 +175,12 @@ pub fn print_apps(apps: &[AppInfo]) {
             pad(&app.name, name_width),
             status_cell(app.status, 8),
             pad(
-                &app.release
-                    .map(|v| format!("v{v}"))
-                    .unwrap_or_else(|| "-".into()),
+                &match (app.serving, app.release) {
+                    // What visitors get, when it is not the latest release.
+                    (Some(serving), Some(latest)) if serving != latest => format!("v{serving}*"),
+                    (_, Some(latest)) => format!("v{latest}"),
+                    _ => "-".into(),
+                },
                 8
             ),
             pad(
@@ -177,6 +190,14 @@ pub fn print_apps(apps: &[AppInfo]) {
                 6
             ),
             server_label(app),
+        );
+    }
+    if apps
+        .iter()
+        .any(|app| app.serving.is_some() && app.serving != app.release)
+    {
+        hint(
+            "* the release that is live; a newer one failed or is still being deployed. See `merkeb status`.",
         );
     }
 }

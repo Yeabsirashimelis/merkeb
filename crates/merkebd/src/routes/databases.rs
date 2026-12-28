@@ -40,6 +40,11 @@ const MAX_MANUAL: i64 = 50;
 const STALE_HOURS: i64 = 24;
 /// How long the record of a finished restore is kept.
 const KEEP_RESTORE_DAYS: i64 = 30;
+/// How long a server gets to make a database, installing PostgreSQL
+/// included, before the database is called failed.
+const CREATE_MINUTES: i64 = 30;
+/// How long a database waits to be dropped before it says what for.
+const DELETE_MINUTES: i64 = 5;
 
 fn new_password() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -549,6 +554,12 @@ pub async fn schedule_backups(state: &AppState) -> Result<(), sqlx::Error> {
     for (database_id, backup_id) in gone {
         let _ = tokio::fs::remove_file(state.backup_path(database_id, backup_id)).await;
     }
+    databases::unstick(
+        &state.db,
+        Duration::minutes(CREATE_MINUTES),
+        Duration::minutes(DELETE_MINUTES),
+    )
+    .await?;
     Ok(())
 }
 

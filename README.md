@@ -60,20 +60,29 @@ $ merkeb deploy
   `https://<app>.<server-ip>.sslip.io` with a real certificate, and your
   own domains with one more command.
 - **Databases.** A project that uses PostgreSQL gets a database on the
-  server, backed up every day, with `merkeb db backup`, `restore` and
-  `download` when you need them.
+  server, backed up every day and before every migration, with
+  `merkeb db backup`, `restore` and `download` when you need them. Backups
+  can be copied to storage outside the server.
 - **Front end and API together.** A project with several services deploys
   from its root, and the `localhost` addresses the services use to find
   each other are replaced with the real ones.
-- **Secrets** encrypted on the server and out of your repository. A local
-  `.env` is offered for import on the first deploy and never uploaded.
+- **Secrets** encrypted on the server and out of your repository. What a
+  local `.env` holds is offered for import and the file is never uploaded.
+- **Deploys that do not take the app down.** The running release keeps
+  serving until the new one answers. A build that fails changes nothing.
 - **Crash recovery and health checks**: apps are restarted with a growing
   delay, restarted when they stop answering, and come back by themselves
-  after a reboot.
+  after a reboot, also when the control server is not there.
+- **Apps kept apart.** Each app runs as a system user of its own, in its
+  own systemd unit, and can read neither another app's files nor merkeb's.
 - **Rollback** to any recent release in seconds, without uploading anything.
+- **A way back** when the server is lost: one sealed file, or a copy in
+  your own storage, brings the whole installation back on a new machine.
 - **Logs** streamed to your terminal with `merkeb logs -f`.
 - **Static sites** served straight from the build output.
-- **Several servers and several users**. Each user sees only their own apps.
+- **Several servers and several users**. Each user sees only their own
+  apps and databases, deploys only to the servers they were let onto, and
+  what everyone did is in `merkeb audit`.
 
 Apps run directly on the server as ordinary processes: no Docker, no Git
 server, no SSH session. Anything that starts with a command works.
@@ -81,8 +90,14 @@ server, no SSH session. Anything that starts with a command works.
 ## Quick start
 
 You need a Linux server with systemd that you can reach over SSH as root (or
-as a user with passwordless sudo), with ports 80, 443 and 8443 open in its
-firewall. A machine with 1 GB of memory is enough to start.
+as a user with passwordless sudo). A machine with 1 GB of memory is enough
+to start.
+
+Ports 80, 443 and 8443 have to be reachable. A firewall that runs on the
+server itself (ufw, firewalld, iptables) is opened by the setup. The
+firewall of a hosting provider (a security group, a network rule) is
+outside the server and has to be opened by you: the setup tries the ports
+from your computer when it is done, and says which ones it could not reach.
 
 **1. Install the CLI on your computer**
 
@@ -106,9 +121,17 @@ merkeb setup root@203.0.113.10
 
 This installs merkeb on the server over SSH, asks you to choose an
 administrator username and password, and logs you in. It takes a few
-minutes and is done once per server. A server with less than 2 GB of memory
-also gets 2 GB of swap space, so builds are not killed for lack of memory
-(`--no-swap` skips this).
+minutes and is done once per server. Running it again on the same server
+repairs the installation and keeps its accounts, apps and data: give it
+the administrator you chose the first time.
+
+- A server with less than 2 GB of memory also gets 2 GB of swap space, so
+  builds are not killed for lack of memory (`--no-swap` skips this).
+- `--email you@example.com` is given to the certificate authorities. With
+  it, a second authority steps in when Let's Encrypt refuses a certificate.
+- A server that only has an IPv6 address works too.
+- [What the setup puts on the server](#files-on-a-server) is listed below,
+  and `merkeb server uninstall` takes it off again.
 
 **3. Deploy**
 
@@ -124,16 +147,21 @@ The first deploy:
   `merkeb.toml`;
 - installs the [runtime](#runtimes) the project needs;
 - creates a PostgreSQL [database](#databases) if the project uses one;
-- offers to store the values of a `.env` file as encrypted secrets. Example
-  values such as `your-api-key` are left out, and a placeholder
-  `JWT_SECRET` or `SESSION_SECRET` is replaced by a generated one;
+- offers to store what [`.env`](#env-files) holds as encrypted secrets;
 - builds the project, runs its migrations and starts it;
 - prints its address, for example
-  `https://my-project.203.0.113.10.sslip.io`. It needs no DNS setup and has
-  a real certificate, usually within a minute.
+  `https://my-project.203.0.113.10.sslip.io`, and opens it the way a
+  visitor would to see that it answers. It needs no DNS setup and has a
+  real certificate, usually within a minute. When the certificate is
+  refused, the reason is in the app's log.
 
-Later deploys are the same command. `merkeb init` writes `merkeb.toml`
-without deploying, if you want to look first.
+Later deploys are the same command. A deploy of a project in which nothing
+changed makes no new release (`--force` makes one anyway). `merkeb init`
+writes `merkeb.toml` without deploying, if you want to look first.
+
+merkeb does not guess: a project it does not recognise, or one in a
+language it cannot install (Ruby, PHP, Java, .NET, Elixir and others), is
+refused with what to write in `merkeb.toml` to deploy it all the same.
 
 **Use your own domain**
 
@@ -144,15 +172,17 @@ merkeb domain add shop.example.com
 ```
 
 `https://shop.example.com` works as soon as the certificate is issued,
-usually within a minute.
+usually within a minute. An account that is not an administrator can only
+add a domain whose DNS already leads to the app's server, and an app can
+have 100 domains.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `merkeb setup user@host` | Install merkeb on your first server and log in |
+| `merkeb setup user@host` | Install merkeb on your first server and log in. With `--restore`: [bring a lost server back](#losing-the-server) |
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
-| `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them |
+| `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait` |
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
@@ -166,8 +196,15 @@ usually within a minute.
 | `merkeb delete` | Stop the app and delete it |
 | `merkeb server add name user@host` | Add another server |
 | `merkeb server list` / `remove` / `upgrade user@host` | Manage servers |
-| `merkeb user add -u name` / `list` | Accounts (administrators only) |
-| `merkeb login` / `logout` / `whoami` | Your session |
+| `merkeb server grant server user` / `revoke` | Let an account deploy to a server, or stop letting it |
+| `merkeb server backup [file]` | Download the server's own data as one sealed file |
+| `merkeb server uninstall user@host` | [Take merkeb off a machine](#removing-merkeb-from-a-server) |
+| `merkeb server reset-password user@host name` | The way back in when the administrator's password is lost |
+| `merkeb offsite set` / `status` / `key` / `remove` | [Copies of backups outside the server](#backups-outside-the-server) |
+| `merkeb user add -u name` / `list` / `password` / `remove` | Accounts (administrators only) |
+| `merkeb audit [-n 50] [--user name]` | Who did what (administrators only) |
+| `merkeb login` / `logout` / `whoami` / `password` | Your session and your password |
+| `merkeb token create name` / `list` / `remove` | Access tokens for scripts and CI, given as `MERKEB_TOKEN` |
 | `merkeb version` / `upgrade` | Show versions; update the CLI |
 
 Every command has `--help`.
@@ -180,21 +217,46 @@ project. Edit it freely.
 ```toml
 name = "shop"
 runtime = "node@22"            # optional: installed on the server for you
-build = "npm ci && npm run build"   # optional: runs once per deploy
-release = "npx prisma migrate deploy"   # optional: runs after the build, before the start
+install = "npm ci"             # optional: skipped when the dependencies did not change
+build = "npm run build"        # optional: runs once per release
+release = "npx prisma migrate deploy"   # optional: runs once per release, after the build
 command = "npm start"          # how to start the app
 port = 3000                    # optional: only for apps that listen on a fixed port
 health_path = "/healthz"       # optional: must answer 2xx when the app is healthy
+start_timeout = 120            # optional: seconds a new release gets to start listening
 stop_timeout = 10              # optional: seconds between SIGTERM and SIGKILL
+memory = 512                   # optional: most memory the app may use, in megabytes
+persist = ["uploads", "data.db"]   # optional: files kept from one release to the next
+worker = true                  # optional: a background worker with no port and no address
 
 [env]
 NODE_ENV = "production"
 ```
 
+A setting merkeb does not know is reported, with the one that was probably
+meant, and comments in the file are kept when merkeb writes to it.
+
 The app is started with `PORT` set to the port it must listen on, plus
 everything in `[env]` and every secret. Secrets win when a name appears in
 both. Without `port`, the server picks a free port for the app and keeps it
 across deploys, so several apps on one server never collide.
+
+**Deploys.** The new release is built and started next to the running one,
+which keeps serving until the new one answers; then requests move over and
+the old one is stopped. When the build, the release command or the start
+fails, the old release was never touched. Only an app with a fixed `port`
+is stopped first, because two releases cannot listen on one port.
+
+**Files an app writes.** Every release runs in a fresh directory, so files
+written next to the code are gone after the next deploy. What is named in
+`persist` is kept: it lives in the app's data directory on the server and
+is put in place in every release. The app also finds that directory in
+`MERKEB_DATA_DIR`. A SQLite file that Prisma is set up with is added to
+`persist` by `merkeb init`.
+
+**The release command** runs once for a release: a rollback to it, or a
+restart, does not run it again. When the app has a database, a copy of it
+is made first (see [Backups](#databases)).
 
 A site that is only files once built has `static` instead of `command`:
 
@@ -206,13 +268,55 @@ static = "dist"                # serve this directory; "." for the project itsel
 ```
 
 Unknown paths get `index.html`, as single-page apps need, or `404.html`
-when the site has one. Dotfiles and `merkeb.toml` are never served.
+when the site has one. Dotfiles, `merkeb.toml`, keys and certificates
+(`*.pem`, `*.key`, `id_rsa`), database dumps and files (`*.sql`, `*.db`),
+logs and `node_modules` are never served. The files are served by Caddy;
+on a server set up with `--no-proxy` the agent downloads its own copy.
 
-Files listed in `.gitignore` or `.merkebignore` are not uploaded, and neither
-are `.git`, `node_modules`, `target`, `__pycache__`, virtual environments,
-`.env` and `.env.local`.
 `id` and `server` are added to `merkeb.toml` on the first deploy so later
-deploys update the same app.
+deploys update the same app. When the file names an app this login cannot
+see (the project came from somebody else, or the server was replaced),
+`merkeb deploy --new` creates it here.
+
+### What is uploaded
+
+Everything in the project directory, except:
+
+- what `.gitignore` and `.merkebignore` list;
+- `.git`, `node_modules`, `__pycache__`, virtual environments, and a
+  `target` directory that Cargo made;
+- the build output (`dist`, `build`, `.next` and the like) when the app has
+  a build step, since the server builds it again;
+- every `.env` file that holds values ([see below](#env-files));
+- personal keys such as `id_rsa`. A line `!id_rsa` in `.merkebignore`
+  uploads one all the same.
+
+The deploy names what it kept back, and files that look like they hold
+secrets and were uploaded (a `server.key`, a service-account file), so that
+neither comes as a surprise. Empty directories and symbolic links are
+kept, a link that leads out of the project is uploaded as the file it
+leads to, and scripts saved with Windows line endings get Unix ones in the
+uploaded copy. The archive is checked against the server's size limit
+(512 MB unless changed) before anything is sent.
+
+### .env files
+
+A `.env` file holds the settings of the computer it is on, so it is never
+uploaded. At every deploy, merkeb reads `.env`, `.env.local`,
+`.env.production` and `.env.production.local` and offers to store what the server does not have yet as
+encrypted secrets:
+
+- example values such as `your-api-key` are left out;
+- a placeholder `JWT_SECRET` or `SESSION_SECRET` is replaced by a generated
+  one, the same in every service of a project that shares it;
+- what switches the app to development (`NODE_ENV=development`) and what
+  points at this computer (a `localhost` address) is left out, and the
+  deploy says so;
+- names you said no to are not asked about again.
+
+`--import-env` stores them without asking, `--no-import-env` leaves the
+files alone, and without a terminal (in CI) nothing is stored unless
+`--import-env` is given.
 
 ### Projects with several services
 
@@ -224,6 +328,9 @@ a service with its own `merkeb.toml`, and the root gets one that names them:
 name = "shop"
 services = ["backend", "frontend"]
 ```
+
+A root that is an app itself, with services in directories below it, has
+its own `command` next to `services`; the others know it as `root`.
 
 merkeb then looks for the `http://localhost:<port>` addresses the services
 use to find each other during development, and replaces each one that is the
@@ -239,10 +346,19 @@ NEXT_PUBLIC_API_URL = "${url}/api"   # was http://localhost:3001/api
 ```
 
 `${url}` is the app's own address and `${backend.url}` that of another
-service. Serving the API under a path of the front end's address keeps the
-browser on one origin, so nothing cross-origin has to be configured. When the
-front end has routes of its own under that path, it gets `${backend.url}`
-instead. An address written straight into the code, with no environment
+service; `${ws_url}` and `${backend.ws_url}` are the same for WebSockets
+(`wss://…`). Serving the API under a path of the front end's address keeps
+the browser on one origin, so nothing cross-origin has to be configured.
+When the front end has routes of its own under that path, it gets
+`${backend.url}` instead. A backend whose own routes do not begin with the
+path is mounted as `"/api" = { service = "backend", strip = true }`, which
+passes `/api/users` on as `/users`.
+
+When one service fails to deploy, the others are still deployed, and the
+end of the output says which are live and which are not and why. The
+command then exits with an error, so a script notices. A project wired by
+addresses cannot be created with `--no-domain`; the deploy says so before
+it creates anything. An address written straight into the code, with no environment
 variable, cannot be changed from outside: merkeb points it out when it
 matters.
 
@@ -261,9 +377,14 @@ The first `merkeb deploy` writes that line when it sees PostgreSQL in the
 project (a Prisma schema, the `pg`, `psycopg` or `asyncpg` packages, a
 `postgres://` address in `.env`, and so on) and no address of a database
 hosted elsewhere. It then creates the database, named after the app, and
-gives the app its address in `DATABASE_URL`. PostgreSQL itself is installed
-on the server the first time a database is needed. Pass `--no-database` to
-skip all of this.
+gives the app its address in `DATABASE_URL`, and under the other names
+apps read it from: `POSTGRES_URL`, `PGHOST`/`PGUSER`/`PGPASSWORD`/
+`PGDATABASE`, `DB_HOST`/`DB_USER`/`DB_PASSWORD`/`DB_NAME`, the `POSTGRES_*`
+and the `DATABASE_*` ones. PostgreSQL itself is installed on the server the
+first time a database is needed. Pass `--no-database` to skip all of this.
+
+A database that cannot be made or dropped says why in `merkeb db list`
+instead of staying "creating" for ever.
 
 The database listens on the server only, not on the internet, has its own
 user and password, and cannot be opened by the users of other databases.
@@ -279,6 +400,7 @@ one.
 | `merkeb db download [backup] [--to file]` | Save the newest (or a given) backup on your computer |
 | `merkeb db restore --backup <id>` | Replace the contents with a backup |
 | `merkeb db restore --file <dump>` | Replace the contents with a dump from your computer |
+| `merkeb db restore --cancel` | Stop a restore that has not replaced anything yet |
 | `merkeb db connect [name]` / `disconnect` | Give the app in this directory a database's address, or stop |
 | `merkeb db url` | Print the address, password included |
 | `merkeb db delete <name>` | Delete a database, its contents and its backups |
@@ -288,17 +410,66 @@ directory.
 
 **Backups.** Every database is backed up once a day and the last seven
 daily backups are kept. Backups you ask for are kept until the database is
-deleted. They are stored by `merkebd` under `/var/lib/merkeb/server/backups`
-in `pg_dump`'s archive format, so a downloaded backup can be loaded anywhere
-with `pg_restore`. Backups on the same disk do not survive losing the
-server: download one now and then, or copy that directory elsewhere.
+deleted. A copy is also made before each release command (a migration)
+runs, and the last five of those are kept: `merkeb db backups` shows which
+release each one is from, and `merkeb rollback` reminds you that going
+back to older code does not undo a migration, which such a copy does.
+Backups are stored by `merkebd` under `/var/lib/merkeb/server/backups` in
+`pg_dump`'s archive format, so a downloaded backup can be loaded anywhere
+with `pg_restore`.
 
-**Restores.** Before a restore changes anything, what the database holds
-is saved as a backup, and the command prints how to go back to it. `--file`
+Backups on the server's own disk are lost together with the server. Have
+them [copied outside it](#backups-outside-the-server).
+
+**Restores.** A restore is loaded into a new database, and the app is
+switched to it only when all of it arrived: a dump that fails halfway
+leaves the live database as it was. What the database held before is kept
+as a backup, and the command prints how to go back to it. `--file`
 takes an archive made by `pg_dump -Fc` or plain SQL, gzipped or not, which
 is how you move an existing database in. Statements a dump from elsewhere
 contains that do not apply here, such as other owners, are skipped and
 reported.
+
+### Backups outside the server
+
+An administrator names a bucket at any storage service that speaks the S3
+protocol (Amazon S3, Backblaze B2, Cloudflare R2, MinIO and others):
+
+```sh
+merkeb offsite set --endpoint https://s3.eu-central-1.amazonaws.com \
+    --bucket my-backups --access-key AKIA...
+```
+
+The secret key is asked for (or read from `MERKEB_OFFSITE_SECRET_KEY`), so
+it stays out of the shell's history. From then on every finished backup is
+copied there, together with the release each app is running and the
+server's own data: accounts, apps, settings and the keys that seal secrets.
+The server's own data is copied soon after something changed, sealed under
+a **recovery key** that the command prints once. Keep that key somewhere
+that is not the server. `merkeb offsite key` shows it again, `merkeb
+offsite status` shows how far the copies are, and a backup that is no
+longer on the server is fetched back from the bucket when it is needed.
+
+Without a bucket, `merkeb server backup` downloads the same thing as one
+sealed file, with the newest backup of every database inside.
+
+### Losing the server
+
+On a new machine:
+
+```sh
+merkeb setup root@203.0.113.20 --restore merkeb-snapshot.mkb     # from the file
+merkeb setup root@203.0.113.20 --restore-offsite \
+    --endpoint https://s3.eu-central-1.amazonaws.com --bucket my-backups --access-key AKIA...
+```
+
+Either asks for the recovery key (or reads `MERKEB_RECOVERY_KEY`) and
+brings back the accounts, the apps with their secrets and domains, and
+the databases from their newest backups. Automatic addresses follow the
+new machine's IP address; your own domains need their DNS pointed at it.
+
+When only the administrator's password is lost, `merkeb server
+reset-password root@203.0.113.10 <username>` sets a new one over SSH.
 
 ### What merkeb recognises
 
@@ -307,31 +478,48 @@ reported.
 | Node.js | `package.json` | Installs with npm, pnpm, yarn or bun, whichever the lockfile or `packageManager` says; runs the `build` script; starts with the `start` script |
 | Next.js, Nuxt, NestJS, Express, Hono and the like | their package | The same, started with their production server |
 | Prisma | `prisma` in `package.json` | `prisma generate` during the build; `prisma migrate deploy` before each start when the project has migrations |
-| Vite, Create React App, Astro, Vue CLI, Gatsby, Docusaurus, Eleventy, Next.js with `output: "export"` | their package and no server of their own | Builds, then serves the output directory as a static site |
+| Vite, Create React App, Angular, Astro, Vue CLI, Gatsby, Docusaurus, Eleventy, Next.js with `output: "export"` | their package and no server of their own | Builds, then serves the output directory as a static site |
+| Deno | `deno.json` | Runs the `start` task or the entry file |
 | Plain HTML | `index.html` | Serves the directory |
 | Django | `manage.py` | `migrate` before each start; gunicorn when it is in the requirements |
 | FastAPI, Flask | `FastAPI(` or `Flask(` in the code | uvicorn or gunicorn when present, their own runner otherwise |
-| Other Python | `requirements.txt`, `pyproject.toml`, `main.py` | A virtual environment per release; runs the entry file |
+| Other Python | `requirements.txt`, `pyproject.toml`, `Pipfile`, `main.py`, `app.py` | A virtual environment, installed with pip, Poetry or uv, whichever the project uses; runs the entry file |
 | Go | `go.mod` | `go build`, runs the binary |
 | Rust | `Cargo.toml` | `cargo build --release`, runs the binary |
 
-Anything else works too: write `command` (and `build`) yourself.
+Anything else works too: write `command` (and `build`) yourself, with
+`runtime = "system"` for a language you installed on the server yourself.
+A port the code listens on without reading `PORT` is found and written to
+`merkeb.toml`.
 
 ### Addresses
 
 A new app gets `<name>.<server ip>.sslip.io` on its first deploy, when the
-server has a public IPv4 address. [sslip.io](https://sslip.io) is a public
-DNS service that answers such a name with the address inside it. `merkeb
-deploy --no-domain` skips it, `merkeb domain remove` takes it away, and
-`merkeb domain add` with no name gives it (back) to an app. Your own domains
-work next to it or instead of it.
+server has a public address. [sslip.io](https://sslip.io) is a public DNS
+service that answers such a name with the address inside it. A server with
+only an IPv6 address gets names with that address in them, its colons
+written as dashes. `merkeb deploy --no-domain` skips it, `merkeb domain
+remove` takes it away, and `merkeb domain add` with no name gives it (back)
+to an app. Your own domains work next to it or instead of it. When a
+server's IP address changes, the automatic addresses of its apps change
+with it.
+
+Certificates for these addresses come from Let's Encrypt, which issues a
+limited number a week for all of sslip.io together, shared with everybody
+who uses that service. When it refuses, the reason is written to the
+app's log, and with `--email` at setup a second authority is asked. Your
+own domain has no such limit.
 
 ### Runtimes
 
 `runtime` names the language your app needs and its version. The first
 deploy that asks for a version installs it on the server, in merkeb's own
 directory, without touching anything else on the machine. Later deploys
-reuse it.
+reuse it. Versions are installed side by side, so two apps can use
+different ones. A version that moves (`node@22`, `rust@stable`, `latest`)
+is looked up again once a day, so a deploy gets its current patch release;
+an exact one (`node@22.11.0`) stays what it is. Runtimes that no kept
+release uses any more are removed.
 
 | Runtime | Example | Version taken from |
 | --- | --- | --- |
@@ -366,29 +554,53 @@ for the apps.
 The agent keeps Caddy's configuration in step with your domains. Caddy
 terminates HTTPS and forwards each domain to its app's port.
 
+Every app runs in a systemd unit of its own, as a system user of its own
+(`mkb-…`). Apps therefore do not depend on the agent: upgrading or
+restarting it leaves them running. The agent keeps the last thing it was
+told to run, so after a reboot the apps start at once, whether or not the
+control server can be reached.
+
 ## Security
 
 - The CLI and the agents talk to `merkebd` over TLS. `merkeb setup` has the
   server generate its own certificate, and the CLI and agents accept only
   that exact certificate, so no domain or certificate authority is needed.
-- Passwords are stored as bcrypt hashes. Agent keys are stored as SHA-256
-  digests and shown once.
+  A renewed certificate is picked up without a restart. The CLI warns when
+  it is pointed at a server without TLS.
+- Passwords are stored as bcrypt hashes. Agent keys and access tokens are
+  stored as SHA-256 digests and shown once. Wrong passwords are counted per
+  address that tried, and further tries from it are refused for a while.
+  Changing a password ends the account's other logins.
+- On your computer the login is in `~/.merkeb/credentials.toml`, readable
+  by you alone. On Windows the token in it is encrypted with the key
+  Windows keeps for your user (DPAPI), so a copy of the file is of no use
+  elsewhere.
 - Secrets are encrypted with ChaCha20-Poly1305 under a key kept in a separate
   file (`/var/lib/merkeb/server/master_key`). The API never returns them.
   Back that file up together with the database: without it secrets cannot be
   read.
 - The first account registered on a server is its administrator. After that,
   registration is closed and the administrator adds accounts with
-  `merkeb user add`.
+  `merkeb user add`. An account sees its own apps and databases only, and
+  deploys only to servers it was let onto (`merkeb server grant`).
+- Every request that changes something or reads a secret is recorded with
+  who made it, from where and how it ended. `merkeb audit` shows the
+  record, which is kept for a year.
 - Databases accept connections from the server itself only. Each has its
   own user and a generated password, kept encrypted like a secret, and other
   databases' users cannot connect to it. The agent creates them as a
   PostgreSQL role that may create roles and databases and is not a
   superuser. The one thing it may run as root is the fixed script that
   installs PostgreSQL (`/usr/local/lib/merkeb/install-postgres`).
-- Apps run as the unprivileged `merkeb` user. They are not isolated from
-  each other: only give accounts to people you would give a shell on the
-  server.
+- The agent runs as root, which is what lets it give every app a system
+  user of its own. An app's files belong to that user alone, so an app can
+  read neither merkeb's keys nor another app's code, secrets or data, and
+  its `memory` limit is enforced by systemd. Apps are not in containers:
+  they share the server's network and its installed programs, so give
+  accounts to people you trust with that.
+- With a reverse proxy of your own in front of `merkebd`, set
+  `MERKEB_BEHIND_PROXY=1` so that addresses in the audit record and the
+  login limits are the visitors' and not the proxy's.
 
 ## Upgrading
 
@@ -397,28 +609,49 @@ merkeb upgrade                         # the CLI
 merkeb server upgrade root@203.0.113.10   # each server
 ```
 
-Apps restart when their server's agent restarts.
+Apps keep running while their server is upgraded. When the new programs do
+not start, the previous ones are put back. A CLI that is too old for its
+server is told to upgrade.
 
 ## Files on a server
 
 | Path | Contents |
 | --- | --- |
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
-| `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files |
+| `/usr/local/lib/merkeb/` | The fixed script that installs PostgreSQL |
+| `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files, and `installed`: what the setup added to the server |
 | `/var/lib/merkeb/server/` | merkeb's own records, uploaded releases, database backups, TLS certificate, keys |
-| `/var/lib/merkeb/agent/` | Unpacked releases of the apps on this server, and the runtimes installed for them |
+| `/var/lib/merkeb/agent/` | Per app: its releases, its kept files (`data`) and its home; the runtimes installed for apps |
+| `/etc/sudoers.d/merkeb-databases` | Lets the agent's database tools run that one script |
 
-Services: `merkebd`, `merkeb-agent` and `caddy`. Their logs are in
-`journalctl -u <service>`.
+Services: `merkebd`, `merkeb-agent`, `caddy`, one `merkeb-app-…` unit per
+running app, and `postgresql` once a database was needed. Their logs are
+in `journalctl -u <service>`. Users: `merkeb`, and one `mkb-…` per app.
 
-To remove merkeb from a server:
+Besides its own files, the setup:
+
+- installs Caddy, and adds a few lines at the top of `/etc/caddy/Caddyfile`
+  (marked as merkeb's) that make Caddy take commands on a socket only root
+  can open and load the sites of your apps. What the file held is kept;
+- installs a compiler, make and git, which many packages need to build;
+- adds a 2 GB swap file on a server with less than 2 GB of memory;
+- opens ports 80, 443 and the API port in a firewall running on the server;
+- installs PostgreSQL when the first database is created, and creates one
+  role in it that may create databases and is not a superuser.
+
+### Removing merkeb from a server
 
 ```sh
-systemctl disable --now merkeb-agent merkebd
-rm -rf /etc/systemd/system/merkeb*.service /usr/local/bin/merkebd /usr/local/bin/merkeb-agent \
-       /etc/merkeb /var/lib/merkeb
-userdel merkeb
+merkeb server uninstall root@203.0.113.10
 ```
+
+This asks first, then stops the apps and removes merkeb's programs,
+services, users and files, the apps' data and their databases, and what
+the setup added: Caddy, PostgreSQL, the swap file and the firewall
+openings, each only when merkeb installed it and nothing else uses it.
+What it leaves in place it names. `--keep-data` leaves the releases,
+backups, settings and databases. Download what you want to keep first
+(`merkeb server backup`, `merkeb db download`).
 
 ## Running it by hand
 
@@ -450,28 +683,33 @@ merkeb-agent --server http://127.0.0.1:8080 --api-key merkeb_agent_...
 | `MERKEB_MASTER_KEY` | generated | 64 hex characters; encrypts secrets |
 | `MERKEB_OPEN_REGISTRATION` | off | Let anyone register an account |
 | `MERKEB_MAX_UPLOAD_MB` | `512` | Largest release archive |
+| `MERKEB_MAX_BACKUP_MB` | `10240` | Largest database backup |
 | `MERKEB_KEEP_RELEASES` | `10` | Releases kept per app for rollback |
+| `MERKEB_BEHIND_PROXY` | off | Take the client's address from `X-Forwarded-For` |
+
+On a server, these are in `/etc/merkeb/merkebd.env`; lines you add there
+are kept when the server is set up or upgraded again.
 
 Agent settings are in [agent.toml.example](agent.toml.example).
 
 ## Limits to know about
 
-- The one-command installer supports Linux servers with systemd. On Windows
-  and macOS the agent runs when started by hand, without the proxy setup.
-- On Windows, apps are stopped immediately rather than asked to shut down
-  first.
-- Apps restart when the agent restarts, including on upgrades.
-- Every release runs in a fresh directory. Files an app writes next to its
-  code, such as uploads or a SQLite file, are gone after the next deploy:
-  keep such data in a database, or in a directory outside the app's own.
-- A deploy stops the running release before it builds the new one, so a
-  build that fails leaves the app down until `merkeb rollback` or the next
-  deploy.
-- Databases are PostgreSQL, on the same server as the app. Installing it
-  automatically is tested on Ubuntu; the installer also covers Fedora-like
-  and Arch-like systems.
-- One process per app: there is no scaling across servers or zero-downtime
-  switch between releases yet.
+- The one-command installer supports Linux servers with systemd, on x86_64
+  and ARM64. It is tested on Ubuntu on both; it has code for Debian,
+  Fedora-like and Arch-like systems that is not tested on them yet.
+- On Windows and macOS the agent runs when started by hand, for
+  development: apps run as the user who started it, without a user or unit
+  of their own, without the proxy setup, and `persist` needs a Unix system.
+  On Windows, apps are stopped immediately rather than asked to shut down.
+- Databases are PostgreSQL, on the same server as the app.
+- One process per app, on one server: there is no scaling across servers.
+- An app with a fixed `port` is stopped before its new release starts.
+- App logs are kept for 7 days, and the newest 5000 lines per app.
+- The automatic addresses depend on sslip.io and share its certificate
+  allowance; use your own domain for anything that matters.
+- The control server is one machine. When it is down, apps keep running
+  and restart after a reboot, but nothing can be deployed until it is
+  back or [restored](#losing-the-server).
 
 ## Building from source
 
@@ -479,6 +717,11 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 cargo build --release
 cargo test --workspace     # the end-to-end test needs Node.js
 ```
+
+`scripts/system-test.sh` uses merkeb the way a person does against a real
+Linux machine over SSH, from `merkeb setup` to `merkeb server uninstall`.
+It installs and removes software there, so point it only at a machine made
+for it; CI runs it on x86_64 and ARM64.
 
 The binaries are `target/release/merkeb`, `merkebd` and `merkeb-agent`.
 

@@ -605,6 +605,39 @@ pub fn public_url(app: &AppInfo) -> Option<String> {
         .map(|domain| format!("https://{domain}"))
 }
 
+/// What in a configuration cannot be had without a domain: an address to
+/// fill in, or other services served under this one's address.
+fn needs_address(config: &MerkebConfig) -> Option<String> {
+    config
+        .env
+        .iter()
+        .flatten()
+        .find_map(|(_, value)| project::wanted_address(value))
+        .or_else(|| {
+            config
+                .mounts
+                .iter()
+                .flatten()
+                .next()
+                .map(|(path, _)| format!("the mount at {path}"))
+        })
+}
+
+/// `--no-domain` on a project that is wired by addresses: said before
+/// anything is created, not when the first release cannot be filled in.
+fn refuse_no_domain(config: &MerkebConfig, options: &DeployOptions) -> Result<()> {
+    if options.no_domain
+        && config.id.is_none()
+        && let Some(what) = needs_address(config)
+    {
+        bail!(
+            "'{}' is set up with {what} in its merkeb.toml, which needs the app to have an address, and --no-domain creates it without one.\n  Deploy without --no-domain, or take that out of merkeb.toml first.",
+            config.name
+        );
+    }
+    Ok(())
+}
+
 /// Step one of a deploy, in the app's directory: make sure it has a
 /// `merkeb.toml` and an app on the server.
 async fn prepare(
@@ -623,6 +656,7 @@ async fn prepare(
     if options.no_database && config.database.take().is_some() {
         config::save_config(&config)?;
     }
+    refuse_no_domain(&config, options)?;
     let (app_id, created) = ensure_app(
         client,
         &mut config,
@@ -925,7 +959,7 @@ pub fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) ->
         config.name = if service == project::ROOT {
             name.clone()
         } else {
-            init::app_name_from(&format!("{name}-{service}"))
+            init::service_app_name(&name, &service)
         };
         if service == project::ROOT {
             config.services = Some(below.clone());
@@ -963,12 +997,20 @@ async fn deploy_services(
     project: Project,
     options: DeployOptions,
 ) -> Result<()> {
+    // Before any app is created: all of them can be, or none is.
+    for service in &project.names() {
+        if let Ok(config) = config::load_config_in(&project.dir(root, service)) {
+            refuse_no_domain(&config, &options)?;
+        }
+    }
     let mut prepared = Vec::new();
     let mut shared = Shared::default();
     for service in &project.names() {
         std::env::set_current_dir(project.dir(root, service))
             .with_context(|| format!("Could not enter the service directory '{service}'"))?;
-        let (config, app_id) = prepare(client, &options, &mut shared).await?;
+        let (config, app_id) = prepare(client, &options, &mut shared)
+            .await
+            .with_context(|| format!("The service '{service}' could not be set up"))?;
         prepared.push((service.clone(), config, app_id));
     }
 
@@ -987,26 +1029,57 @@ async fn deploy_services(
     }
     prepared.sort_by_key(|(service, _, _)| !needed.contains(service));
 
+    // One that fails does not keep the others from being deployed: they
+    // are apps of their own, and what went wrong is said at the end.
     let mut running = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     for (service, config, app_id) in &prepared {
         println!();
         output::info(&format!("Deploying {service}…"));
         std::env::set_current_dir(project.dir(root, service))?;
         let force = options.force || shared.restart.contains(app_id);
-        if let Some(app) = release(client, config, *app_id, options.no_wait, force).await? {
-            running.push((service.clone(), app));
+        match release(client, config, *app_id, options.no_wait, force).await {
+            Ok(Some(app)) if app.status == shared::AppStatus::RUNNING => {
+                running.push((service.clone(), app));
+            }
+            Ok(Some(app)) => failed.push((
+                service.clone(),
+                app.message
+                    .unwrap_or_else(|| format!("it is {}", app.status.as_str().to_lowercase())),
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                output::error(&format!("{service}: {e:#}"));
+                failed.push((service.clone(), format!("{e:#}")));
+            }
         }
     }
     std::env::set_current_dir(root)?;
 
+    println!();
     if !running.is_empty() {
-        println!();
-        output::success(&format!("{} is live:", project.name));
+        let all = if failed.is_empty() { "" } else { ", in part" };
+        output::success(&format!("{} is live{all}:", project.name));
         for (service, app) in &running {
             let address =
                 public_url(app).unwrap_or_else(|| format!("port {}", app.port.unwrap_or(0)));
             output::hint(&format!("{service:<12} {address}"));
         }
+    }
+    if !failed.is_empty() {
+        output::error(&format!(
+            "{} of {} services did not deploy:",
+            failed.len(),
+            prepared.len()
+        ));
+        for (service, why) in &failed {
+            let first = why.lines().next().unwrap_or_default();
+            output::hint(&format!("{service:<12} {first}"));
+        }
+        output::hint(
+            "`merkeb logs` in a service's directory shows what happened. `merkeb deploy` here tries again; what has not changed is left running.",
+        );
+        bail!("{} did not deploy completely", project.name);
     }
     Ok(())
 }

@@ -27,6 +27,20 @@ pub fn app_name_from(dir_name: &str) -> String {
     }
 }
 
+/// The name of the app of one service of a project: the project's name
+/// and the service's, whole. A long project name gives way, so that two
+/// services never come out with the same name.
+pub fn service_app_name(project: &str, service: &str) -> String {
+    const LONGEST: usize = 48;
+    let mut service = app_name_from(service);
+    service.truncate(24);
+    let service = service.trim_end_matches(['-', '_']);
+    let mut project = app_name_from(project);
+    project.truncate(LONGEST - 1 - service.len());
+    let project = project.trim_end_matches(['-', '_']);
+    format!("{project}-{service}")
+}
+
 /// The configuration for what was detected in `dir`, named after the
 /// directory.
 pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
@@ -217,5 +231,16 @@ mod tests {
         assert_eq!(config.command, "");
         assert_eq!(config.r#static.as_deref(), Some("dist"));
         assert_eq!(config.port, None);
+    }
+
+    #[test]
+    fn services_of_a_long_project_keep_names_of_their_own() {
+        let long = "the-quarterly-reporting-dashboard-for-the-regional-offices";
+        let api = service_app_name(long, "api");
+        let web = service_app_name(long, "web");
+        assert_ne!(api, web);
+        assert_eq!(api, "the-quarterly-reporting-dashboard-for-the-re-api");
+        assert!(api.len() <= 48 && web.len() <= 48);
+        assert_eq!(service_app_name("shop", "Admin Panel"), "shop-admin-panel");
     }
 }

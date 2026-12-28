@@ -153,6 +153,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             ServerAction::ResetPassword { ssh, username } => {
                 install_cmd::reset_password(ssh, username).await
             }
+            ServerAction::Uninstall {
+                ssh,
+                keep_data,
+                yes,
+            } => install_cmd::uninstall(ssh, keep_data, yes).await,
             ServerAction::Backup { file, no_databases } => {
                 offsite_cmd::download(file, no_databases).await
             }

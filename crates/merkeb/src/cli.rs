@@ -448,6 +448,19 @@ pub enum ServerAction {
         /// The account
         username: String,
     },
+    /// Take merkeb off a machine over SSH: its programs, the apps it runs,
+    /// their data and databases, and what it installed for them
+    Uninstall {
+        #[command(flatten)]
+        ssh: SshArgs,
+        /// Leave the data in place: releases, backups, settings and the
+        /// apps' databases
+        #[arg(long)]
+        keep_data: bool,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
     /// Download the control server's own data, with the newest backup of
     /// every database, as one sealed file (administrators only)
     Backup {

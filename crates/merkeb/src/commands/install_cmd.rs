@@ -544,6 +544,88 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
+/// `merkeb server uninstall user@host` — take merkeb off a machine.
+pub async fn uninstall(args: SshArgs, keep_data: bool, yes: bool) -> Result<()> {
+    let remote = Remote {
+        target: args.target,
+        port: args.ssh_port,
+        identity: args.identity,
+    };
+    let info = connect(&remote)?;
+    let found = remote.run(
+        "ls -d /etc/systemd/system/merkebd.service /etc/systemd/system/merkeb-agent.service /var/lib/merkeb /etc/merkeb 2>/dev/null || true",
+    )?;
+    if found.trim().is_empty() {
+        bail!("merkeb is not installed on {}.", remote.target);
+    }
+    let control = found.contains("merkebd.service");
+    let agent = found.contains("merkeb-agent.service");
+
+    if !yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "Uninstalling stops and removes everything merkeb runs on {}. Pass --yes to go ahead.",
+                remote.target
+            );
+        }
+        let mut goes = Vec::new();
+        if agent {
+            goes.push("every app that runs on it");
+        }
+        if control {
+            goes.push("the control server, with its accounts and settings");
+        }
+        output::warn(&format!(
+            "This stops and removes merkeb on {}: {}.",
+            remote.target,
+            if goes.is_empty() {
+                "what is left of it".to_string()
+            } else {
+                goes.join(", and ")
+            }
+        ));
+        if keep_data {
+            output::hint(
+                "The data stays: releases, backups, settings and the apps' databases (--keep-data).",
+            );
+        } else {
+            output::warn(
+                "The data goes too, and cannot be brought back: releases, files apps stored, backups kept on this machine, and the apps' PostgreSQL databases.",
+            );
+            output::hint(
+                "To keep a copy first: `merkeb server backup` (the control server's data with the newest backup of every database). To leave the data where it is: --keep-data.",
+            );
+        }
+        let answer = prompt("  Type the server's address to go ahead: ").unwrap_or_default();
+        if answer != remote.target && answer != remote.address() {
+            output::info("Nothing was removed.");
+            return Ok(());
+        }
+    }
+
+    output::info(&format!("Removing merkeb from {}…", remote.target));
+    let settings = [
+        ("ROLE", "uninstall".to_string()),
+        (
+            "KEEP_DATA",
+            if keep_data { "yes" } else { "no" }.to_string(),
+        ),
+    ];
+    // What it removes and what it leaves is shown as it goes.
+    run_install(&remote, &info, &settings)?;
+    output::success(&format!("merkeb is removed from {}.", remote.target));
+    if agent && !control {
+        output::hint(
+            "The control server still lists this server and its apps. Forget them with `merkeb server remove <name> --force`.",
+        );
+    }
+    if control {
+        output::hint("This computer is still logged in to it: `merkeb logout` forgets the login.");
+    }
+    Ok(())
+}
+
 /// `merkeb server reset-password user@host <username>` — the way back in
 /// for an administrator who lost their password. Being able to become root
 /// on the control server is the proof of owning it.

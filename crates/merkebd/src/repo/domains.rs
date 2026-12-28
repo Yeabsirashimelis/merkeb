@@ -87,13 +87,22 @@ mod tests {
             add(&db, app, domain).await.unwrap();
         }
 
-        assert_eq!(follow_address(&db, moved, "1.2.3.4", "5.6.7.8").await.unwrap(), 1);
         assert_eq!(
-            list(&db, web).await.unwrap(),
-            ["shop.example.com", "web.5.6.7.8.sslip.io"]
+            follow_address(&db, moved, "1.2.3.4", "5.6.7.8")
+                .await
+                .unwrap(),
+            1
         );
+        let mut now = list(&db, web).await.unwrap();
+        now.sort();
+        assert_eq!(now, ["shop.example.com", "web.5.6.7.8.sslip.io"]);
         assert_eq!(list(&db, api).await.unwrap(), ["api.1.2.3.4.sslip.io"]);
         // Nothing left to move the second time.
-        assert_eq!(follow_address(&db, moved, "1.2.3.4", "5.6.7.8").await.unwrap(), 0);
+        assert_eq!(
+            follow_address(&db, moved, "1.2.3.4", "5.6.7.8")
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

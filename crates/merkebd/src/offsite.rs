@@ -645,4 +645,57 @@ mod tests {
             "403 Forbidden: AccessDenied: No"
         );
     }
+
+    /// Against a real storage service. Run with the service's address in
+    /// MERKEB_TEST_S3 (`endpoint,bucket,access key,secret key`):
+    /// `cargo test -p merkebd -- --ignored a_real_storage`.
+    #[tokio::test]
+    #[ignore = "needs a storage service"]
+    async fn a_real_storage_takes_and_returns_files() {
+        let given = std::env::var("MERKEB_TEST_S3").expect("MERKEB_TEST_S3 is not set");
+        let parts: Vec<&str> = given.split(',').collect();
+        let store = Store {
+            endpoint: parts[0].to_string(),
+            region: String::new(),
+            bucket: parts[1].to_string(),
+            prefix: "merkeb test/run".replace(' ', "-"),
+            access_key: parts[2].to_string(),
+            secret_key: parts[3].to_string(),
+        }
+        .checked()
+        .unwrap();
+        store.check().await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("merkeb-s3-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One that goes up whole, and one that goes up in three parts.
+        for (name, size) in [
+            ("small.dump", 70_000usize),
+            ("large.dump", 2 * PART as usize + 12_345),
+        ] {
+            let content: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+            let source = dir.join(name);
+            std::fs::write(&source, &content).unwrap();
+            let key = format!("databases/{name}");
+            store.put_file(&key, &source).await.unwrap();
+            let back = dir.join(format!("{name}.back"));
+            assert_eq!(store.get_file(&key, &back).await.unwrap(), size as u64);
+            assert!(
+                std::fs::read(&back).unwrap() == content,
+                "{name} came back changed"
+            );
+            store.delete(&key).await.unwrap();
+            let gone = store.get_file(&key, &back).await.unwrap_err();
+            assert!(gone.contains("404"), "{gone}");
+            // Removing what is not there is not an error.
+            store.delete(&key).await.unwrap();
+        }
+
+        // The wrong secret is refused, and the answer says so.
+        let mut stranger = store.clone();
+        stranger.secret_key = "not-the-secret".to_string();
+        let refused = stranger.check().await.unwrap_err();
+        assert!(refused.contains("403"), "{refused}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -970,6 +970,10 @@ remove_proxy() {
                         after = lines[i + 2]; gsub(/^[ \t]+|[ \t]+$/, "", after)
                         if (next_bare == admin && after == "}") { i += 2; continue }
                     }
+                    # The empty line that followed what was taken out
+                    # of the top of the file.
+                    if (!printed && bare == "") continue
+                    printed = 1
                     print line
                 }
             }' "$CADDY_FILE" > "$new"
@@ -1050,7 +1054,7 @@ uninstall() {
         systemctl stop "$unit" >/dev/null 2>&1 || true
         systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     done < <(systemctl list-units --all --plain --no-legend 'merkeb-app-*' 'merkeb-build-*' 2>/dev/null | awk '{print $1}')
-    systemctl stop merkeb-apps.slice >/dev/null 2>&1 || true
+    systemctl stop merkeb-apps.slice merkeb-builds.slice merkeb.slice >/dev/null 2>&1 || true
 
     if [ "$KEEP_DATA" = "yes" ]; then
         LEFT+=("$DATA and $ETC, with every release, backup, setting and key (kept: --keep-data)")

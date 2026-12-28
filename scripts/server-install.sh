@@ -522,7 +522,11 @@ EOF
         PROXY_LINES="caddy_dir = \"$CADDY_DIR\"
 caddy_reload = \"caddy reload --config $CADDY_FILE --adapter caddyfile --address $CADDY_ADMIN\""
     else
-        warn "$CADDY_FILE sets Caddy's 'admin' address itself, so merkeb left it. If it is a local port, every app on this server can change what Caddy serves."
+        # A socket of the system's own choosing (Arch ships one) is as
+        # closed to apps as merkeb's; a port on localhost is not.
+        if ! grep -Eq '^[[:space:]]*admin[[:space:]]+unix/' "$CADDY_FILE"; then
+            warn "$CADDY_FILE sets Caddy's 'admin' address itself, so merkeb left it. If it is a local port, every app on this server can change what Caddy serves."
+        fi
         PROXY_LINES="caddy_dir = \"$CADDY_DIR\""
     fi
     open_ports 80 443
@@ -595,7 +599,7 @@ if ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; th
         [ -f /var/lib/pgsql/data/PG_VERSION ] || postgresql-setup --initdb >/dev/null
     elif command -v pacman >/dev/null 2>&1; then
         pacman -Sy --noconfirm --needed postgresql >/dev/null
-        [ -f /var/lib/postgres/data/PG_VERSION ] || su postgres -s /bin/sh -c "initdb -D /var/lib/postgres/data" >/dev/null
+        [ -f /var/lib/postgres/data/PG_VERSION ] || runuser -u postgres -- sh -c "initdb -D /var/lib/postgres/data" >/dev/null
     else
         echo "PostgreSQL cannot be installed here: no apt-get, dnf or pacman" >&2
         exit 1
@@ -606,7 +610,9 @@ if ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; th
 fi
 systemctl enable --now postgresql >/dev/null 2>&1 || true
 
-run_sql() { su postgres -s /bin/sh -c "psql -X -q -tA -v ON_ERROR_STOP=1"; }
+# Not `su`: on some systems (Arch) the postgres account is made expired,
+# which `su` refuses even for root.
+run_sql() { runuser -u postgres -- sh -c "psql -X -q -tA -v ON_ERROR_STOP=1"; }
 
 tries=0
 until echo "SELECT 1" | run_sql >/dev/null 2>&1; do
@@ -672,7 +678,7 @@ INSTALLER
 
     # A PostgreSQL merkeb already uses: bring it in line with the above.
     if command -v psql >/dev/null 2>&1 \
-        && [ "$(su postgres -s /bin/sh -c "psql -X -q -tA -c \"SELECT 1 FROM pg_roles WHERE rolname = '$RUN_USER'\"" 2>/dev/null)" = "1" ]; then
+        && [ "$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT 1 FROM pg_roles WHERE rolname = '$RUN_USER'\"" 2>/dev/null)" = "1" ]; then
         "$LIB/install-postgres" || warn "the PostgreSQL on this server could not be brought up to date; databases keep working as before."
     fi
 }
@@ -884,7 +890,7 @@ upgrade() {
 # ── Taking merkeb off a server ─────────────────────────────────────────────
 
 # Run SQL as the PostgreSQL superuser; quiet when there is no PostgreSQL.
-pg() { su postgres -s /bin/sh -c "psql -X -q -tA -v ON_ERROR_STOP=1" 2>/dev/null; }
+pg() { runuser -u postgres -- sh -c "psql -X -q -tA -v ON_ERROR_STOP=1" 2>/dev/null; }
 
 # The databases and users merkeb made carry its stamp: those go, and
 # nothing else in a PostgreSQL that may hold other people's data.

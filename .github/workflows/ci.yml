@@ -63,6 +63,33 @@ jobs:
           TARGET="$USER@127.0.0.1" IDENTITY="$HOME/.ssh/system-test" BIN=target/release \
             MERKEB="$PWD/target/release/merkeb" bash scripts/system-test.sh
 
+  # The same on the other distributions the installer has code for, each
+  # booted with systemd in a container.
+  distros:
+    name: System (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, fedora, arch]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build what is released
+        run: |
+          sudo apt-get update >/dev/null && sudo apt-get install -y musl-tools >/dev/null
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p merkeb -p merkebd -p merkeb-agent
+      - name: Set up, deploy, back up, roll back, uninstall
+        env:
+          MERKEB_SYSTEM_TEST: "yes"
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release \
+            MERKEB="$PWD/target/x86_64-unknown-linux-musl/release/merkeb" \
+            bash scripts/system-test-container.sh ${{ matrix.distro }}
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -78,7 +105,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The scripts that install merkeb on people's machines and servers.
       - name: Shell scripts
-        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh
+        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh scripts/system-test-container.sh
       - name: PowerShell script
         shell: pwsh
         run: |

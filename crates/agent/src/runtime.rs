@@ -121,6 +121,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// A download is given up when nothing arrives for this long, taken up
+/// again this many times, and spoken of this often while it runs.
+const DOWNLOAD_QUIET: Duration = Duration::from_secs(60);
+const DOWNLOAD_ATTEMPTS: u32 = 6;
+const DOWNLOAD_SAY_EVERY: Duration = Duration::from_secs(20);
+
 /// How long an answer is used before a version that moves (`node`,
 /// `go@latest`) is looked up again.
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
@@ -232,7 +238,7 @@ impl Runtimes {
         let mise = {
             let gate = self.gate("mise").await;
             let _fetching = gate.lock().await;
-            self.ensure_mise(build, checksum).await?
+            self.ensure_mise(app_id, build, checksum).await?
         };
         for runtime in &runtimes {
             let gate = self.gate(&runtime.to_string()).await;
@@ -351,13 +357,7 @@ impl Runtimes {
         let url = format!(
             "https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_{build}.tar.gz"
         );
-        let bytes = reqwest::get(&url)
-            .await
-            .and_then(|response| response.error_for_status())
-            .with_context(|| format!("could not download the file server from {url}"))?
-            .bytes()
-            .await
-            .with_context(|| format!("the download of {url} was cut short"))?;
+        let bytes = self.download(app_id, "the file server", &url).await?;
         let found: String = Sha512::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -385,8 +385,91 @@ impl Runtimes {
         Ok(path)
     }
 
+    /// Fetch a file the agent needs. A connection that goes quiet is given
+    /// up and the download taken up where it stopped; on a slow line the
+    /// app's log says now and then how far it is.
+    async fn download(&self, app_id: Uuid, what: &str, url: &str) -> Result<Vec<u8>> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .context("could not set up the download")?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut said = Instant::now();
+        let mut failure = String::new();
+        for attempt in 1..=DOWNLOAD_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+            }
+            let mut request = client.get(url);
+            if !bytes.is_empty() {
+                request = request.header("range", format!("bytes={}-", bytes.len()));
+            }
+            let sent = tokio::time::timeout(DOWNLOAD_QUIET, request.send()).await;
+            let mut response = match sent {
+                Ok(Ok(response)) if response.status().is_success() => response,
+                Ok(Ok(response)) => {
+                    failure = format!("the server answered {}", response.status());
+                    // Asked for the rest of a file that is not there (any more).
+                    bytes.clear();
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    failure = format!("{e}");
+                    continue;
+                }
+                Err(_) => {
+                    failure = "no answer".to_string();
+                    continue;
+                }
+            };
+            // The whole file again, not the rest of it.
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                bytes.clear();
+            }
+            let total = response
+                .content_length()
+                .map(|rest| rest + bytes.len() as u64);
+            loop {
+                match tokio::time::timeout(DOWNLOAD_QUIET, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+                    Ok(Ok(None)) => {
+                        if total.is_none_or(|total| total == bytes.len() as u64) {
+                            return Ok(bytes);
+                        }
+                        failure = "the connection closed early".to_string();
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        failure = format!("{e}");
+                        break;
+                    }
+                    Err(_) => {
+                        failure =
+                            format!("nothing arrived for {} seconds", DOWNLOAD_QUIET.as_secs());
+                        break;
+                    }
+                }
+                if said.elapsed() >= DOWNLOAD_SAY_EVERY {
+                    said = Instant::now();
+                    let so_far = bytes.len() / 1024 / 1024;
+                    self.logs.system(
+                        app_id,
+                        match total {
+                            Some(total) => format!(
+                                "Still downloading {what}: {so_far} of {} MB",
+                                total / 1024 / 1024
+                            ),
+                            None => format!("Still downloading {what}: {so_far} MB"),
+                        },
+                    );
+                }
+            }
+        }
+        bail!("could not download {what} from {url}: {failure}")
+    }
+
     /// Download mise once and check it against the checksum built into the agent.
-    async fn ensure_mise(&self, build: &str, checksum: &str) -> Result<PathBuf> {
+    async fn ensure_mise(&self, app_id: Uuid, build: &str, checksum: &str) -> Result<PathBuf> {
         let path = self.mise_path();
         let marker = self.root.join("bin").join("mise.version");
         if path.exists()
@@ -400,13 +483,7 @@ impl Runtimes {
         let url = format!(
             "https://github.com/jdx/mise/releases/download/{MISE_VERSION}/mise-{MISE_VERSION}-{build}"
         );
-        let bytes = reqwest::get(&url)
-            .await
-            .and_then(|response| response.error_for_status())
-            .with_context(|| format!("could not download the runtime installer from {url}"))?
-            .bytes()
-            .await
-            .with_context(|| format!("the download of {url} was cut short"))?;
+        let bytes = self.download(app_id, "the runtime installer", &url).await?;
 
         let found = sha256_hex(&bytes);
         if found != checksum {
@@ -681,5 +758,44 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_download_that_is_cut_off_is_taken_up_where_it_stopped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in [
+                // Ten bytes are promised, four arrive.
+                "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123",
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 6\r\nconnection: close\r\n\r\n456789",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 2048];
+                let read = socket.read(&mut request).await.unwrap();
+                asked.push(String::from_utf8_lossy(&request[..read]).to_lowercase());
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+            asked
+        });
+
+        let dir = std::env::temp_dir().join(format!("merkeb-download-{}", Uuid::new_v4()));
+        let (logs, _rx) = LogSink::capture();
+        let runtimes = Runtimes::new(&dir, logs);
+        let bytes = runtimes
+            .download(
+                Uuid::new_v4(),
+                "a test file",
+                &format!("http://127.0.0.1:{port}/file"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"0123456789");
+        let asked = server.await.unwrap();
+        assert!(!asked[0].contains("range:"), "{}", asked[0]);
+        assert!(asked[1].contains("range: bytes=4-"), "{}", asked[1]);
     }
 }

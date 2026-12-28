@@ -190,6 +190,34 @@ impl ServerClient {
             .await
     }
 
+    /// Ask whether a restore may take the step that cannot be taken back.
+    /// `false` when it was cancelled meanwhile.
+    pub async fn restore_begin(&self, restore_id: Uuid) -> Result<bool> {
+        let response = self
+            .request(
+                self.http
+                    .post(format!("{}/agent/restores/{restore_id}/begin", self.base)),
+            )
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        match Self::check(response).await {
+            Ok(_) => Ok(true),
+            Err(e) => match e.downcast_ref::<Rejected>() {
+                // A control server from before restores could be cancelled
+                // has no such address, and says so without a message of
+                // its own. There is nothing to ask it.
+                Some(rejected)
+                    if rejected.status.as_u16() == 404 && rejected.message == "no details" =>
+                {
+                    Ok(true)
+                }
+                Some(rejected) if rejected.is_final() => Ok(false),
+                _ => Err(e),
+            },
+        }
+    }
+
     pub async fn restore_done(
         &self,
         restore_id: Uuid,

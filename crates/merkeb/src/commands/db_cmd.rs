@@ -415,6 +415,20 @@ fn confirm(question: &str, expected: &str) -> Result<bool> {
     Ok(answer.trim() == expected)
 }
 
+/// `merkeb db restore [name] --cancel`
+pub async fn cancel_restore(name: Option<String>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let db = resolve(&client, name).await?;
+    client
+        .delete(&format!("/databases/{}/restores", db.name))
+        .await?;
+    output::success(&format!(
+        "The restore of '{}' is cancelled. Nothing in the database was changed.",
+        db.name
+    ));
+    Ok(())
+}
+
 /// `merkeb db restore [name] [--backup id | --file path]`
 pub async fn restore(
     name: Option<String>,
@@ -480,7 +494,10 @@ pub async fn restore(
             break restore;
         }
         if started.elapsed() > WAIT {
-            bail!("The restore is still not finished. Is the server online?");
+            bail!(
+                "The restore is still not finished. Is the server online? It runs when the server is back, for up to an hour; stop it before then with `merkeb db restore {} --cancel`.",
+                db.name
+            );
         }
     };
     if restore.status != database::READY {

@@ -97,6 +97,17 @@ async fn change_desired(
             "Nothing has been deployed yet. Run `merkeb deploy` first.",
         ));
     }
+    // While it was stopped, another app may have been given its port.
+    if desired == DesiredState::Running
+        && let Some(agent_id) = apps::agent_of(&state.db, app_id, user.id).await?
+        && let Some(port) = apps::release_port(&state.db, app_id).await?
+        && let Some(other) = apps::port_conflict(&state.db, agent_id, port, app_id).await?
+    {
+        return Err(ApiError::conflict(format!(
+            "'{}' uses port {port}, which '{other}' is using now. Stop that app, or change `port` in merkeb.toml and deploy again.",
+            app.name
+        )));
+    }
 
     apps::set_desired(&state.db, app_id, user.id, desired).await?;
     state.notify_agents();
@@ -256,10 +267,20 @@ pub async fn create_release(
         ))
     })?;
 
+    // One at a time from choosing a port to recording it: two first
+    // deploys at once would otherwise be given the same one.
+    let _changing = state.changes.lock().await;
+
     // Only a port the server chose may change from one release to the next.
     body.flexible_port = body.port == 0;
     if body.port == 0 {
-        body.port = apps::choose_port(&state.db, agent_id, app_id).await?;
+        body.port = apps::choose_port(&state.db, agent_id, app_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "Every automatic port on this server is taken. Delete apps that are not needed, or set `port` in merkeb.toml.",
+                )
+            })?;
     }
     if let Some(other) = apps::port_conflict(&state.db, agent_id, body.port, app_id).await? {
         return Err(ApiError::conflict(format!(
@@ -335,6 +356,9 @@ pub async fn upload_artifact(
     }
 
     tokio::fs::rename(&temp_path, &final_path).await?;
+    // Not while a rollback is choosing its release: the pruning below
+    // must see which release is the current one.
+    let _changing = state.changes.lock().await;
     releases::mark_ready(&state.db, release_id, size as i64).await?;
     apps::activate_release(&state.db, app_id, release_id).await?;
 
@@ -367,6 +391,7 @@ pub async fn rollback(
     let app_id = path.into_inner();
     owned_app(&state, app_id, &user).await?;
     let wanted = body.and_then(|b| b.version);
+    let _changing = state.changes.lock().await;
 
     let (release_id, version) = releases::rollback_target(&state.db, app_id, wanted)
         .await?

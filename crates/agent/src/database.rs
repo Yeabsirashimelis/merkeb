@@ -776,11 +776,16 @@ async fn load(into: &str, role: &str, archive: &Path, sql_file: Option<&Path>) -
 /// Load the dump in `file` into a new database and put it in the place of
 /// `spec`'s. Until the very last step the database is untouched and in use;
 /// when anything fails before, it stays exactly as it was.
-async fn replace_with(
+async fn replace_with<F, Fut>(
     spec: &DatabaseSpec,
     file: &Path,
     sql_file: Option<&Path>,
-) -> Result<Option<String>> {
+    go_ahead: F,
+) -> Result<Option<String>>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let name = &spec.name;
     let new = incoming(name);
     let old = outgoing(name);
@@ -816,6 +821,13 @@ async fn replace_with(
             return Err(e);
         }
     };
+
+    // Everything up to here can be thrown away. Ask before going on: the
+    // restore may have been cancelled while the file was loading.
+    if let Err(e) = go_ahead().await {
+        let _ = remove_database(&new).await;
+        return Err(e);
+    }
 
     // The switch. Apps lose their connections for an instant and find the
     // restored data when they connect again.
@@ -1157,9 +1169,30 @@ impl Databases {
             self.write_journal(job.id, journal)?;
         }
 
-        let result = replace_with(spec, &file, sql_file.as_deref()).await;
+        let result =
+            replace_with(spec, &file, sql_file.as_deref(), || self.may_switch(job.id)).await;
         cleanup().await;
         result.map_err(unchanged)
+    }
+
+    /// Ask the server whether the restore is still wanted, for up to a
+    /// minute. Without an answer it is not run: its owner may have
+    /// cancelled it.
+    async fn may_switch(&self, restore: uuid::Uuid) -> Result<()> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.client.restore_begin(restore).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => bail!("The restore was cancelled"),
+                Err(e) if attempt >= 12 => {
+                    return Err(e.context(
+                        "The control server could not be asked whether the restore is still wanted",
+                    ));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
     }
 
     /// Send a result to the server, for as long as it takes: a result that

@@ -268,6 +268,9 @@ pub enum DbAction {
         /// A dump on this computer: from `merkeb db download`, `pg_dump`, or SQL
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
+        /// Stop a restore that was asked for and has not replaced anything yet
+        #[arg(long, conflicts_with_all = ["backup", "file"])]
+        cancel: bool,
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,

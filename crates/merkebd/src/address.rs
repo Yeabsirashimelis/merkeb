@@ -7,7 +7,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 /// The DNS zone that resolves `<anything>.<ipv4>.<zone>` to that address.
-const ZONE: &str = "sslip.io";
+pub const ZONE: &str = "sslip.io";
 
 /// `ip` as an address the internet can reach, if it is one.
 pub fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {

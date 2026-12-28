@@ -10,6 +10,58 @@ pub const POSTGRES: &str = "postgres";
 /// Environment variable an attached app finds its database address in.
 pub const URL_ENV: &str = "DATABASE_URL";
 
+/// Every variable an app connected to a database is given. Apps read the
+/// address of their database under many names; these are the usual ones.
+pub const PROVIDED: &[&str] = &[
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "DB_HOST",
+    "DB_PORT",
+    "DB_USER",
+    "DB_USERNAME",
+    "DB_PASSWORD",
+    "DB_NAME",
+    "DB_DATABASE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
+    "DATABASE_HOST",
+    "DATABASE_PORT",
+    "DATABASE_USER",
+    "DATABASE_PASSWORD",
+    "DATABASE_NAME",
+];
+
+/// The value of each of [`PROVIDED`] for a database.
+pub fn provided(name: &str, password: &str, host: &str, port: i64) -> Vec<(&'static str, String)> {
+    let url = format!("postgresql://{name}:{password}@{host}:{port}/{name}");
+    PROVIDED
+        .iter()
+        .map(|variable| {
+            let value = if variable.ends_with("_URL") {
+                url.clone()
+            } else if variable.ends_with("HOST") {
+                host.to_string()
+            } else if variable.ends_with("PORT") {
+                port.to_string()
+            } else if variable.ends_with("PASSWORD") {
+                password.to_string()
+            } else {
+                // The user and the database have the same name.
+                name.to_string()
+            };
+            (*variable, value)
+        })
+        .collect()
+}
+
 // What the agent last reported about a database.
 pub const CREATING: &str = "CREATING";
 pub const READY: &str = "READY";
@@ -183,6 +235,32 @@ pub struct JobResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_is_announced_under_the_usual_names() {
+        let given: std::collections::BTreeMap<_, _> = provided("shop", "pw", "127.0.0.1", 5432)
+            .into_iter()
+            .collect();
+        assert_eq!(given.len(), PROVIDED.len());
+        assert_eq!(
+            given["DATABASE_URL"],
+            "postgresql://shop:pw@127.0.0.1:5432/shop"
+        );
+        assert_eq!(given["POSTGRES_URL"], given["DATABASE_URL"]);
+        for (name, value) in [
+            ("PGHOST", "127.0.0.1"),
+            ("DB_PORT", "5432"),
+            ("POSTGRES_USER", "shop"),
+            ("DB_USERNAME", "shop"),
+            ("PGPASSWORD", "pw"),
+            ("DATABASE_PASSWORD", "pw"),
+            ("POSTGRES_DB", "shop"),
+            ("DB_NAME", "shop"),
+            ("PGDATABASE", "shop"),
+        ] {
+            assert_eq!(given[name], value, "{name}");
+        }
+    }
 
     #[test]
     fn names_are_safe_to_put_in_sql() {

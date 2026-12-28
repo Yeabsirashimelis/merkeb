@@ -10,7 +10,7 @@ const APP_QUERY: &str =
     "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health, a.serving,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
             ag.name AS server_name, ag.status AS server_status,
-            r.version AS release_version, COALESCE(a.live_port, r.port) AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
+            r.version AS release_version, r.settings AS release_settings, COALESCE(a.live_port, r.port) AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
                  ELSE r.command END AS release_command
      FROM apps a
      LEFT JOIN agents ag ON ag.id = a.agent_id
@@ -23,8 +23,14 @@ fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
         None => false,
     };
 
+    let settings: Option<String> = row.try_get("release_settings")?;
+    let source = settings
+        .and_then(|settings| serde_json::from_str::<shared::ReleaseSettings>(&settings).ok())
+        .and_then(|settings| settings.source);
+
     Ok(AppInfo {
         id: row.try_get("id")?,
+        source,
         name: row.try_get("name")?,
         server: row.try_get("server_name")?,
         server_online,
@@ -405,6 +411,26 @@ mod tests {
         assert_eq!(specs[0].generation, 1);
         assert_eq!(specs[0].config.command, "node server.js");
         assert_eq!(specs[0].config.env["KEY"], "value");
+    }
+
+    #[tokio::test]
+    async fn an_app_tells_what_its_release_was_made_from() {
+        let db = connect_in_memory().await;
+        let (user_id, _, app_id) = deployed(&db, "alice", "web", 3000).await;
+        // A release from before fingerprints were recorded has none.
+        assert_eq!(get(&db, app_id, user_id).await.unwrap().source, None);
+
+        let mut next = config(3000);
+        next.source = Some("abc123".to_string());
+        let (release_id, _) = releases::create(&db, app_id, &next).await.unwrap();
+        // Not until it is the one that runs.
+        assert_eq!(get(&db, app_id, user_id).await.unwrap().source, None);
+        releases::mark_ready(&db, release_id, 10).await.unwrap();
+        activate_release(&db, app_id, release_id).await.unwrap();
+        assert_eq!(
+            get(&db, app_id, user_id).await.unwrap().source.as_deref(),
+            Some("abc123")
+        );
     }
 
     #[tokio::test]

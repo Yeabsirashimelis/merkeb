@@ -44,7 +44,8 @@ fn file_mode(_metadata: &fs::Metadata) -> u32 {
 
 /// Pack `dir` into a gzipped tar archive, honouring `.gitignore` and
 /// `.merkebignore`. Paths inside the archive are relative and use `/`.
-pub fn pack_project(dir: &Path) -> Result<Archive> {
+pub fn pack_project(dir: &Path, apart: &[std::path::PathBuf]) -> Result<Archive> {
+    let apart = apart.to_vec();
     let walker = WalkBuilder::new(dir)
         .hidden(false)
         .git_ignore(true)
@@ -53,9 +54,10 @@ pub fn pack_project(dir: &Path) -> Result<Archive> {
         .require_git(false)
         .follow_links(false)
         .add_custom_ignore_filename(IGNORE_FILE)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
             !ALWAYS_SKIPPED.contains(&name.as_ref())
+                && !apart.iter().any(|path| path == entry.path())
         })
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
@@ -159,7 +161,7 @@ mod tests {
         write(&dir, "docs/readme.md", "skip me");
         write(&dir, ".env.example", "KEEP=1");
 
-        let archive = pack_project(&dir).unwrap();
+        let archive = pack_project(&dir, &[]).unwrap();
         let names: Vec<String> = entries(&archive)
             .into_iter()
             .map(|(name, _)| name)
@@ -183,7 +185,7 @@ mod tests {
     fn keeps_file_contents() {
         let dir = scratch();
         write(&dir, "a/b.txt", "hello");
-        let archive = pack_project(&dir).unwrap();
+        let archive = pack_project(&dir, &[]).unwrap();
         assert_eq!(
             entries(&archive),
             vec![("a/b.txt".to_string(), "hello".to_string())]
@@ -194,7 +196,7 @@ mod tests {
     #[test]
     fn empty_project_is_an_error() {
         let dir = scratch();
-        assert!(pack_project(&dir).is_err());
+        assert!(pack_project(&dir, &[]).is_err());
         fs::remove_dir_all(&dir).ok();
     }
 }

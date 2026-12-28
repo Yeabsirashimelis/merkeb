@@ -64,6 +64,10 @@ pub struct MerkebConfig {
     /// Set by the first deploy. Ties this directory to an app on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    /// The other services of the project, when this app is in the root of
+    /// one: the directories below it that are apps of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<String>>,
     /// `postgres` gives the app a PostgreSQL database on its server, created
     /// by the first deploy, with its address in `DATABASE_URL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,11 +75,48 @@ pub struct MerkebConfig {
     /// Paths of this app's address that another service of the project
     /// answers: `"/api" = "backend"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mounts: Option<BTreeMap<String, String>>,
+    pub mounts: Option<BTreeMap<String, MountTo>>,
     /// Environment variables. `${url}` stands for this app's address and
     /// `${service.url}` for that of another service of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
+}
+
+/// What answers a path of an app's address: `"/api" = "backend"`, or
+/// `"/api" = { service = "backend", strip = true }` to pass `/api/users`
+/// on as `/users`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum MountTo {
+    Service(String),
+    Detailed {
+        service: String,
+        #[serde(default)]
+        strip: bool,
+    },
+}
+
+impl MountTo {
+    pub fn new(service: &str, strip: bool) -> Self {
+        if strip {
+            MountTo::Detailed {
+                service: service.to_string(),
+                strip,
+            }
+        } else {
+            MountTo::Service(service.to_string())
+        }
+    }
+
+    pub fn service(&self) -> &str {
+        match self {
+            MountTo::Service(service) | MountTo::Detailed { service, .. } => service,
+        }
+    }
+
+    pub fn strip(&self) -> bool {
+        matches!(self, MountTo::Detailed { strip: true, .. })
+    }
 }
 
 impl MerkebConfig {
@@ -99,6 +140,8 @@ impl MerkebConfig {
             worker: self.worker,
             // The server decides: it knows whether it chose the port.
             flexible_port: false,
+            // Worked out when the files are packed.
+            source: None,
         }
     }
 
@@ -126,7 +169,9 @@ pub fn load_config_in(dir: &Path) -> Result<MerkebConfig> {
     let path = dir.join(CONFIG_FILE);
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    if let Ok(Some(project)) = crate::project::load(dir) {
+    if let Ok(Some(project)) = crate::project::load(dir)
+        && !project.root_app
+    {
         bail!(
             "This is a project with several services ({}). Run this command inside the directory of one of them; only `merkeb deploy` works on all of them at once.",
             project.services.join(", ")
@@ -135,7 +180,78 @@ pub fn load_config_in(dir: &Path) -> Result<MerkebConfig> {
     parse_config(&content)
 }
 
+/// Every setting an app's `merkeb.toml` can hold.
+const SETTINGS: &[&str] = &[
+    "name",
+    "runtime",
+    "install",
+    "build",
+    "release",
+    "command",
+    "static",
+    "port",
+    "server",
+    "health_path",
+    "stop_timeout",
+    "start_timeout",
+    "memory",
+    "worker",
+    "persist",
+    "id",
+    "services",
+    "database",
+    "mounts",
+    "env",
+];
+
+/// How many single-character changes turn `a` into `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let current = row[j + 1];
+            row[j + 1] = (previous + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(current + 1);
+            previous = current;
+        }
+    }
+    row[b.len()]
+}
+
+/// A setting that is not one of merkeb's is a mistake to report: accepted
+/// in silence, a misspelt `comand` or `prot` would simply not apply.
+fn check_settings(content: &str) -> Result<()> {
+    let table: toml::Table = content
+        .parse()
+        .with_context(|| format!("{CONFIG_FILE} is not valid"))?;
+    for key in table.keys() {
+        if SETTINGS.contains(&key.as_str()) {
+            continue;
+        }
+        let near = SETTINGS
+            .iter()
+            .map(|known| (distance(&key.to_lowercase(), known), *known))
+            .filter(|(far, _)| *far <= 2)
+            .min();
+        match near {
+            Some((_, known)) => bail!(
+                "{CONFIG_FILE} has a setting `{key}`, which merkeb does not know. Did you mean `{known}`?"
+            ),
+            None => bail!(
+                "{CONFIG_FILE} has a setting `{key}`, which merkeb does not know. The settings are: {}.",
+                SETTINGS.join(", ")
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_config(content: &str) -> Result<MerkebConfig> {
+    check_settings(content)?;
     let config: MerkebConfig =
         toml::from_str(content).with_context(|| format!("{CONFIG_FILE} is not valid"))?;
     if config.name.trim().is_empty() {
@@ -172,10 +288,88 @@ pub fn save_config(config: &MerkebConfig) -> Result<()> {
     save_config_in(Path::new("."), config)
 }
 
+/// What a value says, whatever way it is written.
+fn plain(value: &toml_edit::Value) -> String {
+    use toml_edit::Value;
+    match value {
+        Value::String(text) => format!("s:{}", text.value()),
+        Value::Integer(number) => format!("i:{}", number.value()),
+        Value::Float(number) => format!("f:{}", number.value()),
+        Value::Boolean(flag) => format!("b:{}", flag.value()),
+        Value::Datetime(time) => format!("d:{}", time.value()),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(plain).collect::<Vec<_>>().join(",")
+        ),
+        Value::InlineTable(table) => format!(
+            "{{{}}}",
+            table
+                .iter()
+                .map(|(key, value)| format!("{key}={}", plain(value)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+/// Make `old` say what `new` says, touching only what differs: settings
+/// that did not change keep their place, their spelling and their comments.
+fn bring_up_to_date(old: &mut toml_edit::Table, new: &toml_edit::Table) {
+    use toml_edit::Item;
+    let gone: Vec<String> = old
+        .iter()
+        .map(|(key, _)| key.to_string())
+        .filter(|key| !new.contains_key(key))
+        .collect();
+    for key in gone {
+        old.remove(&key);
+    }
+    for (key, wanted) in new.iter() {
+        match (old.get_mut(key), wanted) {
+            (Some(Item::Table(existing)), Item::Table(wanted)) => {
+                bring_up_to_date(existing, wanted)
+            }
+            (Some(Item::Value(existing)), Item::Value(wanted)) => {
+                if plain(existing) != plain(wanted) {
+                    // The new value, where the old one stood: a comment at
+                    // the end of the line stays.
+                    let mut value = wanted.clone();
+                    *value.decor_mut() = existing.decor().clone();
+                    *existing = value;
+                }
+            }
+            _ => {
+                old.insert(key, wanted.clone());
+            }
+        }
+    }
+}
+
+/// The text of `merkeb.toml` for `config`. When there is a file already,
+/// it is that file with only the changed settings rewritten.
+fn updated_text(existing: Option<&str>, config: &MerkebConfig) -> Result<String> {
+    let fresh = toml::to_string_pretty(config).context("Failed to serialize merkeb.toml")?;
+    let merged = existing.and_then(|existing| {
+        let mut document: toml_edit::DocumentMut = existing.parse().ok()?;
+        let wanted: toml_edit::DocumentMut = fresh.parse().ok()?;
+        bring_up_to_date(document.as_table_mut(), wanted.as_table());
+        let text = document.to_string();
+        // Never write a file that no longer says what was meant.
+        (parse_config(&text).ok()? == *config).then_some(text)
+    });
+    Ok(merged.unwrap_or(fresh))
+}
+
 pub fn save_config_in(dir: &Path, config: &MerkebConfig) -> Result<()> {
-    let content = toml::to_string_pretty(config).context("Failed to serialize merkeb.toml")?;
     let path = dir.join(CONFIG_FILE);
-    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))
+    let existing = fs::read_to_string(&path).ok();
+    let content = updated_text(existing.as_deref(), config)?;
+    // Written beside the file and moved over it, so that an interruption
+    // cannot leave half a file.
+    let partial = dir.join(format!("{CONFIG_FILE}.part"));
+    fs::write(&partial, content)
+        .and_then(|()| fs::rename(&partial, &path))
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -216,6 +410,91 @@ A_KEY = "one"
         let written = toml::to_string_pretty(&config).unwrap();
         assert_eq!(parse_config(&written).unwrap(), config);
         assert!(written.find("id =").unwrap() < written.find("[env]").unwrap());
+    }
+
+    #[test]
+    fn a_misspelt_setting_is_reported() {
+        let error = parse_config("name = \"web\"\ncomand = \"node server.js\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("`comand`") && error.contains("`command`"),
+            "{error}"
+        );
+
+        let error = parse_config("name = \"web\"\ncommand = \"x\"\nreplicas = 3\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("`replicas`") && error.contains("The settings are"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn every_setting_the_file_can_hold_is_known() {
+        let full = MerkebConfig {
+            name: "web".to_string(),
+            runtime: Some("node".to_string()),
+            install: Some("npm ci".to_string()),
+            build: Some("npm run build".to_string()),
+            release: Some("npm run migrate".to_string()),
+            command: "npm start".to_string(),
+            r#static: Some("dist".to_string()),
+            port: Some(3000),
+            server: Some("main".to_string()),
+            health_path: Some("/".to_string()),
+            stop_timeout: Some(10),
+            start_timeout: Some(60),
+            memory: Some(256),
+            worker: true,
+            persist: vec!["uploads".to_string()],
+            id: Some(Uuid::new_v4()),
+            services: Some(vec!["web".to_string()]),
+            database: Some("postgres".to_string()),
+            mounts: Some(BTreeMap::from([
+                ("/api".to_string(), MountTo::new("api", false)),
+                ("/files".to_string(), MountTo::new("files", true)),
+            ])),
+            env: Some(BTreeMap::from([("A".to_string(), "b".to_string())])),
+        };
+        let written: toml::Table = toml::to_string_pretty(&full).unwrap().parse().unwrap();
+        let mut keys: Vec<&str> = written.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut known = SETTINGS.to_vec();
+        known.sort_unstable();
+        assert_eq!(keys, known);
+    }
+
+    #[test]
+    fn saving_keeps_comments_and_what_did_not_change() {
+        let source = "# My shop's API.\nname = \"web\"   # shown in `merkeb apps`\n\n# Listens on $PORT.\ncommand = 'node server.js'\nbuild = \"npm run build\"\n\n[env]\n# Where mail goes.\nSMTP_HOST = \"smtp.example.com\"\n";
+        let mut config = parse_config(source).unwrap();
+
+        // The first deploy records the app and its server.
+        config.id = Some("7f2c1e9a-4b4e-4b0e-9a55-6f0b1d2c3e4f".parse().unwrap());
+        config.server = Some("main".to_string());
+        config.build = None;
+        config
+            .env
+            .as_mut()
+            .unwrap()
+            .insert("API_URL".to_string(), "${url}/api".to_string());
+        let written = updated_text(Some(source), &config).unwrap();
+
+        assert_eq!(parse_config(&written).unwrap(), config);
+        for kept in [
+            "# My shop's API.",
+            "# shown in `merkeb apps`",
+            "# Listens on $PORT.",
+            "command = 'node server.js'",
+            "# Where mail goes.",
+        ] {
+            assert!(written.contains(kept), "lost {kept:?} in:\n{written}");
+        }
+        assert!(!written.contains("npm run build"));
+        // Saving again changes nothing.
+        assert_eq!(updated_text(Some(&written), &config).unwrap(), written);
     }
 
     #[test]

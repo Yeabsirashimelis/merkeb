@@ -55,6 +55,17 @@ pub fn url(state: &AppState, stored: &Stored) -> Result<String, String> {
     ))
 }
 
+/// What an app connected to the database finds in its environment.
+pub fn variables(state: &AppState, stored: &Stored) -> Result<Vec<(&'static str, String)>, String> {
+    let password = state.vault.unseal(&stored.password)?;
+    Ok(database::provided(
+        &stored.name,
+        &password,
+        "127.0.0.1",
+        stored.port.unwrap_or(DEFAULT_PORT),
+    ))
+}
+
 async fn owned(state: &AppState, user: &AuthUser, name: &str) -> ApiResult<Stored> {
     databases::find(&state.db, user.id, name)
         .await?

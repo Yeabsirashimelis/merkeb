@@ -2,7 +2,6 @@ use crate::config::{self, CONFIG_FILE, MerkebConfig};
 use crate::detect::{self, Detected};
 use crate::output;
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Turn a directory name into a valid app name: lowercase letters, digits,
@@ -28,26 +27,6 @@ pub fn app_name_from(dir_name: &str) -> String {
     }
 }
 
-/// Read `KEY=VALUE` lines from a `.env` file.
-pub fn parse_dotenv(content: &str) -> BTreeMap<String, String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| line.strip_prefix("export ").unwrap_or(line).split_once('='))
-        .map(|(key, value)| {
-            let value = value.trim();
-            let unquoted = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(value);
-            (key.trim().to_string(), unquoted.to_string())
-        })
-        .filter(|(key, _)| !key.is_empty())
-        .collect()
-}
-
 /// The configuration for what was detected in `dir`, named after the
 /// directory.
 pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
@@ -60,22 +39,43 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         runtime: detected.runtime,
         command: detected.command.unwrap_or_default(),
         r#static: detected.static_dir,
-        install: None,
+        install: detected.install,
         build: detected.build,
         release: detected.release,
         start_timeout: None,
         memory: None,
         worker: false,
-        persist: Vec::new(),
-        port: None,
+        persist: detected.persist,
+        port: detected.port,
         server: None,
         health_path: None,
         stop_timeout: None,
         id: None,
+        services: None,
         database: detect::database(dir).map(str::to_string),
         mounts: None,
-        env: None,
+        env: (!detected.env.is_empty()).then_some(detected.env),
     })
+}
+
+/// Why the project in `dir` cannot be set up by itself, when nothing in it
+/// could be recognised.
+pub fn unrecognised(dir: &Path) -> String {
+    match detect::unsupported(dir) {
+        Some(language) => format!(
+            "This is a {language} project. merkeb installs Node.js, Bun, Deno, Python, Go and Rust on the server by itself, and {language} is not one of them.\n  It can still run the app if {language} is installed on the server: create {CONFIG_FILE} by hand with at least\n    name = \"my-app\"\n    command = \"<command that starts it, listening on $PORT>\""
+        ),
+        None => format!(
+            "Could not tell what kind of project this is (no package.json, requirements.txt, pyproject.toml, go.mod, Cargo.toml, deno.json or index.html).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
+        ),
+    }
+}
+
+/// Say what the person deploying should know about what was detected.
+pub fn explain(detected: &Detected) {
+    for note in &detected.notes {
+        output::warn(note);
+    }
 }
 
 /// Look at the project in the current directory, write `merkeb.toml` for it
@@ -84,17 +84,24 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
 pub fn create_config() -> Result<MerkebConfig> {
     let dir = std::env::current_dir()?;
     let Some(detected) = detect::detect(&dir) else {
-        bail!(
-            "Could not tell what kind of project this is (no package.json, requirements.txt, go.mod, Cargo.toml or index.html).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
-        );
+        bail!("{}", unrecognised(&dir));
     };
+    // Nothing is written for a project that could only be run on a guess.
+    if let Some(problem) = &detected.problem {
+        bail!(
+            "This {} project cannot be deployed as it is.\n  {problem}",
+            detected.kind
+        );
+    }
 
     let kind = detected.kind.clone();
+    let notes = detected.clone();
     let config = config_from(&dir, detected)?;
     config::save_config(&config)?;
 
     output::success(&format!("Created {CONFIG_FILE} for a {kind} project"));
     describe(&config);
+    explain(&notes);
     Ok(config)
 }
 
@@ -104,6 +111,11 @@ pub fn describe(config: &MerkebConfig) {
     if let Some(runtime) = &config.runtime {
         output::hint(&format!(
             "runtime  {runtime} (installed on the server for you)"
+        ));
+    }
+    if let Some(install) = &config.install {
+        output::hint(&format!(
+            "install  {install} (skipped when dependencies did not change)"
         ));
     }
     if let Some(build) = &config.build {
@@ -117,11 +129,28 @@ pub fn describe(config: &MerkebConfig) {
         Some(dir) => output::hint(&format!("serves   the files in {dir}/ after the build")),
         None => output::hint(&format!("command  {}", config.command)),
     }
+    if let Some(port) = config.port {
+        output::hint(&format!("port     {port}"));
+    }
+    if !config.persist.is_empty() {
+        output::hint(&format!(
+            "persist  {} (kept from one deploy to the next)",
+            config.persist.join(", ")
+        ));
+    }
     if config.database.is_some() {
         output::hint("database PostgreSQL (created on the server for you, backed up daily)");
     }
-    for (path, service) in config.mounts.iter().flatten() {
-        output::hint(&format!("serves   {service} under {path}"));
+    for (path, to) in config.mounts.iter().flatten() {
+        output::hint(&format!(
+            "serves   {} under {path}{}",
+            to.service(),
+            if to.strip() {
+                " (passed on without it)"
+            } else {
+                ""
+            }
+        ));
     }
     for (name, value) in config.env.iter().flatten() {
         output::hint(&format!("env      {name} = {value}"));
@@ -132,10 +161,24 @@ pub fn init_project() -> Result<()> {
     if config::config_exists() {
         bail!("{CONFIG_FILE} already exists. Edit it, or delete it to start over.");
     }
+    // A project of several services gets a merkeb.toml for each.
+    let dir = std::env::current_dir()?;
+    let services = crate::project::detect_services(&dir);
+    if !services.is_empty() {
+        crate::commands::deploy::create_project(&dir, services)?;
+        output::hint(
+            "Change anything that is wrong in the merkeb.toml files, then run `merkeb deploy` here to deploy them together.",
+        );
+        return Ok(());
+    }
     let config = create_config()?;
 
     println!();
-    if config.r#static.is_none() {
+    if config.r#static.is_none()
+        && config.port.is_none()
+        && !config.worker
+        && !config.command.contains("$PORT")
+    {
         output::info("Your app must listen on the port in the PORT environment variable.");
         output::hint(
             "If it always listens on a fixed port instead, add `port = <number>` to merkeb.toml.",
@@ -155,19 +198,6 @@ mod tests {
         assert_eq!(app_name_from("api_v2"), "api_v2");
         assert_eq!(app_name_from("--weird--"), "weird");
         assert_eq!(app_name_from("!!!"), "app");
-    }
-
-    #[test]
-    fn dotenv_parsing_handles_quotes_comments_and_export() {
-        let env = parse_dotenv(
-            "# comment\nPLAIN=value\nQUOTED=\"two words\"\nSINGLE='x'\nexport EXPORTED=1\nURL=postgres://u:p@h/db?a=b\n\nBROKEN\n",
-        );
-        assert_eq!(env["PLAIN"], "value");
-        assert_eq!(env["QUOTED"], "two words");
-        assert_eq!(env["SINGLE"], "x");
-        assert_eq!(env["EXPORTED"], "1");
-        assert_eq!(env["URL"], "postgres://u:p@h/db?a=b");
-        assert_eq!(env.len(), 5);
     }
 
     #[test]

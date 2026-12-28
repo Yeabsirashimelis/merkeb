@@ -75,8 +75,13 @@ fn site(spec: &AppSpec, port: i64, ports: &HashMap<&str, i64>) -> String {
     let mut site = format!("# {}\n{domains} {{\n", spec.name);
     for (number, mount) in spec.mounts.iter().enumerate() {
         // Both `/api` itself and everything below it.
+        let strip = if mount.strip {
+            format!("\t\turi strip_prefix {}\n", mount.path)
+        } else {
+            String::new()
+        };
         site.push_str(&format!(
-            "\t# {}\n\t@mount{number} path {} {}/*\n\thandle @mount{number} {{\n\t\treverse_proxy 127.0.0.1:{}\n\t}}\n",
+            "\t# {}\n\t@mount{number} path {} {}/*\n\thandle @mount{number} {{\n{strip}\t\treverse_proxy 127.0.0.1:{}\n\t}}\n",
             mount.app,
             mount.path,
             mount.path,
@@ -230,11 +235,30 @@ mod tests {
             path: "/api".to_string(),
             app: "api".to_string(),
             port: 4000,
+            strip: false,
         }];
         let config = render(&[web], &none());
         assert!(
             config.contains(
                 "shop.example.com {\n\t# api\n\t@mount0 path /api /api/*\n\thandle @mount0 {\n\t\treverse_proxy 127.0.0.1:4000\n\t}\n\thandle {\n\t\treverse_proxy 127.0.0.1:3000\n\t}\n}\n"
+            ),
+            "{config}"
+        );
+    }
+
+    #[test]
+    fn a_mount_can_drop_its_path_from_requests() {
+        let mut web = spec("web", 3000, &["shop.example.com"], DesiredState::Running);
+        web.mounts = vec![shared::Mount {
+            path: "/api".to_string(),
+            app: "api".to_string(),
+            port: 4000,
+            strip: true,
+        }];
+        let config = render(&[web], &none());
+        assert!(
+            config.contains(
+                "\thandle @mount0 {\n\t\turi strip_prefix /api\n\t\treverse_proxy 127.0.0.1:4000\n\t}\n"
             ),
             "{config}"
         );
@@ -248,6 +272,7 @@ mod tests {
             path: "/api".to_string(),
             app: "api".to_string(),
             port: 4000,
+            strip: false,
         }];
         // Both were deployed again and now answer on spare ports.
         let routes = HashMap::from([(web.app_id, 20_001), (api.app_id, 20_002)]);

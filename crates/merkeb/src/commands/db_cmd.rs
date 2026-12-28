@@ -93,30 +93,44 @@ async fn wait_until_ready(client: &ApiClient, name: &str) -> Result<DatabaseInfo
     }
 }
 
-/// Make sure the app has its database: create it, or connect the app to the
-/// one of that name, and wait until it can be used. Returns the database
-/// when it was created just now.
+/// Make sure the app has its database and wait until it can be used.
+/// Returns the database when it was created just now.
+///
+/// An app keeps the database it is connected to, whatever that is called.
+/// One that has none gets a new one named after it. A database of that
+/// name that exists already is somebody's data: another app's, or what an
+/// earlier app of the same name left behind. It is never taken in silence.
 pub async fn ensure_for_app(
     client: &ApiClient,
     app: &MerkebConfig,
     app_id: Uuid,
+    first_deploy: bool,
 ) -> Result<Option<DatabaseInfo>> {
-    let name = database::name_for_app(&app.name);
-    let existing: Option<DatabaseInfo> = match client.get(&format!("/databases/{name}")).await {
-        Ok(info) => Some(info),
-        Err(e) if api::is_not_found(&e) => None,
-        Err(e) => return Err(e),
+    let all: Vec<DatabaseInfo> = match client.get("/databases").await {
+        Ok(all) => all,
+        Err(e) => return Err(explain_old_server(e)),
     };
-    if let Some(info) = &existing
-        && info.status == database::READY
-        && info.apps.contains(&app.name)
-    {
+    if let Some(connected) = all.iter().find(|db| db.apps.contains(&app.name)) {
+        if connected.status != database::READY {
+            wait_until_ready(client, &connected.name).await?;
+        }
         return Ok(None);
     }
 
-    if existing.is_none() {
-        output::info(&format!("Creating the PostgreSQL database '{name}'…"));
+    let name = database::name_for_app(&app.name);
+    if let Some(existing) = all.iter().find(|db| db.name == name) {
+        let used_by = if existing.apps.is_empty() {
+            "no app uses it now: it is what an earlier app left behind".to_string()
+        } else {
+            format!("it is the database of {}", existing.apps.join(", "))
+        };
+        bail!(
+            "'{}' needs a database, and one named '{name}' exists already ({used_by}). It was not connected, because this app would then read and change that data.\n  To use it all the same, run `merkeb db connect {name}` here. To start empty, delete it with `merkeb db delete {name}`, or create another with `merkeb db create <name>` and connect that.",
+            app.name
+        );
     }
+
+    output::info(&format!("Creating the PostgreSQL database '{name}'…"));
     let _: DatabaseInfo = client
         .post(
             "/databases",
@@ -129,13 +143,13 @@ pub async fn ensure_for_app(
         .await
         .map_err(explain_old_server)?;
     let info = wait_until_ready(client, &name).await?;
-    if existing.is_some() {
-        return Ok(None);
-    }
     output::success(&format!(
-        "Database '{name}' is ready. The app finds it in {}.",
+        "Database '{name}' is ready. The app is given its address as {} (and as PGHOST, DB_HOST and the like).",
         database::URL_ENV
     ));
+    if !first_deploy {
+        output::hint("It is empty: an app that was running without one starts with no data in it.");
+    }
     Ok(Some(info))
 }
 

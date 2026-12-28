@@ -45,22 +45,42 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         runtime: detected.runtime,
         command: detected.command.unwrap_or_default(),
         r#static: detected.static_dir,
-        install: None,
+        install: detected.install,
         build: detected.build,
         release: detected.release,
         start_timeout: None,
         memory: None,
         worker: false,
-        persist: Vec::new(),
-        port: None,
+        persist: detected.persist,
+        port: detected.port,
         server: None,
         health_path: None,
         stop_timeout: None,
         id: None,
         database: detect::database(dir).map(str::to_string),
         mounts: None,
-        env: None,
+        env: (!detected.env.is_empty()).then_some(detected.env),
     })
+}
+
+/// Why the project in `dir` cannot be set up by itself, when nothing in it
+/// could be recognised.
+pub fn unrecognised(dir: &Path) -> String {
+    match detect::unsupported(dir) {
+        Some(language) => format!(
+            "This is a {language} project. merkeb installs Node.js, Bun, Deno, Python, Go and Rust on the server by itself, and {language} is not one of them.\n  It can still run the app if {language} is installed on the server: create {CONFIG_FILE} by hand with at least\n    name = \"my-app\"\n    command = \"<command that starts it, listening on $PORT>\""
+        ),
+        None => format!(
+            "Could not tell what kind of project this is (no package.json, requirements.txt, pyproject.toml, go.mod, Cargo.toml, deno.json or index.html).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
+        ),
+    }
+}
+
+/// Say what the person deploying should know about what was detected.
+pub fn explain(detected: &Detected) {
+    for note in &detected.notes {
+        output::warn(note);
+    }
 }
 
 /// Look at the project in the current directory, write `merkeb.toml` for it
@@ -69,17 +89,24 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
 pub fn create_config() -> Result<MerkebConfig> {
     let dir = std::env::current_dir()?;
     let Some(detected) = detect::detect(&dir) else {
-        bail!(
-            "Could not tell what kind of project this is (no package.json, requirements.txt, go.mod, Cargo.toml or index.html).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
-        );
+        bail!("{}", unrecognised(&dir));
     };
+    // Nothing is written for a project that could only be run on a guess.
+    if let Some(problem) = &detected.problem {
+        bail!(
+            "This is a {} project, but it cannot be deployed as it is.\n  {problem}",
+            detected.kind
+        );
+    }
 
     let kind = detected.kind.clone();
+    let notes = detected.clone();
     let config = config_from(&dir, detected)?;
     config::save_config(&config)?;
 
     output::success(&format!("Created {CONFIG_FILE} for a {kind} project"));
     describe(&config);
+    explain(&notes);
     Ok(config)
 }
 
@@ -89,6 +116,11 @@ pub fn describe(config: &MerkebConfig) {
     if let Some(runtime) = &config.runtime {
         output::hint(&format!(
             "runtime  {runtime} (installed on the server for you)"
+        ));
+    }
+    if let Some(install) = &config.install {
+        output::hint(&format!(
+            "install  {install} (skipped when dependencies did not change)"
         ));
     }
     if let Some(build) = &config.build {
@@ -101,6 +133,15 @@ pub fn describe(config: &MerkebConfig) {
         Some(dir) if dir == "." => output::hint("serves   the files in this directory"),
         Some(dir) => output::hint(&format!("serves   the files in {dir}/ after the build")),
         None => output::hint(&format!("command  {}", config.command)),
+    }
+    if let Some(port) = config.port {
+        output::hint(&format!("port     {port}"));
+    }
+    if !config.persist.is_empty() {
+        output::hint(&format!(
+            "persist  {} (kept from one deploy to the next)",
+            config.persist.join(", ")
+        ));
     }
     if config.database.is_some() {
         output::hint("database PostgreSQL (created on the server for you, backed up daily)");
@@ -120,7 +161,7 @@ pub fn init_project() -> Result<()> {
     let config = create_config()?;
 
     println!();
-    if config.r#static.is_none() {
+    if config.r#static.is_none() && config.port.is_none() && !config.worker {
         output::info("Your app must listen on the port in the PORT environment variable.");
         output::hint(
             "If it always listens on a fixed port instead, add `port = <number>` to merkeb.toml.",

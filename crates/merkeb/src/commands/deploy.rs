@@ -732,6 +732,13 @@ fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Res
             output::hint("has a merkeb.toml already, which is kept");
             continue;
         }
+        if let Some(problem) = &detected.problem {
+            bail!(
+                "{service} is a {} project, but it cannot be deployed as it is.\n  {problem}",
+                detected.kind
+            );
+        }
+        let found_out = detected.clone();
         let mut config = init::config_from(&dir, detected)?;
         config.name = init::app_name_from(&format!("{name}-{service}"));
         if let Some(found) = wiring.get(&service) {
@@ -740,6 +747,7 @@ fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Res
         }
         config::save_config_in(&dir, &config)?;
         init::describe(&config);
+        init::explain(&found_out);
     }
     for note in notes {
         output::warn(&note);

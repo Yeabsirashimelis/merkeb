@@ -55,6 +55,28 @@ pub struct Ended {
     pub text: String,
 }
 
+/// Runs a command (`systemd-run …`) and passes on what the unit it starts
+/// writes into two named pipes, given first. The pipes are held open for
+/// writing until the command ends, so that reading them neither waits for
+/// a unit that never started nor ends before the unit has.
+const RELAY: &str = r#"out="$1"; err="$2"; shift 2
+rm -f "$out" "$err"
+mkfifo -m 622 "$out" "$err" || exit 125
+exec 3<>"$out" 4<>"$err"
+cat "$out" 3>&- 4>&- &
+cat "$err" >&2 3>&- 4>&- &
+"$@" 3>&- 4>&-
+code=$?
+exec 3>&- 4>&-
+wait
+rm -f "$out" "$err"
+exit "$code""#;
+
+/// A path as one word of a shell script.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
 impl Launcher {
     /// Units when the agent may create them, children otherwise.
     pub async fn detect() -> Self {
@@ -140,13 +162,31 @@ impl Launcher {
             &Uuid::new_v4().simple().to_string()[..8]
         );
         let (script, env_file) = Self::describe(job, &unit).await?;
-        let mut cmd = Command::new("systemd-run");
-        cmd.args(["--wait", "--pipe", "--quiet", "--collect", "--unit", &unit])
+        // The step writes into two named pipes that it opens itself, and
+        // the agent reads them. Handing systemd the agent's own pipes
+        // (`systemd-run --pipe`) is refused where SELinux enforces.
+        let out = job.run_dir.join(format!("{unit}.out"));
+        let err = job.run_dir.join(format!("{unit}.err"));
+        let launcher = job.run_dir.join(format!("{unit}.run"));
+        tokio::fs::write(
+            &launcher,
+            format!(
+                "exec >{} 2>{}\nexec /bin/sh {}\n",
+                quoted(&out),
+                quoted(&err),
+                quoted(&script)
+            ),
+        )
+        .await?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", RELAY, "sh"]).arg(&out).arg(&err);
+        cmd.arg("systemd-run")
+            .args(["--wait", "--quiet", "--collect", "--unit", &unit])
             .args(["--slice", BUILDS_SLICE]);
         for property in self.properties(job, &env_file) {
             cmd.arg("-p").arg(property);
         }
-        cmd.arg("--").arg("/bin/sh").arg(&script);
+        cmd.arg("--").arg("/bin/sh").arg(&launcher);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

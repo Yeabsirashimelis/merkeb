@@ -88,19 +88,7 @@ pub async fn report(
 ) -> ApiResult<HttpResponse> {
     agents::update_info(&state.db, agent.id, &body).await?;
 
-    let mut peer = request.peer_addr().map(|address| address.ip());
-    // Behind a reverse proxy every request comes from the proxy. The
-    // last address in the header is the one the proxy itself saw.
-    if state.config.behind_proxy
-        && let Some(seen) = request
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|list| list.rsplit(',').next())
-            .and_then(|last| last.trim().parse().ok())
-    {
-        peer = Some(seen);
-    }
+    let peer = crate::address::client(&request, &state.config);
     let address = crate::address::agent_address(peer, state.config.public_host.as_deref()).await;
     // A machine that came back at another address (a new machine from a
     // snapshot, or a cloud server that was given a new one): the addresses

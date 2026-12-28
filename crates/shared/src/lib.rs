@@ -505,6 +505,22 @@ pub struct MountsRequest {
     pub mounts: Vec<MountTarget>,
 }
 
+/// One line of the record of who did what on a server.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    /// Who did it. `None` when the request never said who it was from.
+    pub user: Option<String>,
+    /// What was done, in words.
+    pub action: String,
+    /// The request as it was made.
+    pub request: String,
+    /// How the server answered: 2xx for done, anything else for refused.
+    pub status: i64,
+    pub address: Option<String>,
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SpecResponse {
     /// Opaque marker. Passing it back makes the next request wait for a change.

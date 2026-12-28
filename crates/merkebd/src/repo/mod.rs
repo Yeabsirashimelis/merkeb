@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod apps;
+pub mod audit;
 pub mod databases;
 pub mod domains;
 pub mod logs;

@@ -276,6 +276,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: UserAction,
     },
+    /// Show who did what on the server (administrators only)
+    Audit {
+        /// How many entries to show, the newest last
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: i64,
+        /// Only what this user did
+        #[arg(long)]
+        user: Option<String>,
+    },
 
     /// Show the version of this program and of the server
     Version,

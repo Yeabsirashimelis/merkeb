@@ -176,9 +176,11 @@ pub async fn list_domains(
 pub async fn add_domain(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: actix_web::HttpRequest,
     path: web::Path<Uuid>,
     body: web::Json<DomainRequest>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.domain.trim());
     let app_id = path.into_inner();
     let app = owned_app(&state, app_id, &user).await?;
 

@@ -1,4 +1,5 @@
 mod address;
+mod audit;
 mod auth;
 mod config;
 mod db;
@@ -351,6 +352,8 @@ async fn main() -> std::io::Result<()> {
             if let Err(e) = routes::databases::schedule_backups(&backup_state).await {
                 eprintln!("Scheduling database backups failed: {e}");
             }
+            // A year of who did what.
+            let _ = repo::audit::prune(&backup_state.db, chrono::Duration::days(365)).await;
         }
     });
 
@@ -365,6 +368,7 @@ async fn main() -> std::io::Result<()> {
                 actix_web::middleware::DefaultHeaders::new()
                     .add((shared::VERSION_HEADER, env!("CARGO_PKG_VERSION"))),
             )
+            .wrap(actix_web::middleware::from_fn(audit::record))
             .configure(routes::configure)
     })
     // Agents hold spec requests open; do not cut them off on shutdown for long.

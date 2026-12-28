@@ -119,8 +119,10 @@ pub async fn list(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpR
 pub async fn create(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: actix_web::HttpRequest,
     body: web::Json<CreateDatabase>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.name.trim());
     let name = body.name.trim().to_string();
     database::validate_name(&name).map_err(ApiError::bad_request)?;
 

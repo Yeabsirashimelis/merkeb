@@ -3,7 +3,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::repo::{apps, logs, releases};
 use crate::routes::servers::{self, validate_name};
 use crate::state::AppState;
-use actix_web::{HttpResponse, web};
+use actix_web::{HttpRequest, HttpResponse, web};
 use futures::StreamExt;
 use serde::Deserialize;
 use shared::{AppInfo, CreateApp, DesiredState, ReleaseConfig, RollbackRequest};
@@ -28,8 +28,10 @@ pub(crate) async fn owned_app(
 pub async fn create_app(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: HttpRequest,
     body: web::Json<CreateApp>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.name.trim());
     let name = validate_name("App", &body.name)?;
     if apps::name_taken(&state.db, user.id, &name).await? {
         return Err(ApiError::conflict(format!(

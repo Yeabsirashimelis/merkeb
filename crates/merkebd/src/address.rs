@@ -27,6 +27,23 @@ pub fn public_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     reachable.then_some(v4)
 }
 
+/// The address a request came from. What its headers claim counts only
+/// behind a reverse proxy, where every request comes from the proxy: the
+/// last address in `X-Forwarded-For` is then the one the proxy saw.
+pub fn client(request: &actix_web::HttpRequest, config: &crate::config::Config) -> Option<IpAddr> {
+    let peer = request.peer_addr().map(|address| address.ip());
+    if !config.behind_proxy {
+        return peer;
+    }
+    request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|list| list.rsplit(',').next())
+        .and_then(|last| last.trim().parse().ok())
+        .or(peer)
+}
+
 /// `ip` as an IPv6 address the internet can reach, if it is one.
 pub fn public_ipv6(ip: IpAddr) -> Option<Ipv6Addr> {
     let IpAddr::V6(v6) = ip.to_canonical() else {

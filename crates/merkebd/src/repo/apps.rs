@@ -103,6 +103,14 @@ pub async fn name_taken(db: &Db, user_id: Uuid, name: &str) -> Result<bool, Erro
 }
 
 /// The agent an app is assigned to, if the app belongs to `user_id`.
+/// The name of an app, whoever it belongs to.
+pub async fn name_of(db: &Db, app_id: Uuid) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_optional(db)
+        .await
+}
+
 pub async fn agent_of(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<Option<Uuid>, Error> {
     let row = sqlx::query("SELECT agent_id FROM apps WHERE id = $1 AND user_id = $2")
         .bind(app_id)

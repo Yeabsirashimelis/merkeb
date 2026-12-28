@@ -164,6 +164,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             OffsiteAction::Key => offsite_cmd::key().await,
             OffsiteAction::Remove => offsite_cmd::remove().await,
         },
+        Commands::Audit { lines, user } => user_cmd::audit(lines, user).await,
         Commands::User { action } => match action {
             UserAction::Add {
                 username,

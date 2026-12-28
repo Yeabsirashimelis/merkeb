@@ -218,7 +218,12 @@ impl FromRequest for AuthUser {
     fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
         let token = bearer(req);
         let state = req.app_data::<web::Data<AppState>>().cloned();
-        Box::pin(user_from(token, state))
+        let req = req.clone();
+        Box::pin(async move {
+            let user = user_from(token, state).await?;
+            crate::audit::actor(&req, &user.username);
+            Ok(user)
+        })
     }
 }
 
@@ -233,8 +238,10 @@ impl FromRequest for AdminUser {
     fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
         let token = bearer(req);
         let state = req.app_data::<web::Data<AppState>>().cloned();
+        let req = req.clone();
         Box::pin(async move {
             let user = user_from(token, state).await?;
+            crate::audit::actor(&req, &user.username);
             if user.is_admin {
                 Ok(AdminUser(user))
             } else {

@@ -59,6 +59,68 @@ pub async fn list() -> Result<()> {
     Ok(())
 }
 
+/// How a request ended, in a word.
+fn outcome(status: i64) -> String {
+    match status {
+        200..=299 => "done".to_string(),
+        401 => "refused: not logged in, or a wrong password".to_string(),
+        403 => "refused: not allowed".to_string(),
+        404 => "failed: not found".to_string(),
+        409 => "refused: it conflicts with what is there".to_string(),
+        429 => "refused: too many attempts".to_string(),
+        400..=499 => format!("refused ({status})"),
+        _ => format!("failed ({status})"),
+    }
+}
+
+/// `merkeb audit` — who did what on the server.
+pub async fn audit(lines: i64, user: Option<String>) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let mut path = format!("/audit?limit={}", lines.clamp(1, 1000));
+    if let Some(user) = &user {
+        // Usernames are letters, digits, `-` and `_`: nothing to escape.
+        path.push_str(&format!("&user={user}"));
+    }
+    let mut entries: Vec<shared::AuditEntry> = client.get(&path).await?;
+    if entries.is_empty() {
+        crate::output::info("Nothing has been recorded yet.");
+        return Ok(());
+    }
+    entries.reverse();
+    let who = entries
+        .iter()
+        .map(|entry| entry.user.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let from = entries
+        .iter()
+        .map(|entry| entry.address.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "  {:<16}  {:<who$}  {:<from$}  WHAT",
+        "WHEN (UTC)", "WHO", "FROM"
+    );
+    for entry in entries {
+        let result = outcome(entry.status);
+        println!(
+            "  {:<16}  {:<who$}  {:<from$}  {}{}",
+            entry.at.format("%Y-%m-%d %H:%M"),
+            entry.user.as_deref().unwrap_or("-"),
+            entry.address.as_deref().unwrap_or("-"),
+            entry.action,
+            if result == "done" {
+                String::new()
+            } else {
+                format!("  [{result}]")
+            }
+        );
+    }
+    Ok(())
+}
+
 /// `merkeb user password <name>` — an administrator sets a new password.
 pub async fn password(username: String, password: Option<String>) -> Result<()> {
     let client = ApiClient::from_login()?;

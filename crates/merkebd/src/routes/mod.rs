@@ -52,6 +52,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::delete().to(accounts::revoke_access),
         )
         // Servers
+        .route("/audit", web::get().to(accounts::audit))
         .route("/offsite", web::get().to(offsite::status))
         .route("/offsite", web::put().to(offsite::set))
         .route("/offsite", web::delete().to(offsite::remove))

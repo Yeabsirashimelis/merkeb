@@ -46,6 +46,8 @@ pub struct ApiClient {
     http: Client,
     base: String,
     token: Option<String>,
+    /// Sent with every request, besides the login.
+    headers: Vec<(&'static str, String)>,
 }
 
 impl ApiClient {
@@ -65,7 +67,14 @@ impl ApiClient {
                 .trim_end_matches('/')
                 .to_string(),
             token: creds.token.clone(),
+            headers: Vec::new(),
         })
+    }
+
+    /// Send a header with every request.
+    pub fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_string()));
+        self
     }
 
     pub fn server(&self) -> &str {
@@ -73,10 +82,13 @@ impl ApiClient {
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let builder = self
+        let mut builder = self
             .http
             .request(method, format!("{}{}", self.base, path))
             .timeout(Duration::from_secs(30));
+        for (name, value) in &self.headers {
+            builder = builder.header(*name, value);
+        }
         match &self.token {
             Some(token) => builder.bearer_auth(token),
             None => builder,

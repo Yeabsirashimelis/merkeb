@@ -47,6 +47,30 @@ impl Remote {
             .unwrap_or(&self.target)
     }
 
+    /// The name or address `ssh` really connects to: for an alias from
+    /// `~/.ssh/config`, the `HostName` behind it. An alias means nothing
+    /// to anything but ssh, so it cannot be the server's address.
+    pub fn address(&self) -> String {
+        let mut command = Command::new("ssh");
+        command.arg("-G");
+        if let Some(port) = self.port {
+            command.arg("-p").arg(port.to_string());
+        }
+        command.arg(&self.target);
+        let resolved = command
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .find_map(|line| line.strip_prefix("hostname ").map(|h| h.trim().to_string()))
+            })
+            .filter(|host| !host.is_empty());
+        let host = resolved.unwrap_or_else(|| self.host().to_string());
+        host.trim_matches(|c| c == '[' || c == ']').to_string()
+    }
+
     fn ssh(&self) -> Command {
         let mut command = Command::new("ssh");
         command
@@ -251,6 +275,15 @@ impl Remote {
     }
 }
 
+/// A host as it is written in a URL: an IPv6 address goes in brackets.
+pub fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 /// The text between a pair of data markers in a script's output.
 pub fn section(output: &str, name: &str) -> Option<String> {
     let start = format!("-----MERKEB-{name}-----");
@@ -263,6 +296,14 @@ pub fn section(output: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_addresses_are_bracketed_in_urls() {
+        assert_eq!(url_host("203.0.113.10"), "203.0.113.10");
+        assert_eq!(url_host("example.com"), "example.com");
+        assert_eq!(url_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(url_host("[2001:db8::1]"), "[2001:db8::1]");
+    }
 
     #[test]
     fn quoting_survives_quotes_and_spaces() {

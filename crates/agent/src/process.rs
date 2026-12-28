@@ -60,7 +60,12 @@ impl ProcessTree {
             cmd.env_remove(name);
         }
         cmd.envs(env);
+        Self::run(cmd)
+    }
 
+    /// Start an already prepared command, keeping hold of its process tree.
+    pub fn run(mut cmd: Command) -> std::io::Result<Self> {
+        cmd.kill_on_drop(true);
         let child = cmd.spawn()?;
         let pid = child.id().unwrap_or(0);
 

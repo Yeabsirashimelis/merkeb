@@ -1,18 +1,21 @@
 mod client;
 mod config;
 mod database;
+mod launch;
 mod logs;
 mod process;
 mod proxy;
 mod release;
 mod runtime;
+mod sandbox;
 mod supervisor;
 
 use crate::client::ServerClient;
 use crate::config::AgentConfig;
+use crate::launch::Launcher;
 use crate::logs::LogSink;
 use crate::release::Releases;
-use crate::supervisor::{Context, Reports, Target, run_app};
+use crate::supervisor::{Context, Reports, Routes, Target, run_app};
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use shared::{AgentReport, AppSpec};
@@ -27,7 +30,8 @@ use uuid::Uuid;
 const SPEC_WAIT_SECS: u64 = 25;
 /// Reports are re-sent this often even when nothing changed.
 const REPORT_INTERVAL: Duration = Duration::from_secs(20);
-/// Time given to apps to stop when the agent shuts down.
+/// Time given to apps to stop when the agent shuts down. Only apps that are
+/// children of the agent are stopped; apps in units of their own stay up.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 struct Supervised {
@@ -52,7 +56,6 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
-
         tokio::select! {
             _ = reports.changed() => {
                 // Let a burst of changes settle into one report.
@@ -64,8 +67,14 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
 }
 
 /// Bring the set of supervisors in line with what the server wants.
-fn reconcile(specs: Vec<AppSpec>, apps: &mut HashMap<Uuid, Supervised>, ctx: &Arc<Context>) {
+fn reconcile(
+    specs: Vec<AppSpec>,
+    apps: &mut HashMap<Uuid, Supervised>,
+    leaving: &mut HashMap<Uuid, JoinHandle<()>>,
+    ctx: &Arc<Context>,
+) {
     let wanted: HashMap<Uuid, AppSpec> = specs.into_iter().map(|s| (s.app_id, s)).collect();
+    leaving.retain(|_, task| !task.is_finished());
 
     // Apps that were deleted or moved to another server.
     let gone: Vec<Uuid> = apps
@@ -77,6 +86,7 @@ fn reconcile(specs: Vec<AppSpec>, apps: &mut HashMap<Uuid, Supervised>, ctx: &Ar
         if let Some(app) = apps.remove(&app_id) {
             println!("Removing app {app_id}");
             let _ = app.target.send(Target::Removed);
+            leaving.insert(app_id, app.task);
         }
     }
 
@@ -106,7 +116,17 @@ fn reconcile(specs: Vec<AppSpec>, apps: &mut HashMap<Uuid, Supervised>, ctx: &Ar
                     spec.name, spec.generation, spec.desired
                 );
                 let (tx, rx) = watch::channel(target);
-                let task = tokio::spawn(run_app(app_id, rx, ctx.clone()));
+                // An app that came back while it was still being removed
+                // waits for the removal: two supervisors must never work on
+                // the same files.
+                let before = leaving.remove(&app_id);
+                let ctx = ctx.clone();
+                let task = tokio::spawn(async move {
+                    if let Some(before) = before {
+                        let _ = before.await;
+                    }
+                    run_app(app_id, rx, ctx).await;
+                });
                 apps.insert(app_id, Supervised { target: tx, task });
             }
         }
@@ -130,56 +150,90 @@ async fn shutdown_signal() {
     }
 }
 
+/// Tell the apps whose addresses are affected that the proxy did not take
+/// a change, in the place they look for trouble: their own log.
+fn report_proxy_failure(logs: &LogSink, specs: &[AppSpec], failure: &str) {
+    for spec in specs.iter().filter(|spec| !spec.domains.is_empty()) {
+        logs.system(
+            spec.app_id,
+            format!(
+                "The proxy did not take the new settings, so addresses and traffic are as they were before: {failure}"
+            ),
+        );
+    }
+}
+
 async fn run(config: AgentConfig) -> Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("Failed to create {}", config.data_dir.display()))?;
 
+    let launcher = Launcher::detect().await;
+    if launcher.isolates() {
+        println!("  Apps:   each runs as its own user, in its own systemd unit");
+        launcher.stop_stale_builds().await;
+    } else {
+        println!("  Apps:   run as this user, as children of the agent");
+    }
+
     let client = ServerClient::new(&config)?;
     let (logs, log_shipper) = LogSink::start(client.clone());
+    if launcher.isolates() {
+        logs.follow_journal(config.data_dir.join("journal.cursor"));
+    }
     let reports = Arc::new(Reports::default());
-    let ctx = Arc::new(Context {
-        releases: Releases::new(config.data_dir.clone(), Some(client.clone()), logs.clone()),
-        logs,
-        reports: reports.clone(),
-        health_interval: supervisor::HEALTH_INTERVAL,
-    });
-
     let proxy = config
         .caddy_dir
         .clone()
         .map(|dir| proxy::Proxy::new(dir, config.caddy_reload.clone()));
+    let routes = Arc::new(Routes::new(proxy.is_some()));
+    let ctx = Arc::new(Context {
+        releases: Releases::new(
+            config.data_dir.clone(),
+            Some(client.clone()),
+            logs.clone(),
+            launcher,
+        ),
+        logs: logs.clone(),
+        reports: reports.clone(),
+        routes: routes.clone(),
+        health_interval: supervisor::HEALTH_INTERVAL,
+        claim_ports: true,
+    });
+
     tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
     let databases = database::Databases::new(client.clone(), &config.data_dir);
 
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();
+    let mut leaving: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
+    let mut specs: Vec<AppSpec> = Vec::new();
+    let mut moved = routes.watch();
     let mut revision: Option<u64> = None;
     let mut connected = false;
     let mut failures: u32 = 0;
-
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         let response = tokio::select! {
-            response = client.spec(revision, SPEC_WAIT_SECS) => response,
+            response = client.spec(revision, SPEC_WAIT_SECS) => Some(response),
+            // A release came up on a new port: the proxy has to follow now,
+            // not when the server next has news.
+            _ = moved.changed() => None,
             _ = &mut shutdown => break,
         };
-
         match response {
-            Ok(spec) => {
+            Some(Ok(spec)) => {
                 if !connected {
                     println!("Connected to {}", config.server);
                     connected = true;
                 }
                 failures = 0;
                 revision = Some(spec.revision);
-                if let Some(proxy) = &proxy {
-                    proxy.apply(&spec.apps).await;
-                }
+                specs = spec.apps.clone();
                 databases.apply(spec.databases);
-                reconcile(spec.apps, &mut apps, &ctx);
+                reconcile(spec.apps, &mut apps, &mut leaving, &ctx);
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 if connected || failures == 0 {
                     eprintln!("Lost contact with {}: {e:#}", config.server);
                 }
@@ -189,13 +243,22 @@ async fn run(config: AgentConfig) -> Result<()> {
                 let delay = Duration::from_secs(u64::from(failures.min(6)) * 2);
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
+                    _ = moved.changed() => {}
                     _ = &mut shutdown => break,
                 }
             }
+            None => {}
         }
+        let version = *moved.borrow_and_update();
+        if let Some(proxy) = &proxy
+            && let Some(failure) = proxy.apply(&specs, &routes.snapshot()).await
+        {
+            report_proxy_failure(&logs, &specs, &failure);
+        }
+        routes.mark_applied(version);
     }
 
-    println!("Shutting down: stopping {} app(s)", apps.len());
+    println!("Shutting down");
     for app in apps.values() {
         let _ = app.target.send(Target::Shutdown);
     }
@@ -213,6 +276,7 @@ async fn run(config: AgentConfig) -> Result<()> {
 
     // Let the apps' final output reach the server before exiting.
     drop(ctx);
+    drop(logs);
     let _ = tokio::time::timeout(Duration::from_secs(3), log_shipper).await;
     Ok(())
 }

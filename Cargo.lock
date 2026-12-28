@@ -1643,6 +1643,7 @@ name = "merkeb-agent"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dirs",
  "flate2",

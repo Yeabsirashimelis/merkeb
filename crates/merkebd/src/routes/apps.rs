@@ -195,6 +195,53 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
     {
         return Err(ApiError::bad_request(format!("`runtime`: {reason}")));
     }
+    if let Some(path) = &config.health_path
+        && !path.chars().all(|c| c.is_ascii_graphic())
+    {
+        return Err(ApiError::bad_request(
+            "`health_path` cannot contain spaces or control characters",
+        ));
+    }
+    if let Some(megabytes) = config.memory
+        && !(16..=1_048_576).contains(&megabytes)
+    {
+        return Err(ApiError::bad_request(
+            "`memory` is in megabytes and must be at least 16",
+        ));
+    }
+    if let Some(timeout) = config.start_timeout
+        && !(5..=3600).contains(&timeout)
+    {
+        return Err(ApiError::bad_request(
+            "`start_timeout` must be between 5 and 3600 seconds",
+        ));
+    }
+    if config.persist.len() > 32 {
+        return Err(ApiError::bad_request("`persist` can list at most 32 paths"));
+    }
+    for kept in &config.persist {
+        let trimmed = kept.trim().trim_end_matches('/');
+        let inside = !trimmed.is_empty()
+            && trimmed.len() <= 255
+            && !trimmed.starts_with(['/', '\\', '~'])
+            && !trimmed.contains(':')
+            && !trimmed.contains(['\n', '\0'])
+            && !trimmed
+                .split(['/', '\\'])
+                .any(|part| part == ".." || part == "." || part.is_empty());
+        if !inside {
+            return Err(ApiError::bad_request(format!(
+                "`persist`: '{kept}' must be a path inside the project, such as \"uploads\""
+            )));
+        }
+    }
+    for (key, value) in &config.env {
+        if value.contains('\0') {
+            return Err(ApiError::bad_request(format!(
+                "The value of '{key}' contains a NUL byte, which no program can receive"
+            )));
+        }
+    }
     for key in config.env.keys() {
         let valid = !key.is_empty()
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -228,6 +275,8 @@ pub async fn create_release(
         ))
     })?;
 
+    // Only a port the server chose may change from one release to the next.
+    body.flexible_port = body.port == 0;
     if body.port == 0 {
         body.port = apps::choose_port(&state.db, agent_id, app_id).await?;
     }
@@ -386,19 +435,12 @@ pub async fn get_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn config() -> ReleaseConfig {
         ReleaseConfig {
             command: "node server.js".to_string(),
-            build: None,
             port: 3000,
-            env: BTreeMap::new(),
-            health_path: None,
-            stop_timeout: None,
-            runtime: None,
-            release_command: None,
-            static_dir: None,
+            ..ReleaseConfig::default()
         }
     }
 

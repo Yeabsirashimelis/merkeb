@@ -17,7 +17,11 @@ pub struct MerkebConfig {
     /// `python@3.12, node@22`, or `system` to use what the server has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
-    /// Command run once on the server after each upload, e.g. `npm install`.
+    /// Command that installs dependencies, e.g. `npm ci`. It is skipped on
+    /// a deploy that changed none of the files it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+    /// Command run once on the server after each upload, e.g. `npm run build`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
     /// Command run after the build and before the app starts, on every
@@ -44,6 +48,19 @@ pub struct MerkebConfig {
     /// Seconds to wait for a graceful stop before killing the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout: Option<i64>,
+    /// Seconds a new release gets to start listening. 120 when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout: Option<i64>,
+    /// Most memory the app may use, in megabytes. Unlimited when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<i64>,
+    /// `true` for a background worker that listens on no port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker: bool,
+    /// Files and directories the app writes that must outlive a deploy:
+    /// `["uploads", "db.sqlite3"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persist: Vec<String>,
     /// Set by the first deploy. Ties this directory to an app on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -75,6 +92,13 @@ impl MerkebConfig {
             runtime: self.runtime.clone().filter(|r| !r.trim().is_empty()),
             release_command: self.release.clone().filter(|r| !r.trim().is_empty()),
             static_dir: self.r#static.clone().filter(|s| !s.trim().is_empty()),
+            install: self.install.clone().filter(|i| !i.trim().is_empty()),
+            persist: self.persist.clone(),
+            memory: self.memory,
+            start_timeout: self.start_timeout,
+            worker: self.worker,
+            // The server decides: it knows whether it chose the port.
+            flexible_port: false,
         }
     }
 

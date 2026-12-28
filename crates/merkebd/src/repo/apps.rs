@@ -7,7 +7,7 @@ use sqlx::{Error, Row};
 use uuid::Uuid;
 
 const APP_QUERY: &str =
-    "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health,
+    "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health, a.serving,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
             ag.name AS server_name, ag.status AS server_status,
             r.version AS release_version, r.port AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
@@ -36,6 +36,7 @@ fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
         command: row.try_get("release_command")?,
         release: row.try_get("release_version")?,
         restarts: row.try_get("restarts")?,
+        serving: row.try_get("serving")?,
         health: row.try_get("health")?,
         domains: Vec::new(),
         created_at: row.try_get("created_at")?,
@@ -249,7 +250,7 @@ pub async fn restart_if_running(db: &Db, app_id: Uuid) -> Result<u64, Error> {
 pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result<u64, Error> {
     let result = sqlx::query(
         "UPDATE apps SET status = $3, pid = $4, restarts = $5, health = $6, message = $7,
-                reported_generation = $8, updated_at = $9
+                reported_generation = $8, updated_at = $9, serving = $10
          WHERE id = $1 AND agent_id = $2 AND generation = $8",
     )
     .bind(report.app_id)
@@ -261,6 +262,7 @@ pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result
     .bind(&report.message)
     .bind(report.generation)
     .bind(Utc::now())
+    .bind(report.serving)
     .execute(db)
     .await?;
     Ok(result.rows_affected())
@@ -271,7 +273,8 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.generation, a.desired,
                 r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
-                r.health_path, r.stop_timeout, r.runtime, r.release_command, r.static_dir
+                r.health_path, r.stop_timeout, r.runtime, r.release_command, r.static_dir,
+                r.settings
          FROM apps a
          JOIN releases r ON r.id = a.current_release_id
          WHERE a.agent_id = $1 AND r.ready = 1
@@ -285,6 +288,20 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
         .iter()
         .map(|row| {
             let env: String = row.try_get("env")?;
+            let settings: String = row.try_get("settings")?;
+            let mut config = ReleaseConfig {
+                command: row.try_get("command")?,
+                build: row.try_get("build")?,
+                port: row.try_get("port")?,
+                env: serde_json::from_str(&env).unwrap_or_default(),
+                health_path: row.try_get("health_path")?,
+                stop_timeout: row.try_get("stop_timeout")?,
+                runtime: row.try_get("runtime")?,
+                release_command: row.try_get("release_command")?,
+                static_dir: row.try_get("static_dir")?,
+                ..ReleaseConfig::default()
+            };
+            config.apply_settings(serde_json::from_str(&settings).unwrap_or_default());
             Ok(AppSpec {
                 app_id: row.try_get("id")?,
                 name: row.try_get("name")?,
@@ -292,17 +309,7 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 desired: parse_column(row.try_get("desired")?)?,
                 release_id: row.try_get("release_id")?,
                 release_version: row.try_get("version")?,
-                config: ReleaseConfig {
-                    command: row.try_get("command")?,
-                    build: row.try_get("build")?,
-                    port: row.try_get("port")?,
-                    env: serde_json::from_str(&env).unwrap_or_default(),
-                    health_path: row.try_get("health_path")?,
-                    stop_timeout: row.try_get("stop_timeout")?,
-                    runtime: row.try_get("runtime")?,
-                    release_command: row.try_get("release_command")?,
-                    static_dir: row.try_get("static_dir")?,
-                },
+                config,
                 domains: Vec::new(),
                 mounts: Vec::new(),
             })
@@ -329,11 +336,7 @@ mod tests {
             build: Some("npm install".to_string()),
             port,
             env: BTreeMap::from([("KEY".to_string(), "value".to_string())]),
-            health_path: None,
-            stop_timeout: None,
-            runtime: None,
-            release_command: None,
-            static_dir: None,
+            ..ReleaseConfig::default()
         }
     }
 
@@ -363,6 +366,7 @@ mod tests {
             restarts: 0,
             health: None,
             message: None,
+            serving: None,
         }
     }
 
@@ -690,11 +694,13 @@ mod tests {
                         app_id: Uuid::new_v4(),
                         stream: "stdout".to_string(),
                         message: "ignored".to_string(),
+                        at: None,
                     },
                     LogLine {
                         app_id,
                         stream: "stdout".to_string(),
                         message: "kept".to_string(),
+                        at: None,
                     },
                 ];
                 for _ in 0..15 {

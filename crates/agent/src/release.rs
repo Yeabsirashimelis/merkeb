@@ -449,8 +449,10 @@ impl Releases {
         tokio::fs::write(&config, static_site_config(&root))
             .await
             .with_context(|| format!("Failed to write {}", config.display()))?;
+        let caddy = self.runtimes.file_server(spec.app_id).await?;
         Ok(format!(
-            "caddy run --adapter caddyfile --config {STATIC_CONFIG}"
+            "'{}' run --adapter caddyfile --config {STATIC_CONFIG}",
+            caddy.display()
         ))
     }
 
@@ -901,9 +903,11 @@ fn prune(app_dir: &Path, keep: &[Uuid], units: &[String]) {
 /// Without one it is taken for a single-page app, whose own router handles
 /// every path, so unknown paths get `index.html`.
 fn static_site_config(root: &Path) -> String {
-    // Files that travel with a project but are not the site. `.well-known`
-    // is part of the site and stays reachable.
-    const FILES: &str = "\tfile_server {\n\t\thide .git .gitignore .env .env.* .merkeb-* .htaccess .DS_Store merkeb.toml\n\t}\n";
+    // Files that travel with a project but are not the site: a site
+    // served straight from the project folder would hand out its keys,
+    // its database dumps and its source. `.well-known` is part of the
+    // site and stays reachable.
+    const FILES: &str = "\tfile_server {\n\t\thide .git .gitignore .gitattributes .github .env .env.* .merkeb-* .htaccess .htpasswd .DS_Store .npmrc .netrc .ssh .aws .venv .vscode .idea merkeb.toml node_modules *.pem *.key *.p12 *.pfx *.jks *.keystore id_rsa id_dsa id_ecdsa id_ed25519 *.sql *.sqlite *.sqlite3 *.db *.dump *.bak *.log Dockerfile docker-compose.yml docker-compose.yaml\n\t}\n";
     let pages = if root.join("404.html").is_file() {
         format!(
             "\ttry_files {{path}} {{path}}.html {{path}}/index.html\n{FILES}\thandle_errors {{\n\t\t@missing expression {{err.status_code}} == 404\n\t\trewrite @missing /404.html\n\t{}\t}}\n",
@@ -913,7 +917,7 @@ fn static_site_config(root: &Path) -> String {
         format!("\ttry_files {{path}} {{path}}.html {{path}}/index.html /index.html\n{FILES}")
     };
     format!(
-        "{{\n\tadmin off\n\tauto_https off\n}}\n\n:{{$PORT}} {{\n\troot * \"{}\"\n\tencode zstd gzip\n{pages}}}\n",
+        "{{\n\tadmin off\n\tauto_https off\n\tlog {{\n\t\tlevel WARN\n\t}}\n}}\n\n:{{$PORT}} {{\n\troot * \"{}\"\n\tencode zstd gzip\n{pages}}}\n",
         root.display()
     )
 }
@@ -999,6 +1003,12 @@ mod tests {
         assert!(single_page.contains(":{$PORT} {"), "{single_page}");
         assert!(single_page.contains("{path}/index.html /index.html\n"));
         assert!(single_page.contains("hide .git "));
+        // Keys and dumps lying in a project folder are not handed out.
+        for kept in [" *.pem ", " *.sql ", " id_rsa ", " .env ", " node_modules "] {
+            assert!(single_page.contains(kept), "{kept}");
+        }
+        // Only what matters reaches the app's log.
+        assert!(single_page.contains("level WARN"));
         // `.well-known` must stay reachable: nothing hides every dotfile.
         assert!(!single_page.contains("hide .* "));
         assert!(!single_page.contains("handle_errors"));

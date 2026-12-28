@@ -7,7 +7,7 @@
 
 use crate::logs::LogSink;
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use shared::runtime::{self, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,65 @@ const MISE_BUILDS: &[(&str, &str, &str, &str)] = &[
         "e544066519ccc25a8dfd69e6a1904311c646620231e75815f23fca32009604b4",
     ),
 ];
+
+/// The Caddy release that serves static sites on a server that has no
+/// Caddy of its own, and the SHA-512 of each build, as published with it.
+const CADDY_VERSION: &str = "2.11.9";
+const CADDY_BUILDS: &[(&str, &str, &str, &str)] = &[
+    (
+        "linux",
+        "x86_64",
+        "linux_amd64",
+        "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75",
+    ),
+    (
+        "linux",
+        "aarch64",
+        "linux_arm64",
+        "9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0",
+    ),
+    (
+        "macos",
+        "x86_64",
+        "mac_amd64",
+        "c36155058098d916a2f3049be3ade6ccb0a1cb0cf3cb50ee8806ea67d5249e567cf053024a5a4d2d50df5ec338c84c52aae1dfb147dfc62cabe1574a36d39282",
+    ),
+    (
+        "macos",
+        "aarch64",
+        "mac_arm64",
+        "166a8fdd183dc597ebe3a12d71e2e8eb313ab673ae8d3e286cb92bb0078d04233c23347543f7d7e8285b44136416e6718b0d106afe973de8ede4d81b6809c6bb",
+    ),
+];
+
+fn caddy_build(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    CADDY_BUILDS
+        .iter()
+        .find(|(o, a, _, _)| *o == os && *a == arch)
+        .map(|(_, _, name, sum)| (*name, *sum))
+}
+
+/// A program of this name in one of the folders of `path`.
+fn on_path(name: &str, path: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Take the program `name` out of a gzipped tar archive.
+fn program_in(archive: &[u8], name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.as_ref() == Path::new(name) {
+            let mut program = Vec::new();
+            entry.read_to_end(&mut program)?;
+            return Ok(program);
+        }
+    }
+    bail!("the archive holds no `{name}`")
+}
 
 /// The mise build for this machine: its name in the release and its checksum.
 fn mise_build(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
@@ -256,6 +315,74 @@ impl Runtimes {
 
     fn mise_path(&self) -> PathBuf {
         self.root.join("bin").join("mise")
+    }
+
+    /// The Caddy that serves static sites: the server's own when it has
+    /// one, or else one the agent downloads once and checks against the
+    /// checksum built into it. A server set up without the proxy, or one
+    /// where another web server holds the ports, has none of its own.
+    pub async fn file_server(&self, app_id: Uuid) -> Result<PathBuf> {
+        let search = std::env::var("PATH").unwrap_or_default()
+            + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin";
+        if let Some(found) = on_path("caddy", &search) {
+            return Ok(found);
+        }
+        let gate = self.gate("caddy").await;
+        let _fetching = gate.lock().await;
+        let path = self.root.join("bin").join("caddy");
+        let marker = self.root.join("bin").join("caddy.version");
+        if path.exists()
+            && tokio::fs::read_to_string(&marker)
+                .await
+                .is_ok_and(|v| v.trim() == CADDY_VERSION)
+        {
+            return Ok(path);
+        }
+        let Some((build, checksum)) = caddy_build(std::env::consts::OS, std::env::consts::ARCH)
+        else {
+            bail!(
+                "a static site is served by Caddy, which is not installed on this server and cannot be installed automatically on this system. Install it (https://caddyserver.com/docs/install) and deploy again"
+            );
+        };
+        self.logs.system(
+            app_id,
+            "Installing the file server for static sites (Caddy), which this server does not have",
+        );
+        let url = format!(
+            "https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_{build}.tar.gz"
+        );
+        let bytes = reqwest::get(&url)
+            .await
+            .and_then(|response| response.error_for_status())
+            .with_context(|| format!("could not download the file server from {url}"))?
+            .bytes()
+            .await
+            .with_context(|| format!("the download of {url} was cut short"))?;
+        let found: String = Sha512::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if found != checksum {
+            bail!(
+                "the file server downloaded from {url} does not match its checksum (expected {checksum}, got {found})"
+            );
+        }
+        let program = tokio::task::spawn_blocking(move || program_in(&bytes, "caddy"))
+            .await
+            .context("unpack task failed")?
+            .with_context(|| format!("could not unpack {url}"))?;
+
+        tokio::fs::create_dir_all(self.root.join("bin")).await?;
+        let partial = self.root.join("bin").join("caddy.partial");
+        tokio::fs::write(&partial, &program).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).await?;
+        }
+        tokio::fs::rename(&partial, &path).await?;
+        tokio::fs::write(&marker, CADDY_VERSION).await?;
+        Ok(path)
     }
 
     /// Download mise once and check it against the checksum built into the agent.
@@ -470,6 +597,44 @@ mod tests {
                 "/var/lib/merkeb/agent/runtimes/data/installs/python/3.12.16",
             ]
         );
+    }
+
+    #[test]
+    fn the_file_server_is_found_or_fetched_by_its_checksum() {
+        assert_eq!(caddy_build("linux", "x86_64").unwrap().0, "linux_amd64");
+        assert_eq!(caddy_build("linux", "aarch64").unwrap().0, "linux_arm64");
+        assert!(caddy_build("windows", "x86_64").is_none());
+        for (_, _, _, sum) in CADDY_BUILDS {
+            assert_eq!(sum.len(), 128);
+        }
+
+        let dir = std::env::temp_dir().join(format!("merkeb-path-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin").join("caddy"), "x").unwrap();
+        let path = std::env::join_paths([dir.join("empty"), dir.join("bin")]).unwrap();
+        assert_eq!(
+            on_path("caddy", path.to_str().unwrap()),
+            Some(dir.join("bin").join("caddy"))
+        );
+        assert_eq!(on_path("caddy", dir.join("empty").to_str().unwrap()), None);
+
+        // The program is taken out of the archive it is published in.
+        let mut packed = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut packed, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (name, content) in [("LICENSE", &b"words"[..]), ("caddy", &b"program"[..])] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                tar.append_data(&mut header, name, content).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(program_in(&packed, "caddy").unwrap(), b"program");
+        assert!(program_in(&packed, "mise").is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

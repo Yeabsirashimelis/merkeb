@@ -660,17 +660,22 @@ fn copy_over(from: &Path, to: &Path) -> bool {
     #[cfg(unix)]
     {
         // `cp -a` keeps links, modes and times. A copy-on-write filesystem
-        // makes it instant; elsewhere it is a plain copy.
-        let copied = std::process::Command::new("cp")
-            .args(["-a", "--reflink=auto"])
-            .arg(from)
-            .arg(to)
-            .status()
-            .is_ok_and(|status| status.success());
-        if !copied {
+        // makes it instant, and how that is asked for depends on whose `cp`
+        // this is: GNU's, macOS's, or one that knows neither way.
+        for flags in [&["-a", "--reflink=auto"][..], &["-a", "-c"], &["-a"]] {
+            let copied = std::process::Command::new("cp")
+                .args(flags)
+                .arg(from)
+                .arg(to)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if copied {
+                return true;
+            }
             let _ = fs::remove_dir_all(to);
         }
-        copied
+        false
     }
     #[cfg(not(unix))]
     {

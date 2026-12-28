@@ -32,6 +32,8 @@ pub struct DeployOptions {
     /// Create the app here although merkeb.toml names one this login
     /// cannot see.
     pub new_app: bool,
+    /// Make a new release even when nothing changed since the last one.
+    pub force: bool,
 }
 
 /// Things made up once and used by every service of a project in one run:
@@ -39,6 +41,9 @@ pub struct DeployOptions {
 #[derive(Default)]
 struct Shared {
     generated: BTreeMap<String, String>,
+    /// Apps that were given something only a new start brings to them:
+    /// secrets, a database.
+    restart: BTreeSet<Uuid>,
 }
 
 /// Create the app on the server the first time this project is deployed.
@@ -386,6 +391,9 @@ async fn import_dotenv(
             Err(e) => output::warn(&format!("{name} was not stored: {e:#}")),
         }
     }
+    if stored > 0 {
+        shared.restart.insert(app_id);
+    }
     output::success(&format!(
         "Stored {stored} variable(s) as secrets. Change them with `merkeb secret set`."
     ));
@@ -561,8 +569,12 @@ async fn prepare(
         options.new_app,
     )
     .await?;
-    if config.database.is_some() {
-        db_cmd::ensure_for_app(client, &config, app_id, created).await?;
+    if config.database.is_some()
+        && db_cmd::ensure_for_app(client, &config, app_id, created)
+            .await?
+            .is_some()
+    {
+        shared.restart.insert(app_id);
     }
     import_dotenv(client, &config, app_id, options.import_env, created, shared).await?;
     Ok((config, app_id))
@@ -620,6 +632,14 @@ async fn sibling_apps(
     Ok(apps)
 }
 
+/// What a release is made from, in one value: its files and its settings.
+fn fingerprint(archive: &[u8], config: &shared::ReleaseConfig) -> String {
+    let mut all = serde_json::to_vec(config).unwrap_or_default();
+    all.push(0);
+    all.extend_from_slice(archive);
+    crate::releases::sha256_hex(&all)
+}
+
 /// Step two of a deploy, in the app's directory: upload the project as a new
 /// release and wait for it to run.
 async fn release(
@@ -627,6 +647,7 @@ async fn release(
     config: &MerkebConfig,
     app_id: Uuid,
     no_wait: bool,
+    force: bool,
 ) -> Result<Option<AppInfo>> {
     let siblings = sibling_apps(client, config).await?;
 
@@ -679,6 +700,28 @@ async fn release(
         .await
         .context("packing failed")??;
     let size_kb = archive.bytes.len() / 1024;
+
+    // The same files with the same settings as the release that is
+    // running: there is nothing to deploy.
+    let source = fingerprint(&archive.bytes, &release_config);
+    if !force {
+        let now: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
+        if now.source.as_deref() == Some(source.as_str())
+            && now.desired == shared::DesiredState::Running
+            && now.status == shared::AppStatus::RUNNING
+        {
+            output::success(&format!(
+                "{} has not changed: release v{} keeps running",
+                config.name,
+                now.release.unwrap_or_default()
+            ));
+            if let Some(url) = public_url(&now) {
+                output::hint(&url);
+            }
+            return Ok(Some(now));
+        }
+    }
+    release_config.source = Some(source);
 
     let release: serde_json::Value = client
         .post(&format!("/apps/{app_id}/releases"), &release_config)
@@ -828,7 +871,8 @@ async fn deploy_services(
         println!();
         output::info(&format!("Deploying {service}…"));
         std::env::set_current_dir(project.dir(root, service))?;
-        if let Some(app) = release(client, config, *app_id, options.no_wait).await? {
+        let force = options.force || shared.restart.contains(app_id);
+        if let Some(app) = release(client, config, *app_id, options.no_wait, force).await? {
             running.push((service.clone(), app));
         }
     }
@@ -867,8 +911,10 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
         return deploy_services(&client, &root, project, options).await;
     }
 
-    let (config, app_id) = prepare(&client, &options, &mut Shared::default()).await?;
-    release(&client, &config, app_id, options.no_wait).await?;
+    let mut shared = Shared::default();
+    let (config, app_id) = prepare(&client, &options, &mut shared).await?;
+    let force = options.force || shared.restart.contains(&app_id);
+    release(&client, &config, app_id, options.no_wait, force).await?;
     Ok(())
 }
 
@@ -945,6 +991,19 @@ mod tests {
             ]
         );
         assert_eq!(offer.files, [".env", "../.env"]);
+    }
+
+    #[test]
+    fn a_release_is_the_same_only_with_the_same_files_and_settings() {
+        let config = config::parse_config("name = \"api\"\ncommand = \"node x\"\n")
+            .unwrap()
+            .release_config();
+        let same = fingerprint(b"files", &config);
+        assert_eq!(same, fingerprint(b"files", &config));
+        assert_ne!(same, fingerprint(b"other files", &config));
+        let mut changed = config.clone();
+        changed.env.insert("A".to_string(), "b".to_string());
+        assert_ne!(same, fingerprint(b"files", &changed));
     }
 
     #[test]

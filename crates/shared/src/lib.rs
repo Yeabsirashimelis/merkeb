@@ -283,6 +283,9 @@ pub struct AppInfo {
     /// Version of the release that is answering requests right now.
     #[serde(default)]
     pub serving: Option<i64>,
+    /// The fingerprint of what the current release was made from.
+    #[serde(default)]
+    pub source: Option<String>,
     pub domains: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -304,6 +307,8 @@ pub struct ReleaseSettings {
     pub worker: bool,
     #[serde(default)]
     pub flexible_port: bool,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl ReleaseConfig {
@@ -315,6 +320,7 @@ impl ReleaseConfig {
             start_timeout: self.start_timeout,
             worker: self.worker,
             flexible_port: self.flexible_port,
+            source: self.source.clone(),
         }
     }
 
@@ -325,6 +331,7 @@ impl ReleaseConfig {
         self.start_timeout = settings.start_timeout;
         self.worker = settings.worker;
         self.flexible_port = settings.flexible_port;
+        self.source = settings.source;
     }
 }
 
@@ -376,6 +383,11 @@ pub struct ReleaseConfig {
     /// another one beside the old release and switch traffic over.
     #[serde(default)]
     pub flexible_port: bool,
+    /// A fingerprint of what the release was made from: its files and its
+    /// settings as the CLI sent them. A deploy that would make the same
+    /// release again can tell, and leave the app alone.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

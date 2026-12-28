@@ -139,6 +139,9 @@ pub enum Commands {
         /// Create the app here although merkeb.toml names one on another server or account
         #[arg(long)]
         new: bool,
+        /// Deploy again even when nothing changed since the last release
+        #[arg(long)]
+        force: bool,
     },
     /// Show the app's status
     Status,

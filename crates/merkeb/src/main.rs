@@ -47,6 +47,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             import_env,
             no_import_env,
             new,
+            force,
         } => {
             let import_env = match (import_env, no_import_env) {
                 (true, _) => Some(true),
@@ -60,6 +61,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 no_database,
                 import_env,
                 new_app: new,
+                force,
             })
             .await
         }

@@ -140,6 +140,8 @@ impl MerkebConfig {
             worker: self.worker,
             // The server decides: it knows whether it chose the port.
             flexible_port: false,
+            // Worked out when the files are packed.
+            source: None,
         }
     }
 

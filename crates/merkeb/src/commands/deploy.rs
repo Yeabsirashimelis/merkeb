@@ -532,42 +532,62 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
-/// Open the app's address the way its visitors will, and say what is in
-/// the way when it does not open. The app itself is running either way.
+/// Open each of the app's addresses the way its visitors will, and say
+/// what is in the way when one does not open. The app itself is running
+/// either way.
 async fn check_address(client: &ApiClient, app: &AppInfo) {
-    let Some(url) = public_url(app) else { return };
-    match crate::reach::address(&url).await {
-        crate::reach::Address::Works => {}
-        crate::reach::Address::Unreachable => {
-            let host = url.trim_start_matches("https://");
-            output::warn(&format!(
-                "{url} does not open from this computer: nothing answers on port 443 of the server."
-            ));
-            output::hint(&format!(
-                "Allow incoming TCP 80 and 443 in your hosting provider's firewall (security group, network security group, security list). If {host} is your own domain, check that it points at the server."
-            ));
-        }
-        crate::reach::Address::NoCertificate => {
-            // The agent writes the reason into the app's log once it knows.
-            let reason = client
-                .get::<Vec<LogEntry>>(&format!("/apps/{}/logs?limit=200", app.id))
-                .await
-                .ok()
-                .and_then(|logs| {
-                    logs.into_iter()
-                        .rev()
-                        .find(|line| line.message.contains("has no certificate yet"))
-                        .map(|line| line.message)
+    let urls: Vec<String> = app
+        .domains
+        .iter()
+        .map(|domain| format!("https://{domain}"))
+        .collect();
+    // All at once: each may wait a while for its certificate.
+    let asked: Vec<_> = urls
+        .iter()
+        .map(|url| {
+            let url = url.clone();
+            tokio::spawn(async move { crate::reach::address(&url).await })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for answer in asked {
+        answers.push(answer.await.unwrap_or(crate::reach::Address::Works));
+    }
+    let mut logs: Option<Vec<LogEntry>> = None;
+    for (url, answer) in urls.iter().zip(answers) {
+        match answer {
+            crate::reach::Address::Works => {}
+            crate::reach::Address::Unreachable => {
+                output::warn(&format!(
+                    "{url} does not open from this computer: nothing answers there on port 443."
+                ));
+                output::hint(
+                    "If it is a domain of your own, check that its DNS record points at the server. Otherwise allow incoming TCP 80 and 443 in your hosting provider's firewall (security group, network security group, security list).",
+                );
+            }
+            crate::reach::Address::NoCertificate => {
+                // The agent writes the reason into the app's log once it
+                // knows.
+                if logs.is_none() {
+                    logs = client
+                        .get::<Vec<LogEntry>>(&format!("/apps/{}/logs?limit=300", app.id))
+                        .await
+                        .ok();
+                }
+                let reason = logs.iter().flatten().rev().find(|line| {
+                    line.message
+                        .starts_with(&format!("{url} has no certificate yet"))
                 });
-            match reason {
-                Some(reason) => output::warn(&reason),
-                None => {
-                    output::warn(&format!(
-                        "{url} has no certificate yet, so browsers will refuse it for now."
-                    ));
-                    output::hint(
-                        "The server asks for one as soon as the address exists, which mostly takes under a minute. If it stays this way, `merkeb logs` says why within a few minutes.",
-                    );
+                match reason {
+                    Some(reason) => output::warn(&reason.message),
+                    None => {
+                        output::warn(&format!(
+                            "{url} has no certificate yet, so browsers will refuse it for now."
+                        ));
+                        output::hint(
+                            "The server asks for one as soon as the address exists, which mostly takes under a minute. If it stays this way, `merkeb logs` says why within a few minutes.",
+                        );
+                    }
                 }
             }
         }

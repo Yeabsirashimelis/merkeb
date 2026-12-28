@@ -55,45 +55,63 @@ fn zone(domain: &str) -> String {
 }
 
 /// What an error from a certificate authority means for the person
-/// waiting for the address.
-fn explain(error: &str, domain: &str) -> String {
+/// waiting for the address, when it is one of the usual ones.
+fn known(error: &str, domain: &str) -> Option<String> {
     let lower = error.to_lowercase();
     if lower.contains("ratelimited") || lower.contains("too many certificates") {
         let zone = zone(domain);
-        format!(
+        Some(format!(
             "Let's Encrypt has given out every certificate it allows in a week for names ending in {zone}, a number all users of {zone} share. Caddy keeps asking, and the address works once one is granted. A domain of your own has no such limit (`merkeb domain add`), and `merkeb server upgrade --email <your address>` lets a second certificate authority step in."
-        )
+        ))
     } else if lower.contains("error:connection")
         || lower.contains("timeout during connect")
         || lower.contains("connection refused")
         || lower.contains("firewall")
     {
-        "the certificate authority could not reach this server on ports 80 and 443. Open both (TCP) in the firewall of your hosting provider.".to_string()
+        Some("the certificate authority could not reach this server on ports 80 and 443. Open both (TCP) in the firewall of your hosting provider.".to_string())
     } else if lower.contains("error:dns")
         || lower.contains("nxdomain")
         || lower.contains("no valid a records")
         || lower.contains("no valid ip addresses")
     {
-        format!(
+        Some(format!(
             "{domain} does not point at this server yet. Check its DNS record; a new one can take a while to be seen everywhere."
-        )
+        ))
     } else {
-        let short: String = error.chars().take(300).collect();
-        format!("Caddy reports: {short}")
+        None
     }
+}
+
+/// Whether an error is the second authority saying it wants an email
+/// address, which is not why the first one refused.
+fn wants_email(error: &str) -> bool {
+    error.contains("EAB credentials") || error.contains("zerossl")
 }
 
 /// Why Caddy has no certificate for `domain`, from what it logged.
 pub fn reason(journal: &str, domain: &str) -> Option<String> {
-    let line = journal
+    // Newest first. Caddy asks several authorities, so the last line is
+    // not always the one that says what is wrong.
+    let errors: Vec<String> = journal
         .lines()
         .rev()
-        .find(|line| line.contains(domain) && line.contains("\"level\":\"error\""))?;
-    let error = serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|entry| entry.get("error")?.as_str().map(str::to_string))
-        .unwrap_or_else(|| line.to_string());
-    Some(explain(&error, domain))
+        .filter(|line| line.contains(domain) && line.contains("\"level\":\"error\""))
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|entry| entry.get("error")?.as_str().map(str::to_string))
+                .unwrap_or_else(|| line.to_string())
+        })
+        .collect();
+    if let Some(explained) = errors.iter().find_map(|error| known(error, domain)) {
+        return Some(explained);
+    }
+    let first = errors
+        .iter()
+        .find(|error| !wants_email(error))
+        .or(errors.first())?;
+    let short: String = first.chars().take(300).collect();
+    Some(format!("Caddy reports: {short}"))
 }
 
 async fn caddy_journal() -> String {
@@ -234,6 +252,28 @@ mod tests {
                 .contains("ports 80 and 443")
         );
         assert_eq!(reason(journal, "other.example.com"), None);
+
+        // A second authority that only wants an email address is not the
+        // reason, when the first one gave one.
+        let two = concat!(
+            r#"{"level":"error","identifier":"a.1.2.3.4.sslip.io","issuer":"acme-v02.api.letsencrypt.org-directory","error":"HTTP 429 urn:ietf:params:acme:error:rateLimited - too many certificates"}"#,
+            "\n",
+            r#"{"level":"error","identifier":"a.1.2.3.4.sslip.io","issuer":"acme.zerossl.com-v2-DV90","error":"account pre-registration callback: failed getting EAB credentials: HTTP 422"}"#,
+            "\n",
+            r#"{"level":"error","identifier":"b.1.2.3.4.sslip.io","issuer":"acme-v02.api.letsencrypt.org-directory","error":"no solvers available for remaining challenges"}"#,
+            "\n",
+            r#"{"level":"error","identifier":"b.1.2.3.4.sslip.io","issuer":"acme.zerossl.com-v2-DV90","error":"account pre-registration callback: failed getting EAB credentials: HTTP 422"}"#,
+            "\n",
+        );
+        assert!(
+            reason(two, "a.1.2.3.4.sslip.io")
+                .unwrap()
+                .contains("in a week")
+        );
+        assert_eq!(
+            reason(two, "b.1.2.3.4.sslip.io").unwrap(),
+            "Caddy reports: no solvers available for remaining challenges"
+        );
         assert_eq!(zone("a.b.example.com"), "example.com");
     }
 

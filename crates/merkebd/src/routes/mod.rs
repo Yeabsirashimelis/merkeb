@@ -155,6 +155,14 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/agent/restores/{id}",
             web::post().to(databases::agent_restore_done),
         )
+        .route(
+            "/agent/restores/{id}/begin",
+            web::post().to(databases::agent_restore_begin),
+        )
+        .route(
+            "/databases/{name}/restores",
+            web::delete().to(databases::cancel_restore),
+        )
         .route("/agent/spec", web::get().to(agent_api::spec))
         .route("/agent/report", web::post().to(agent_api::report))
         .route("/agent/logs", web::post().to(agent_api::push_logs))

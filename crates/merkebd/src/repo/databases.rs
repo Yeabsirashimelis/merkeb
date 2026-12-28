@@ -508,6 +508,34 @@ pub async fn finish_restore(
     Ok(result.rows_affected() > 0)
 }
 
+/// Let the agent take the step of a restore that cannot be taken back.
+/// `false` when the restore is no longer wanted: cancelled, or ended.
+pub async fn commit_restore(db: &Db, id: Uuid) -> Result<bool, Error> {
+    let result = sqlx::query("UPDATE restores SET committed = 1 WHERE id = $1 AND status = $2")
+        .bind(id)
+        .bind(database::PENDING)
+        .execute(db)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Cancel the restore of a database that is waiting, if the agent has not
+/// been told to go ahead. Returns the backup made for it, to be removed.
+pub async fn cancel_restore(db: &Db, database_id: Uuid) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar(
+        "UPDATE restores SET status = $2, message = $3, finished_at = $4
+         WHERE database_id = $1 AND status = $5 AND committed = 0
+         RETURNING safety_backup_id",
+    )
+    .bind(database_id)
+    .bind(database::FAILED)
+    .bind("Cancelled before anything was changed.")
+    .bind(Utc::now())
+    .bind(database::PENDING)
+    .fetch_optional(db)
+    .await
+}
+
 /// The database a restore belongs to and the backup that holds what the
 /// database had before it.
 pub async fn restore_safety(db: &Db, restore_id: Uuid) -> Result<Option<(Uuid, Uuid)>, Error> {
@@ -705,6 +733,41 @@ mod tests {
             .await
             .unwrap();
         assert!(pending_restores(&db, id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restore_can_be_cancelled_until_the_agent_is_told_to_go_ahead() {
+        let db = connect_in_memory().await;
+        let (_, _, id) = setup(&db).await;
+        let backup = add_backup(&db, id, database::MANUAL, database::READY, 1)
+            .await
+            .unwrap();
+
+        // Cancelled while it waits: the agent is then refused.
+        let safety = add_backup(&db, id, database::BEFORE_RESTORE, database::PENDING, 0)
+            .await
+            .unwrap();
+        let first = add_restore(&db, id, backup, safety).await.unwrap();
+        assert_eq!(cancel_restore(&db, id).await.unwrap(), Some(safety));
+        assert!(!commit_restore(&db, first).await.unwrap());
+        assert!(!restore_pending(&db, id).await.unwrap());
+        assert_eq!(cancel_restore(&db, id).await.unwrap(), None);
+
+        // Told to go ahead: it can no longer be cancelled, and asking the
+        // server again (after an agent restart) gets the same answer.
+        let safety = add_backup(&db, id, database::BEFORE_RESTORE, database::PENDING, 0)
+            .await
+            .unwrap();
+        let second = add_restore(&db, id, backup, safety).await.unwrap();
+        assert!(commit_restore(&db, second).await.unwrap());
+        assert!(commit_restore(&db, second).await.unwrap());
+        assert_eq!(cancel_restore(&db, id).await.unwrap(), None);
+        assert!(restore_pending(&db, id).await.unwrap());
+        assert!(
+            finish_restore(&db, second, database::READY, None)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

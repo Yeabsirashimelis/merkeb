@@ -678,6 +678,49 @@ pub async fn agent_download_backup(
     send_file(&state.backup_path(database_id, id)).await
 }
 
+/// `DELETE /databases/{name}/restores` — cancel the restore that is waiting.
+pub async fn cancel_restore(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> ApiResult<HttpResponse> {
+    let stored = owned(&state, &user, &path.into_inner()).await?;
+    if !databases::restore_pending(&state.db, stored.id).await? {
+        return Err(ApiError::not_found(format!(
+            "No restore of '{}' is waiting or under way",
+            stored.name
+        )));
+    }
+    let Some(safety) = databases::cancel_restore(&state.db, stored.id).await? else {
+        return Err(ApiError::conflict(format!(
+            "The restore of '{}' is past the point where it can be stopped: the new contents are being put in place. It will finish in a moment; what the database held before is kept as a backup.",
+            stored.name
+        )));
+    };
+    // The copy made for it is a copy of what is still there.
+    databases::delete_backup(&state.db, safety).await?;
+    let _ = tokio::fs::remove_file(state.backup_path(stored.id, safety)).await;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "cancelled": stored.name })))
+}
+
+/// `POST /agent/restores/{id}/begin` — the agent has everything ready and
+/// asks before it switches the database over. Refused once cancelled.
+pub async fn agent_restore_begin(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let id = path.into_inner();
+    if !databases::restore_for_agent(&state.db, agent.id, id).await? {
+        return Err(ApiError::not_found("Restore not found"));
+    }
+    if !databases::commit_restore(&state.db, id).await? {
+        return Err(ApiError::conflict("The restore was cancelled"));
+    }
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
+}
+
 /// `POST /agent/restores/{id}` — how a restore ended.
 pub async fn agent_restore_done(
     state: web::Data<AppState>,

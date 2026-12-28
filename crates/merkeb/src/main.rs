@@ -96,8 +96,15 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 name,
                 backup,
                 file,
+                cancel,
                 yes,
-            } => db_cmd::restore(name, backup, file, yes).await,
+            } => {
+                if cancel {
+                    db_cmd::cancel_restore(name).await
+                } else {
+                    db_cmd::restore(name, backup, file, yes).await
+                }
+            }
             DbAction::Delete { name, yes } => db_cmd::delete(name, yes).await,
         },
         Commands::Domain { action } => match action {

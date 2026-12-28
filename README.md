@@ -630,7 +630,8 @@ in `journalctl -u <service>`. Users: `merkeb`, and one `mkb-…` per app.
 
 Besides its own files, the setup:
 
-- installs Caddy, and adds a few lines at the top of `/etc/caddy/Caddyfile`
+- installs Caddy (on RHEL-type systems from the repository Caddy's makers
+  keep for them, which it adds), and adds a few lines at the top of `/etc/caddy/Caddyfile`
   (marked as merkeb's) that make Caddy take commands on a socket only root
   can open and load the sites of your apps. What the file held is kept;
 - installs a compiler, make and git, which many packages need to build;
@@ -696,8 +697,8 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 
 - The one-command installer supports Linux servers with systemd, on x86_64
   and ARM64. Every change is tested from setup to uninstall on Ubuntu
-  (both processors), Debian, Fedora and Arch. It is not tested on a system
-  with SELinux enforcing.
+  (both processors), Debian, Fedora, Arch, and AlmaLinux 9 and 10 with
+  SELinux enforcing, which stand for RHEL and Rocky Linux too.
 - On Windows and macOS the agent runs when started by hand, for
   development: apps run as the user who started it, without a user or unit
   of their own, without the proxy setup, and `persist` needs a Unix system.
@@ -723,8 +724,9 @@ cargo test --workspace     # the end-to-end test needs Node.js
 Linux machine over SSH, from `merkeb setup` to `merkeb server uninstall`.
 It installs and removes software there, so point it only at a machine made
 for it. `scripts/system-test-container.sh debian` (or `fedora`, `arch`)
-runs it against that distribution booted in a container. CI runs all of
-them.
+runs it against that distribution booted in a container, and
+`scripts/system-test-vm.sh <cloud image>` against a virtual machine, which
+is what a system with SELinux takes. CI runs all of them.
 
 The binaries are `target/release/merkeb`, `merkebd` and `merkeb-agent`.
 

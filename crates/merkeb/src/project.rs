@@ -278,6 +278,41 @@ fn references(dir: &Path) -> Vec<Reference> {
     found
 }
 
+/// The text of every source file of the app in `dir`, to look names up in.
+pub fn source_text(dir: &Path) -> String {
+    let walker = WalkBuilder::new(dir)
+        .git_ignore(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !SKIPPED.contains(&name.as_ref()) && name != ".next"
+        })
+        .build();
+    let mut text = String::new();
+    for entry in walker.filter_map(|entry| entry.ok()).take(5000) {
+        let path = entry.path();
+        let is_source = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+        if !is_source || !path.is_file() {
+            continue;
+        }
+        if fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > 512 * 1024 {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(path) {
+            text.push_str(&content);
+            text.push('\n');
+        }
+        // Enough to look names up in; nobody's source is this long.
+        if text.len() > 32 * 1024 * 1024 {
+            break;
+        }
+    }
+    text
+}
+
 /// A number written right after a `PORT` fallback: `PORT) || 3001`,
 /// `PORT ?? 3001`, `get("PORT", 8000)`.
 fn port_fallback(line: &str) -> Option<u16> {

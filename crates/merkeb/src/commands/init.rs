@@ -30,22 +30,7 @@ pub fn app_name_from(dir_name: &str) -> String {
 
 /// Read `KEY=VALUE` lines from a `.env` file.
 pub fn parse_dotenv(content: &str) -> BTreeMap<String, String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| line.strip_prefix("export ").unwrap_or(line).split_once('='))
-        .map(|(key, value)| {
-            let value = value.trim();
-            let unquoted = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(value);
-            (key.trim().to_string(), unquoted.to_string())
-        })
-        .filter(|(key, _)| !key.is_empty())
-        .collect()
+    crate::dotenv::parse(content)
 }
 
 /// The configuration for what was detected in `dir`, named after the
@@ -155,19 +140,6 @@ mod tests {
         assert_eq!(app_name_from("api_v2"), "api_v2");
         assert_eq!(app_name_from("--weird--"), "weird");
         assert_eq!(app_name_from("!!!"), "app");
-    }
-
-    #[test]
-    fn dotenv_parsing_handles_quotes_comments_and_export() {
-        let env = parse_dotenv(
-            "# comment\nPLAIN=value\nQUOTED=\"two words\"\nSINGLE='x'\nexport EXPORTED=1\nURL=postgres://u:p@h/db?a=b\n\nBROKEN\n",
-        );
-        assert_eq!(env["PLAIN"], "value");
-        assert_eq!(env["QUOTED"], "two words");
-        assert_eq!(env["SINGLE"], "x");
-        assert_eq!(env["EXPORTED"], "1");
-        assert_eq!(env["URL"], "postgres://u:p@h/db?a=b");
-        assert_eq!(env.len(), 5);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use crate::api::{ApiClient, is_not_found};
 use crate::commands::{db_cmd, init};
 use crate::config::{self, MerkebConfig};
 use crate::detect;
+use crate::dotenv;
 use crate::output;
 use crate::pack;
 use crate::project::{self, Project};
@@ -26,8 +27,18 @@ pub struct DeployOptions {
     pub no_domain: bool,
     /// Do not create the database the project was found to need.
     pub no_database: bool,
-    /// Whether to store `.env` as secrets on the first deploy. `None` asks.
+    /// Whether to store what `.env` holds as secrets. `None` asks.
     pub import_env: Option<bool>,
+    /// Create the app here although merkeb.toml names one this login
+    /// cannot see.
+    pub new_app: bool,
+}
+
+/// Things made up once and used by every service of a project in one run:
+/// a signing key two services share must be the same in both.
+#[derive(Default)]
+struct Shared {
+    generated: BTreeMap<String, String>,
 }
 
 /// Create the app on the server the first time this project is deployed.
@@ -37,6 +48,7 @@ async fn ensure_app(
     config: &mut MerkebConfig,
     server: Option<String>,
     no_domain: bool,
+    new_app: bool,
 ) -> Result<(Uuid, bool)> {
     if let Some(id) = config.id {
         match client.get::<AppInfo>(&format!("/apps/{id}")).await {
@@ -51,11 +63,23 @@ async fn ensure_app(
                 }
                 return Ok((id, false));
             }
-            Err(e) if is_not_found(&e) => {
-                output::warn(
-                    "The app recorded in merkeb.toml no longer exists on the server. Creating it again.",
+            // `merkeb delete` takes the id out of merkeb.toml, so one that
+            // is still there and unknown here belongs to another server or
+            // account. Creating the app again in silence would leave two.
+            Err(e) if is_not_found(&e) && !new_app => {
+                let login = crate::auth::require_login()?;
+                bail!(
+                    "merkeb.toml belongs to an app that {} on {} does not have. You may be logged in to another server or account than the one it was deployed with, or it was deleted from another computer.\n  Log in to the right one, or create it here as a new app with `merkeb deploy --new`.",
+                    login
+                        .username
+                        .map(|name| format!("'{name}'"))
+                        .unwrap_or_else(|| "this login".to_string()),
+                    client.server()
                 );
+            }
+            Err(e) if is_not_found(&e) => {
                 config.id = None;
+                config.server = None;
             }
             Err(e) => return Err(e),
         }
@@ -66,7 +90,27 @@ async fn ensure_app(
         server: server.or_else(|| config.server.clone()),
         auto_domain: no_domain.then_some(false),
     };
-    let app: AppInfo = client.post("/apps", &request).await?;
+    let app: AppInfo = match client.post("/apps", &request).await {
+        Ok(app) => app,
+        Err(e)
+            if e.downcast_ref::<crate::api::ApiFailure>()
+                .is_some_and(|f| f.status == reqwest::StatusCode::CONFLICT) =>
+        {
+            // The name is taken by an app of this account. It may be this
+            // very project, deployed from another computer.
+            let existing: Vec<AppInfo> = client.get("/apps").await.unwrap_or_default();
+            match existing.iter().find(|app| app.name == config.name) {
+                Some(app) => bail!(
+                    "You already have an app named '{}' (on server '{}'). If this directory is that app, add this line to merkeb.toml and deploy again:\n    id = \"{}\"\n  If it is another app, give it another `name` in merkeb.toml.",
+                    app.name,
+                    app.server.as_deref().unwrap_or("?"),
+                    app.id
+                ),
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
 
     config.id = Some(app.id);
     config.server = app.server.clone();
@@ -81,63 +125,204 @@ async fn ensure_app(
     Ok((app.id, true))
 }
 
-/// Variables a local `.env` holds that the deployed app should get: all of
-/// them except the port, which the server decides.
-fn dotenv_variables(content: &str) -> Vec<(String, String)> {
-    init::parse_dotenv(content)
-        .into_iter()
-        .filter(|(name, value)| name != shared::PORT_ENV && !value.is_empty())
-        .collect()
+/// What the `.env` files hold for an app that its server does not have.
+#[derive(Default)]
+struct Offer {
+    /// Variables to store as they are.
+    store: Vec<(String, String)>,
+    /// Signing keys that hold a placeholder: a value is made up for them.
+    generate: Vec<String>,
+    /// Left out, and why.
+    left_out: Vec<(String, dotenv::LeftOut)>,
+    files: Vec<String>,
 }
 
-/// On the first deploy, offer to store what is in `.env` on the server as
-/// secrets. The file itself is never uploaded.
+/// Names the user said no to before, per app, so the question is not asked
+/// again at every deploy. Kept on this computer.
+fn declined_path() -> Result<std::path::PathBuf> {
+    Ok(crate::auth::merkeb_home()?.join("env-declined.json"))
+}
+
+fn declined(app_id: Uuid) -> BTreeSet<String> {
+    declined_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, BTreeSet<String>>>(&text).ok())
+        .and_then(|mut all| all.remove(&app_id.to_string()))
+        .unwrap_or_default()
+}
+
+fn remember_declined(app_id: Uuid, names: &[String]) {
+    let Ok(path) = declined_path() else { return };
+    let mut all: BTreeMap<String, BTreeSet<String>> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    all.entry(app_id.to_string())
+        .or_default()
+        .extend(names.iter().cloned());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&all) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Work out what to offer from the `.env` files of the app in `dir`.
+/// `on_server` are the names the server has already; `asked_for` is whether
+/// the user passed `--import-env`, which offers again what was declined.
+fn offer_from(
+    dir: &Path,
+    config: &MerkebConfig,
+    on_server: &BTreeSet<String>,
+    declined: &BTreeSet<String>,
+) -> Offer {
+    let (mut variables, files) = dotenv::load(dir);
+    let mut files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+
+    // A project's services often share one `.env` in the project's root.
+    // Of that one, a service gets what its own code reads.
+    if let Some(root) = dir.parent()
+        && matches!(project::load(root), Ok(Some(_)))
+    {
+        let (shared, shared_files) = dotenv::load(root);
+        if !shared.is_empty() {
+            let source = project::source_text(dir);
+            let mut used = false;
+            for (name, value) in shared {
+                if !variables.contains_key(&name) && source.contains(&name) {
+                    variables.insert(name, value);
+                    used = true;
+                }
+            }
+            if used {
+                files.extend(shared_files.iter().map(|file| format!("../{file}")));
+            }
+        }
+    }
+
+    let configured = |name: &str| {
+        // What merkeb.toml sets is taken care of there, and a secret of the
+        // same name would override it with the value used on this computer.
+        config
+            .env
+            .as_ref()
+            .is_some_and(|env| env.contains_key(name))
+            // The same goes for the database merkeb creates.
+            || (config.database.is_some() && shared::database::PROVIDED.contains(&name))
+    };
+    let mut offer = Offer {
+        files,
+        ..Offer::default()
+    };
+    for (name, value) in variables {
+        if name == shared::PORT_ENV
+            || value.is_empty()
+            || configured(&name)
+            || on_server.contains(&name)
+            || declined.contains(&name)
+        {
+            continue;
+        }
+        match dotenv::left_out(&name, &value) {
+            Some(dotenv::LeftOut::Placeholder) if dotenv::is_own_signing_secret(&name) => {
+                offer.generate.push(name)
+            }
+            Some(why) => offer.left_out.push((name, why)),
+            None => offer.store.push((name, value)),
+        }
+    }
+    offer
+}
+
+fn explain_left_out(left_out: &[(String, dotenv::LeftOut)]) {
+    let named = |why: dotenv::LeftOut| -> Vec<&str> {
+        left_out
+            .iter()
+            .filter(|(_, reason)| *reason == why)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    let development = named(dotenv::LeftOut::Development);
+    if !development.is_empty() {
+        output::hint(&format!(
+            "Not sent, because they switch the app to development: {}.",
+            development.join(", ")
+        ));
+    }
+    let local = named(dotenv::LeftOut::ThisComputer);
+    if !local.is_empty() {
+        output::warn(&format!(
+            "Not sent, because they point at this computer: {}.",
+            local.join(", ")
+        ));
+        output::hint(
+            "If the app needs them on the server, give it real addresses with `merkeb secret set NAME=VALUE`.",
+        );
+    }
+    let placeholders = named(dotenv::LeftOut::Placeholder);
+    if !placeholders.is_empty() {
+        output::warn(&format!(
+            "Not sent, because they still hold placeholder values: {}.",
+            placeholders.join(", ")
+        ));
+        output::hint("Give the app real ones with `merkeb secret set NAME`.");
+    }
+}
+
+/// Offer to store what the `.env` files hold on the server as secrets:
+/// everything the server does not have yet, at every deploy. The files
+/// themselves are never uploaded.
 async fn import_dotenv(
     client: &ApiClient,
     config: &MerkebConfig,
     app_id: Uuid,
     choice: Option<bool>,
+    first_deploy: bool,
+    shared: &mut Shared,
 ) -> Result<()> {
-    let Ok(content) = std::fs::read_to_string(".env") else {
-        return Ok(());
-    };
-    // What merkeb.toml sets is already taken care of, and a secret of the
-    // same name would override it with the value used on this computer.
-    let configured = |name: &str| {
-        config
-            .env
-            .as_ref()
-            .is_some_and(|env| env.contains_key(name))
-            // The same goes for the address of the database merkeb creates.
-            || (config.database.is_some() && name == shared::database::URL_ENV)
-    };
-    let (placeholders, variables): (Vec<_>, Vec<_>) = dotenv_variables(&content)
+    let dir = std::env::current_dir()?;
+    let on_server: BTreeSet<String> = client
+        .get::<Vec<shared::SecretInfo>>(&format!("/apps/{app_id}/secrets"))
+        .await?
         .into_iter()
-        .filter(|(name, _)| !configured(name))
-        .partition(|(_, value)| is_placeholder(value));
-    // A signing key the app makes up for itself can be made up here; a
-    // placeholder for anything else has no value worth sending.
-    let (generated, skipped): (Vec<_>, Vec<_>) = placeholders
-        .into_iter()
-        .map(|(name, _)| name)
-        .partition(|name| is_own_signing_secret(name));
-    if variables.is_empty() && generated.is_empty() {
-        if !skipped.is_empty() {
-            warn_about_placeholders(&skipped);
+        .map(|secret| secret.name)
+        .collect();
+    // `--import-env` offers again what was said no to.
+    let declined = if choice == Some(true) {
+        BTreeSet::new()
+    } else {
+        declined(app_id)
+    };
+    let offer = offer_from(&dir, config, &on_server, &declined);
+
+    if offer.store.is_empty() && offer.generate.is_empty() {
+        // Said once, when the app is new: not at every deploy.
+        if first_deploy && !offer.left_out.is_empty() {
+            output::info(&format!("Looked at {}:", offer.files.join(", ")));
+            explain_left_out(&offer.left_out);
         }
         return Ok(());
     }
-    let names: Vec<&str> = variables
+    let names: Vec<String> = offer
+        .store
         .iter()
-        .map(|(name, _)| name.as_str())
-        .chain(generated.iter().map(String::as_str))
+        .map(|(name, _)| name.clone())
+        .chain(offer.generate.iter().cloned())
         .collect();
 
     let import = match choice {
         Some(choice) => choice,
         None if std::io::stdin().is_terminal() => {
             output::info(&format!(
-                "Found .env with {} variable(s): {}",
+                "{} {} {} variable(s) the server does not have: {}",
+                offer.files.join(", "),
+                if offer.files.len() == 1 {
+                    "has"
+                } else {
+                    "have"
+                },
                 names.len(),
                 names.join(", ")
             ));
@@ -147,18 +332,48 @@ async fn import_dotenv(
             std::io::stdin().read_line(&mut answer)?;
             !answer.trim().to_lowercase().starts_with('n')
         }
-        None => false,
+        None => {
+            // Nobody to ask. Saying nothing would leave the app without
+            // them and nobody the wiser.
+            output::warn(&format!(
+                "{} {} {} variable(s) the server does not have: {}",
+                offer.files.join(", "),
+                if offer.files.len() == 1 {
+                    "has"
+                } else {
+                    "have"
+                },
+                names.len(),
+                names.join(", ")
+            ));
+            output::hint(
+                "They were not sent. Deploy with --import-env to store them as secrets, or with --no-import-env to leave them out for good.",
+            );
+            return Ok(());
+        }
     };
     if !import {
+        remember_declined(app_id, &names);
         output::hint(
-            ".env was left alone. Give the app what it needs with `merkeb secret set NAME=VALUE`.",
+            "Left alone, and not asked about again. Give the app what it needs with `merkeb secret set NAME=VALUE`, or deploy with --import-env.",
         );
         return Ok(());
     }
 
-    let fresh = generated.iter().map(|name| (name.clone(), random_secret()));
+    let fresh: Vec<(String, String)> = offer
+        .generate
+        .iter()
+        .map(|name| {
+            let value = shared
+                .generated
+                .entry(name.clone())
+                .or_insert_with(random_secret)
+                .clone();
+            (name.clone(), value)
+        })
+        .collect();
     let mut stored = 0;
-    for (name, value) in variables.into_iter().chain(fresh) {
+    for (name, value) in offer.store.into_iter().chain(fresh) {
         let saved: Result<SecretChange> = client
             .put(
                 &format!("/apps/{app_id}/secrets/{name}?restart=false"),
@@ -171,62 +386,16 @@ async fn import_dotenv(
         }
     }
     output::success(&format!(
-        "Stored {stored} variable(s) from .env as secrets. Change them with `merkeb secret set`."
+        "Stored {stored} variable(s) as secrets. Change them with `merkeb secret set`."
     ));
-    if !generated.is_empty() {
+    if !offer.generate.is_empty() {
         output::hint(&format!(
-            "{} held a placeholder in .env, so a random value was generated for the server.",
-            generated.join(", ")
+            "{} held a placeholder, so a random value was made for the server.",
+            offer.generate.join(", ")
         ));
     }
-    if !skipped.is_empty() {
-        warn_about_placeholders(&skipped);
-    }
+    explain_left_out(&offer.left_out);
     Ok(())
-}
-
-fn warn_about_placeholders(names: &[String]) {
-    output::warn(&format!(
-        "Left out {} that still hold placeholder values in .env: {}",
-        names.len(),
-        names.join(", ")
-    ));
-    output::hint("The app runs without them. Give it real ones with `merkeb secret set NAME`.");
-}
-
-/// Whether a value is the stand-in an example file ships with, such as
-/// `your-api-key`, rather than something that could work.
-fn is_placeholder(value: &str) -> bool {
-    let value = value.trim().to_lowercase();
-    const MARKS: &[&str] = &[
-        "your-",
-        "your_",
-        "changeme",
-        "change-me",
-        "change_me",
-        "change-this",
-        "change_this",
-        "change-in-production",
-        "replace-me",
-        "replace_me",
-        "placeholder",
-    ];
-    MARKS.iter().any(|mark| value.contains(mark))
-        || (value.starts_with('<') && value.ends_with('>'))
-        || (value.len() >= 3 && value.chars().all(|c| c == 'x'))
-        || value == "todo"
-        || value == "secret"
-}
-
-/// Whether a variable is a key the app signs its own sessions or tokens
-/// with. Any long random value does for those, unlike a key issued by
-/// someone else.
-fn is_own_signing_secret(name: &str) -> bool {
-    let name = name.to_uppercase();
-    const EXACT: &[&str] = &["SECRET_KEY", "SECRET_KEY_BASE", "APP_SECRET", "AUTH_SECRET"];
-    const OWN: &[&str] = &["JWT", "SESSION", "COOKIE", "NEXTAUTH", "TOKEN_SECRET"];
-    EXACT.contains(&name.as_str())
-        || (name.contains("SECRET") && OWN.iter().any(|part| name.contains(part)))
 }
 
 fn random_secret() -> String {
@@ -367,7 +536,11 @@ pub fn public_url(app: &AppInfo) -> Option<String> {
 
 /// Step one of a deploy, in the app's directory: make sure it has a
 /// `merkeb.toml` and an app on the server.
-async fn prepare(client: &ApiClient, options: &DeployOptions) -> Result<(MerkebConfig, Uuid)> {
+async fn prepare(
+    client: &ApiClient,
+    options: &DeployOptions,
+    shared: &mut Shared,
+) -> Result<(MerkebConfig, Uuid)> {
     // No merkeb.toml yet: work the project out and write one.
     let mut config = if config::config_exists() {
         config::load_config()?
@@ -384,14 +557,13 @@ async fn prepare(client: &ApiClient, options: &DeployOptions) -> Result<(MerkebC
         &mut config,
         options.server.clone(),
         options.no_domain,
+        options.new_app,
     )
     .await?;
     if config.database.is_some() {
-        db_cmd::ensure_for_app(client, &config, app_id).await?;
+        db_cmd::ensure_for_app(client, &config, app_id, created).await?;
     }
-    if created {
-        import_dotenv(client, &config, app_id, options.import_env).await?;
-    }
+    import_dotenv(client, &config, app_id, options.import_env, created, shared).await?;
     Ok((config, app_id))
 }
 
@@ -592,10 +764,11 @@ async fn deploy_services(
     options: DeployOptions,
 ) -> Result<()> {
     let mut prepared = Vec::new();
+    let mut shared = Shared::default();
     for service in &project.services {
         std::env::set_current_dir(root.join(service))
             .with_context(|| format!("Could not enter the service directory '{service}'"))?;
-        let (config, app_id) = prepare(client, &options).await?;
+        let (config, app_id) = prepare(client, &options, &mut shared).await?;
         prepared.push((service.clone(), config, app_id));
     }
 
@@ -652,7 +825,7 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
         return deploy_services(&client, &root, project, options).await;
     }
 
-    let (config, app_id) = prepare(&client, &options).await?;
+    let (config, app_id) = prepare(&client, &options, &mut Shared::default()).await?;
     release(&client, &config, app_id, options.no_wait).await?;
     Ok(())
 }
@@ -661,66 +834,80 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn placeholders_are_told_from_real_values() {
-        for value in [
-            "your-vapid-public-key",
-            "your_api_key_here",
-            "Your-App-Password",
-            "JobTrack <your-email@gmail.com>",
-            "<paste key>",
-            "changeme",
-            "super-secret-change-in-production",
-            "xxxx",
-        ] {
-            assert!(is_placeholder(value), "{value}");
+    fn offered(files: &[(&str, &str)], config: &str, on_server: &[&str]) -> Offer {
+        let root = std::env::temp_dir().join(format!("merkeb-offer-{}", Uuid::new_v4()));
+        for (name, content) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
-        for value in [
-            "smtp.gmail.com",
-            "587",
-            "false",
-            "BPc9F0aX_real-looking-key",
-            "postgresql://dev:dev@localhost:5432/shop",
-            "me@yourcompany.com",
-        ] {
-            assert!(!is_placeholder(value), "{value}");
-        }
+        let config = config::parse_config(config).unwrap();
+        let on_server = on_server.iter().map(|name| name.to_string()).collect();
+        let offer = offer_from(&root.join("api"), &config, &on_server, &BTreeSet::new());
+        std::fs::remove_dir_all(root).ok();
+        offer
     }
 
     #[test]
-    fn only_the_apps_own_signing_keys_are_generated() {
-        for name in [
-            "JWT_SECRET",
-            "SESSION_SECRET",
-            "NEXTAUTH_SECRET",
-            "SECRET_KEY",
-            "jwt_refresh_secret",
-        ] {
-            assert!(is_own_signing_secret(name), "{name}");
-        }
-        for name in [
-            "STRIPE_SECRET_KEY",
-            "GITHUB_CLIENT_SECRET",
-            "SMTP_PASS",
-            "VAPID_PRIVATE_KEY",
-            "JWT_EXPIRES_IN",
-        ] {
-            assert!(!is_own_signing_secret(name), "{name}");
-        }
-        assert_eq!(random_secret().len(), 64);
-        assert_ne!(random_secret(), random_secret());
-    }
-
-    #[test]
-    fn the_port_and_blank_values_are_not_taken_from_dotenv() {
-        let variables =
-            dotenv_variables("PORT=3001\nDATABASE_URL=postgres://x\nEMPTY=\nKEY='abc'\n");
+    fn only_what_the_server_lacks_and_can_use_is_offered() {
+        let offer = offered(
+            &[
+                (
+                    "api/.env",
+                    "PORT=3001\nNODE_ENV=development\nSMTP_HOST=smtp.example.com\nJWT_SECRET=your-secret\nSTRIPE_KEY=your-stripe-key\nFRONTEND=http://localhost:3000\nDATABASE_URL=postgres://dev@localhost/shop\nAPI_URL=http://localhost:3001\nOLD=1\nEMPTY=\n",
+                ),
+                // Written for production: wins over .env.
+                ("api/.env.production", "SMTP_HOST=smtp.real.example.com\n"),
+            ],
+            "name = \"api\"\ncommand = \"x\"\ndatabase = \"postgres\"\n[env]\nAPI_URL = \"${url}\"\n",
+            &["OLD"],
+        );
         assert_eq!(
-            variables,
-            vec![
-                ("DATABASE_URL".to_string(), "postgres://x".to_string()),
-                ("KEY".to_string(), "abc".to_string()),
+            offer.store,
+            [("SMTP_HOST".to_string(), "smtp.real.example.com".to_string())]
+        );
+        assert_eq!(offer.generate, ["JWT_SECRET"]);
+        let mut left: Vec<&str> = offer
+            .left_out
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, ["FRONTEND", "NODE_ENV", "STRIPE_KEY"]);
+        assert_eq!(offer.files, [".env", ".env.production"]);
+    }
+
+    #[test]
+    fn a_service_gets_what_it_reads_of_the_projects_shared_env_file() {
+        let offer = offered(
+            &[
+                ("merkeb.toml", "name = \"shop\"\nservices = [\"api\"]\n"),
+                (
+                    ".env",
+                    "MAIL_FROM=shop@example.com\nWEB_ONLY=1\nSHARED=root\n",
+                ),
+                ("api/.env", "SHARED=own\n"),
+                (
+                    "api/index.js",
+                    "send(process.env.MAIL_FROM, process.env.SHARED)\n",
+                ),
+            ],
+            "name = \"api\"\ncommand = \"x\"\n",
+            &[],
+        );
+        assert_eq!(
+            offer.store,
+            [
+                ("MAIL_FROM".to_string(), "shop@example.com".to_string()),
+                ("SHARED".to_string(), "own".to_string()),
             ]
         );
+        assert_eq!(offer.files, [".env", "../.env"]);
+    }
+
+    #[test]
+    fn made_up_secrets_are_long_and_differ() {
+        assert_eq!(random_secret().len(), 64);
+        assert_ne!(random_secret(), random_secret());
     }
 }

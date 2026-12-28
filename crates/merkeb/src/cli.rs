@@ -130,12 +130,15 @@ pub enum Commands {
         /// Do not create the database the project was found to need
         #[arg(long)]
         no_database: bool,
-        /// On the first deploy, store the variables in .env as secrets without asking
+        /// Store the variables in .env that the server lacks as secrets, without asking
         #[arg(long, conflicts_with = "no_import_env")]
         import_env: bool,
-        /// On the first deploy, leave .env alone without asking
+        /// Leave .env alone, without asking
         #[arg(long)]
         no_import_env: bool,
+        /// Create the app here although merkeb.toml names one on another server or account
+        #[arg(long)]
+        new: bool,
     },
     /// Show the app's status
     Status,

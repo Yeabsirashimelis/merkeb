@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod config;
 mod detect;
+mod dotenv;
 mod output;
 mod pack;
 mod project;
@@ -45,6 +46,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             no_database,
             import_env,
             no_import_env,
+            new,
         } => {
             let import_env = match (import_env, no_import_env) {
                 (true, _) => Some(true),
@@ -57,6 +59,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 no_domain,
                 no_database,
                 import_env,
+                new_app: new,
             })
             .await
         }

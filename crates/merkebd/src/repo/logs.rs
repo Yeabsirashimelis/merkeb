@@ -31,7 +31,9 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now();
     let mut stored = 0;
+    let mut apps = std::collections::BTreeSet::new();
     for line in lines {
+        apps.insert(line.app_id);
         let result = sqlx::query(
             "INSERT INTO logs (app_id, stream, message, created_at)
              SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM apps WHERE id = $1 AND agent_id = $5)",
@@ -46,6 +48,19 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
         .execute(&mut *tx)
         .await?;
         stored += result.rows_affected() as usize;
+    }
+    // Kept to the limit as lines arrive, so an app that prints without
+    // end takes a fixed amount of room and not the whole disk.
+    for app_id in apps {
+        sqlx::query(
+            "DELETE FROM logs WHERE app_id = $1 AND id <= (
+                 SELECT id FROM logs WHERE app_id = $1 ORDER BY id DESC LIMIT 1 OFFSET $2
+             )",
+        )
+        .bind(app_id)
+        .bind(MAX_LOGS_PER_APP)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(stored)
@@ -80,37 +95,71 @@ pub async fn after(db: &Db, app_id: Uuid, after: i64, limit: i64) -> Result<Vec<
     rows.iter().map(entry_from_row).collect()
 }
 
+/// Delete lines older than the retention time. In small pieces: one
+/// statement over everything would hold up every other write, deploys
+/// included, for as long as it ran.
 pub async fn cleanup(db: &Db) {
+    const PIECE: i64 = 2000;
     let cutoff = Utc::now() - Duration::days(RETENTION_DAYS);
-    match sqlx::query("DELETE FROM logs WHERE created_at < $1")
+    let mut deleted = 0;
+    loop {
+        match sqlx::query(
+            "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE created_at < $1 LIMIT $2)",
+        )
         .bind(cutoff)
+        .bind(PIECE)
         .execute(db)
         .await
-    {
-        Ok(r) if r.rows_affected() > 0 => println!(
-            "Log cleanup: deleted {} lines older than {RETENTION_DAYS} days",
-            r.rows_affected()
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("Log cleanup error: {e}"),
+        {
+            Ok(result) => {
+                deleted += result.rows_affected();
+                if (result.rows_affected() as i64) < PIECE {
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("Log cleanup error: {e}");
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    if deleted > 0 {
+        println!("Log cleanup: deleted {deleted} lines older than {RETENTION_DAYS} days");
+    }
+}
 
-    match sqlx::query(
-        "DELETE FROM logs WHERE id IN (
-             SELECT id FROM (
-                 SELECT id, ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY id DESC) AS rn FROM logs
-             ) WHERE rn > $1
-         )",
-    )
-    .bind(MAX_LOGS_PER_APP)
-    .execute(db)
-    .await
-    {
-        Ok(r) if r.rows_affected() > 0 => println!(
-            "Log cleanup: trimmed {} lines (keeping {MAX_LOGS_PER_APP} per app)",
-            r.rows_affected()
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("Log cleanup error: {e}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::connect_in_memory as test_db;
+    use crate::repo::{agents, apps, users};
+
+    #[tokio::test]
+    async fn an_app_keeps_only_its_newest_lines() {
+        let db = test_db().await;
+        let user = users::create(&db, "ada", "hash", true).await.unwrap();
+        let agent = agents::create(&db, "main", "key").await.unwrap();
+        let noisy = apps::create(&db, user, "noisy", agent).await.unwrap();
+        let quiet = apps::create(&db, user, "quiet", agent).await.unwrap();
+        let line = |app_id, n: i64| LogLine {
+            app_id,
+            stream: "stdout".to_string(),
+            message: format!("line {n}"),
+            at: None,
+        };
+
+        insert_batch(&db, agent, &[line(quiet, 0)]).await.unwrap();
+        for batch in 0..6 {
+            let lines: Vec<LogLine> = (0..1000).map(|n| line(noisy, batch * 1000 + n)).collect();
+            insert_batch(&db, agent, &lines).await.unwrap();
+        }
+
+        let kept = recent(&db, noisy, 10_000).await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_LOGS_PER_APP);
+        assert_eq!(kept.first().unwrap().message, "line 1000");
+        assert_eq!(kept.last().unwrap().message, "line 5999");
+        // Another app's lines are its own.
+        assert_eq!(recent(&db, quiet, 10).await.unwrap().len(), 1);
     }
 }

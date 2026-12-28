@@ -378,6 +378,14 @@ async fn main() -> std::io::Result<()> {
         }
         None => {
             println!("merkebd is listening on http://{bind}");
+            let local = bind.starts_with("127.")
+                || bind.starts_with("localhost")
+                || bind.starts_with("[::1]");
+            if !local {
+                eprintln!(
+                    "warning: TLS is off and {bind} can be reached from other machines: passwords, tokens and app secrets cross the network unencrypted. Set MERKEB_TLS=auto (and MERKEB_TLS_HOSTS), or MERKEB_TLS=on with a certificate, unless something in front of merkebd does the encrypting."
+                );
+            }
             server.bind(bind.as_str())?.run().await
         }
     }

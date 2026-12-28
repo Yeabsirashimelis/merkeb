@@ -30,8 +30,9 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 
 impl Vault {
     /// Use `MERKEB_MASTER_KEY` (64 hex characters) when set, otherwise the key
-    /// file in the data directory, creating it on first start.
-    pub fn open(data_dir: &Path) -> Result<Self, String> {
+    /// file in the data directory, creating it on first start. `sealed` is
+    /// how many values the database holds that a key has sealed.
+    pub fn open(data_dir: &Path, sealed: i64) -> Result<Self, String> {
         if let Ok(value) = std::env::var("MERKEB_MASTER_KEY")
             && !value.trim().is_empty()
         {
@@ -45,6 +46,16 @@ impl Vault {
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             return Self::from_hex_key(&content)
                 .ok_or_else(|| format!("{} is not a valid key file", path.display()));
+        }
+
+        // A new key opens nothing that an earlier one sealed. Making one
+        // here would look like a working server whose every secret and
+        // database password is gone for good.
+        if sealed > 0 {
+            return Err(format!(
+                "The key that seals secrets is missing: {} does not exist, but this server holds {sealed} value(s) sealed with it. Put the file back from a copy, or set MERKEB_MASTER_KEY to the key. Without it those secrets and database passwords cannot be read.",
+                path.display()
+            ));
         }
 
         let key = ChaCha20Poly1305::generate_key(&mut OsRng);
@@ -143,15 +154,25 @@ mod tests {
     #[test]
     fn the_key_file_is_created_once_and_reused() {
         let dir = std::env::temp_dir().join(format!("merkebd-vault-{}", uuid::Uuid::new_v4()));
-        let first = Vault::open(&dir).unwrap();
+        let first = Vault::open(&dir, 0).unwrap();
         let sealed = first.seal("value");
-        let second = Vault::open(&dir).unwrap();
+        let second = Vault::open(&dir, 3).unwrap();
         assert_eq!(second.unseal(&sealed).unwrap(), "value");
         assert_eq!(
             fs::read_to_string(dir.join("master_key")).unwrap().len(),
             64
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_key_is_not_replaced_when_it_sealed_something() {
+        let dir = std::env::temp_dir().join(format!("merkebd-vault-{}", uuid::Uuid::new_v4()));
+        let Err(error) = Vault::open(&dir, 2) else {
+            panic!("a new key was made for a server that holds sealed values");
+        };
+        assert!(error.contains("is missing"));
+        assert!(!dir.join("master_key").exists());
     }
 
     #[test]

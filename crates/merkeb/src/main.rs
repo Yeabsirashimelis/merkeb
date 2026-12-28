@@ -12,11 +12,12 @@ mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
-    Commands, DbAction, DomainAction, EnvAction, SecretAction, ServerAction, UserAction, parse_cli,
+    Commands, DbAction, DomainAction, EnvAction, SecretAction, ServerAction, TokenAction,
+    UserAction, parse_cli,
 };
 use crate::commands::{
     app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
-    server_cmd, upgrade_cmd, user_cmd,
+    server_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -27,7 +28,13 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Upgrade { force } => upgrade_cmd::upgrade(force).await,
         Commands::Register(args) => auth_cmd::register(args).await,
         Commands::Login(args) => auth_cmd::login(args).await,
-        Commands::Logout => auth_cmd::logout(),
+        Commands::Logout { everywhere } => auth_cmd::logout(everywhere).await,
+        Commands::Password => auth_cmd::password().await,
+        Commands::Token { action } => match action {
+            TokenAction::Create { name } => token_cmd::create(name).await,
+            TokenAction::List => token_cmd::list().await,
+            TokenAction::Remove { name } => token_cmd::remove(name).await,
+        },
         Commands::Whoami => auth_cmd::whoami().await,
 
         Commands::Init => init::init_project(),
@@ -108,11 +115,24 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             ServerAction::Upgrade(install) => install_cmd::upgrade_server(install).await,
             ServerAction::Create { name } => server_cmd::create(name).await,
             ServerAction::List => server_cmd::list().await,
+            ServerAction::Grant { server, user } => server_cmd::grant(server, user).await,
+            ServerAction::Revoke { server, user } => server_cmd::revoke(server, user).await,
+            ServerAction::ResetPassword { ssh, username } => {
+                install_cmd::reset_password(ssh, username).await
+            }
             ServerAction::Remove { name, force } => server_cmd::remove(name, force).await,
         },
         Commands::User { action } => match action {
-            UserAction::Add { username, password } => user_cmd::add(username, password).await,
+            UserAction::Add {
+                username,
+                password,
+                server,
+            } => user_cmd::add(username, password, server).await,
             UserAction::List => user_cmd::list().await,
+            UserAction::Password { username, password } => {
+                user_cmd::password(username, password).await
+            }
+            UserAction::Remove { username, yes } => user_cmd::remove(username, yes).await,
         },
     }
 }
@@ -120,6 +140,19 @@ async fn run(command: Commands) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() {
     let args = parse_cli();
+
+    // Using merkeb keeps one logged in. Not for the commands that log in.
+    if !matches!(
+        args.command,
+        Commands::Setup(_)
+            | Commands::Register(_)
+            | Commands::Login(_)
+            | Commands::Logout { .. }
+            | Commands::Init
+            | Commands::Env { .. }
+    ) {
+        auth_cmd::renew_login().await;
+    }
 
     if let Err(e) = run(args.command).await {
         output::error(&format!("{e:#}"));

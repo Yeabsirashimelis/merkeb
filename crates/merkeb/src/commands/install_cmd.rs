@@ -3,10 +3,10 @@
 
 use crate::api::{ApiClient, ApiFailure};
 use crate::auth::{self, Credentials, save_credentials};
-use crate::cli::{InstallArgs, SetupArgs};
+use crate::cli::{InstallArgs, SetupArgs, SshArgs};
 use crate::output;
 use crate::releases;
-use crate::ssh::{Remote, RemoteInfo, section, shell_quote};
+use crate::ssh::{Remote, RemoteInfo, section, shell_quote, url_host};
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use shared::{AgentStatus, AuthResponse, CreateServer, ServerInfo, ServerKey};
@@ -90,6 +90,19 @@ fn prompt(question: &str) -> Result<String> {
     Ok(answer)
 }
 
+/// The address an agent uses when it runs on the control server's own
+/// machine: the same port, on the loopback address. `None` when `host` is
+/// another machine.
+fn local_control_url(control: &str, host: &str) -> Option<String> {
+    let url = reqwest::Url::parse(control).ok()?;
+    let control_host = url.host_str()?.trim_matches(|c| c == '[' || c == ']');
+    if !control_host.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://127.0.0.1:{port}", url.scheme()))
+}
+
 fn is_local(url: &str) -> bool {
     ["//localhost", "//127.0.0.1", "//[::1]"]
         .iter()
@@ -162,10 +175,25 @@ fn report_online(online: bool, name: &str, remote: &Remote) {
 pub async fn setup(args: SetupArgs) -> Result<()> {
     let remote = remote_of(&args.install);
     let info = connect(&remote)?;
-    let address = args
-        .address
-        .clone()
-        .unwrap_or_else(|| remote.host().to_string());
+    let address = args.address.clone().unwrap_or_else(|| remote.address());
+
+    // Asked before anything is installed: a password the server would
+    // refuse is found out now, not after minutes of installing.
+    let username = match args.username.clone() {
+        Some(username) => username,
+        None => prompt("Choose an administrator username: ")?,
+    };
+    let username = username.trim().to_string();
+    if username.is_empty()
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("A username is 1 to 64 letters, digits, '-', '_' and '.'.");
+    }
+    let password =
+        auth::read_new_password(args.password.clone(), "Choose a password (8+ characters): ")?;
 
     // 1. The control server.
     output::info("Installing the control server…");
@@ -176,15 +204,17 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     let installed = run_install(&remote, &info, &settings)?;
     let certificate =
         section(&installed, "CERTIFICATE").context("The server did not return its certificate")?;
+    let setup_token = section(&installed, "SETUP-TOKEN").unwrap_or_default();
 
     // 2. An account on it, from this machine, over the pinned certificate.
-    let server_url = format!("https://{address}:{}", args.api_port);
+    let server_url = format!("https://{}:{}", url_host(&address), args.api_port);
     let mut creds = Credentials {
         server: Some(server_url.clone()),
         ca_cert: Some(certificate.clone()),
         ..Credentials::default()
     };
-    let client = ApiClient::with_credentials(&creds)?;
+    let client = ApiClient::with_credentials(&creds)?
+        .with_header(shared::SETUP_TOKEN_HEADER, setup_token.trim());
     if let Err(e) = reach(&client).await {
         let cert_path = auth::merkeb_home()?.join("server.crt");
         std::fs::create_dir_all(auth::merkeb_home()?)?;
@@ -200,16 +230,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
         bail!("Setup is not complete.");
     }
 
-    let username = match args.username.clone() {
-        Some(username) => username,
-        None => prompt("Choose an administrator username: ")?,
-    };
-    let password =
-        auth::read_password(args.password.clone(), "Choose a password (8+ characters): ")?;
-    let login = shared::Credentials {
-        username: username.trim().to_string(),
-        password,
-    };
+    let login = shared::Credentials { username, password };
     let account: AuthResponse = match client.post("/auth/register", &login).await {
         Ok(account) => {
             output::success(&format!(
@@ -219,12 +240,17 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
             account
         }
         // Set up before: the account exists, so log in with it instead.
-        Err(e) if e.downcast_ref::<ApiFailure>().is_some() => {
+        Err(e)
+            if e.downcast_ref::<ApiFailure>().is_some_and(|f| {
+                matches!(f.status, StatusCode::FORBIDDEN | StatusCode::CONFLICT)
+            }) =>
+        {
             match client.post("/auth/login", &login).await {
                 Ok(account) => account,
                 Err(login_error) => bail!(
-                    "This server was set up before and '{}' could not log in: {login_error:#}",
-                    login.username
+                    "This server was set up before and '{}' could not log in: {login_error:#}. Log in with the account it has, or reset its password with `merkeb server reset-password {} <username>`.",
+                    login.username,
+                    remote.target
                 ),
             }
         }
@@ -232,6 +258,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     };
     creds.token = Some(account.token);
     creds.username = Some(account.username);
+    creds.issued_at = Some(auth::now_secs());
     save_credentials(&creds)?;
     let client = ApiClient::with_credentials(&creds)?;
 
@@ -283,10 +310,25 @@ pub async fn add_server(
 ) -> Result<()> {
     let creds = auth::require_login()?;
     let client = ApiClient::with_credentials(&creds)?;
-    let server_url = server_url.unwrap_or_else(|| client.server().to_string());
     let remote = remote_of(&args);
+    let given = server_url.is_some();
+    // On the machine the control server runs on, the agent talks to it
+    // locally, as `merkeb setup` arranges it.
+    let beside_control = local_control_url(client.server(), &remote.address());
+    let server_url = server_url
+        .or_else(|| beside_control.clone())
+        .unwrap_or_else(|| client.server().to_string());
 
-    if is_local(&server_url) && !is_local(&format!("//{}", remote.host())) {
+    if is_local(&server_url)
+        && beside_control.is_none()
+        && !is_local(&format!("//{}", remote.host()))
+    {
+        if given {
+            bail!(
+                "{server_url} is an address only the control server's own machine can reach, and {} is another machine. Pass the address it should use with --server-url.",
+                remote.target
+            );
+        }
         bail!(
             "You are logged in to {server_url}, which another machine cannot reach. Pass the address servers should use with --server-url."
         );
@@ -318,7 +360,7 @@ pub async fn add_server(
 }
 
 /// `merkeb server upgrade user@host` — replace the merkeb programs on a
-/// server with this CLI's version and restart them. Apps restart with the agent.
+/// server with this CLI's version and restart them. Apps keep running.
 pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     let remote = remote_of(&args);
     let info = connect(&remote)?;
@@ -347,4 +389,71 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     run_install(&remote, &info, &settings)?;
     output::success(&format!("{} is upgraded.", remote.target));
     Ok(())
+}
+
+/// `merkeb server reset-password user@host <username>` — the way back in
+/// for an administrator who lost their password. Being able to become root
+/// on the control server is the proof of owning it.
+pub async fn reset_password(args: SshArgs, username: String) -> Result<()> {
+    let remote = Remote {
+        target: args.target,
+        port: args.ssh_port,
+        identity: args.identity,
+    };
+    let info = connect(&remote)?;
+    // Run the way the service runs: same user, same settings.
+    let script = format!(
+        r#"set -eu
+[ -f /etc/systemd/system/merkebd.service ] || {{ echo "merkeb's control server is not installed on this machine" >&2; exit 1; }}
+program="$(sed -n 's/^ExecStart=//p' /etc/systemd/system/merkebd.service | head -n 1)"
+echo "-----MERKEB-PASSWORD-----"
+systemd-run --quiet --wait --pipe --collect \
+    -p User=merkeb -p EnvironmentFile=/etc/merkeb/merkebd.env \
+    "$program" reset-password {}
+echo "-----MERKEB-PASSWORD-END-----"
+echo "-----MERKEB-DONE-----"
+"#,
+        shell_quote(&username)
+    );
+    let output = remote
+        .script_as_root(&script, &info)
+        .with_context(|| format!("Could not reset the password of '{username}'"))?;
+    let answer = section(&output, "PASSWORD").unwrap_or_default();
+    let password = answer
+        .lines()
+        .find_map(|line| line.split_once("': ").map(|(_, password)| password.trim()))
+        .context("The server did not return a new password")?;
+    output::success(&format!("'{username}' has a new password:"));
+    println!();
+    println!("  {password}");
+    println!();
+    output::hint(&format!(
+        "Log in with `merkeb login -u {username}`, then choose your own with `merkeb password`."
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_beside_the_control_server_talks_to_it_locally() {
+        assert_eq!(
+            local_control_url("https://203.0.113.10:8443", "203.0.113.10").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://[2001:db8::1]:8443", "2001:db8::1").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://Example.com:8443", "example.com").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://203.0.113.10:8443", "203.0.113.11"),
+            None
+        );
+    }
 }

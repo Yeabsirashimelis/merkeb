@@ -26,6 +26,24 @@ pub struct LoginArgs {
     /// Accept any TLS certificate (testing only)
     #[arg(long)]
     pub insecure: bool,
+    /// For `register` from another machine than the server: the setup
+    /// token from the server's log
+    #[arg(long, env = "MERKEB_SETUP_TOKEN", hide_env_values = true)]
+    pub setup_token: Option<String>,
+}
+
+/// How to reach a server over SSH.
+#[derive(Debug, Args)]
+pub struct SshArgs {
+    /// SSH destination, e.g. root@203.0.113.10
+    #[arg(value_name = "USER@HOST")]
+    pub target: String,
+    /// SSH port, when it is not 22
+    #[arg(long)]
+    pub ssh_port: Option<u16>,
+    /// SSH private key file
+    #[arg(short, long, value_name = "FILE")]
+    pub identity: Option<std::path::PathBuf>,
 }
 
 /// How to reach a server over SSH, and where its programs come from.
@@ -81,7 +99,18 @@ pub enum Commands {
     /// Log in to a server
     Login(LoginArgs),
     /// Forget the stored login
-    Logout,
+    Logout {
+        /// End every login of your account, on every computer
+        #[arg(long)]
+        everywhere: bool,
+    },
+    /// Change your password. Your other logins stop working
+    Password,
+    /// Manage access tokens, which let scripts and CI act as you
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
     /// Show who you are logged in as
     Whoami,
 
@@ -309,6 +338,28 @@ pub enum ServerAction {
     },
     /// List servers
     List,
+    /// Let a user deploy to a server
+    Grant {
+        /// Server name
+        server: String,
+        /// Username
+        user: String,
+    },
+    /// Stop letting a user deploy to a server. Their apps there stay
+    Revoke {
+        /// Server name
+        server: String,
+        /// Username
+        user: String,
+    },
+    /// Give an account a new password on the control server itself, over
+    /// SSH: the way back in when the administrator's password is lost
+    ResetPassword {
+        #[command(flatten)]
+        ssh: SshArgs,
+        /// The account
+        username: String,
+    },
     /// Remove a server
     Remove {
         /// Server name
@@ -329,9 +380,39 @@ pub enum UserAction {
         /// Password. Prompted for when omitted.
         #[arg(short, long)]
         password: Option<String>,
+        /// A server the account may deploy to. Repeat for several
+        #[arg(short, long)]
+        server: Vec<String>,
     },
-    /// List accounts
+    /// List accounts and the servers they may deploy to
     List,
+    /// Set a new password for somebody who lost theirs
+    Password {
+        username: String,
+        /// The new password. Prompted for when omitted.
+        #[arg(short, long)]
+        password: Option<String>,
+    },
+    /// Remove an account. Its apps and databases become yours
+    Remove {
+        username: String,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Create a token and print it, once. Give it to a script as MERKEB_TOKEN
+    Create {
+        /// What the token is for, e.g. github-actions
+        name: String,
+    },
+    /// List your tokens and when each was last used
+    List,
+    /// Remove a token. Whatever used it stops working
+    Remove { name: String },
 }
 
 pub fn parse_cli() -> Cli {

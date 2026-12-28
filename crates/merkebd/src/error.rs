@@ -11,6 +11,7 @@ pub enum ApiError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     Internal(String),
 }
 
@@ -30,6 +31,9 @@ impl ApiError {
     pub fn conflict(msg: impl Into<String>) -> Self {
         ApiError::Conflict(msg.into())
     }
+    pub fn too_many(msg: impl Into<String>) -> Self {
+        ApiError::TooManyRequests(msg.into())
+    }
     pub fn internal(msg: impl fmt::Display) -> Self {
         ApiError::Internal(msg.to_string())
     }
@@ -43,6 +47,7 @@ impl fmt::Display for ApiError {
             | ApiError::Forbidden(m)
             | ApiError::NotFound(m)
             | ApiError::Conflict(m)
+            | ApiError::TooManyRequests(m)
             | ApiError::Internal(m) => f.write_str(m),
         }
     }
@@ -56,6 +61,7 @@ impl ResponseError for ApiError {
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

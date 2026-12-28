@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::Db;
+use crate::throttle::Throttle;
 use crate::vault::Vault;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,11 @@ pub struct AppState {
     pub config: Config,
     /// Encrypts and decrypts app secrets.
     pub vault: Vault,
+    /// Counts failed logins.
+    pub throttle: Throttle,
+    /// What the first account has to present when it is created from
+    /// another machine. Only matters until there is an administrator.
+    pub setup_token: String,
     /// Bumped whenever anything an agent should act on changes. Agents wait on
     /// it so they learn about deploys, stops and restarts immediately.
     revision: watch::Sender<u64>,
@@ -26,10 +32,18 @@ impl AppState {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
         let (revision, _) = watch::channel(start);
+        // From the installer, which hands it to the person setting up; or
+        // made up here and printed where only the server's owner can read.
+        let config_setup_token = config
+            .setup_token
+            .clone()
+            .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
         Self {
             db,
             config,
             vault,
+            throttle: Throttle::default(),
+            setup_token: config_setup_token,
             revision,
         }
     }

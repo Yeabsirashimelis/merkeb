@@ -23,8 +23,33 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/auth/register", web::post().to(accounts::register))
         .route("/auth/login", web::post().to(accounts::login))
         .route("/auth/me", web::get().to(accounts::me))
+        .route("/auth/refresh", web::post().to(accounts::refresh))
+        .route("/auth/password", web::post().to(accounts::change_password))
+        .route(
+            "/auth/logout-everywhere",
+            web::post().to(accounts::logout_everywhere),
+        )
+        .route("/auth/tokens", web::get().to(accounts::list_tokens))
+        .route("/auth/tokens", web::post().to(accounts::create_token_route))
+        .route(
+            "/auth/tokens/{name}",
+            web::delete().to(accounts::remove_token),
+        )
         .route("/users", web::get().to(accounts::list_users))
         .route("/users", web::post().to(accounts::add_user))
+        .route("/users/{username}", web::delete().to(accounts::remove_user))
+        .route(
+            "/users/{username}/password",
+            web::put().to(accounts::reset_password),
+        )
+        .route(
+            "/servers/{name}/access/{username}",
+            web::put().to(accounts::grant_access),
+        )
+        .route(
+            "/servers/{name}/access/{username}",
+            web::delete().to(accounts::revoke_access),
+        )
         // Servers
         .route("/servers", web::get().to(servers::list_servers))
         .route("/servers", web::post().to(servers::create_server))

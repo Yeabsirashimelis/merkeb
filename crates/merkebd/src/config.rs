@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 /// | `MERKEB_DATA_DIR`          | `~/.merkebd`      | Database, secrets and release archives       |
 /// | `JWT_SECRET`               | generated on disk | Signing key for login tokens                 |
 /// | `MERKEB_OPEN_REGISTRATION` | `false`           | Let anyone register, not just the first user |
+/// | `MERKEB_SETUP_TOKEN`       | generated, logged | Needed to create the first account remotely  |
+/// | `MERKEB_MAX_BACKUP_MB`     | `10240`           | Largest database dump a user may upload      |
 /// | `MERKEB_MAX_UPLOAD_MB`     | `512`             | Largest release archive accepted             |
 /// | `MERKEB_KEEP_RELEASES`     | `10`              | Release archives kept per app                |
 /// | `MERKEB_PUBLIC_HOST`       | first TLS host    | Address of this server as the internet sees it |
@@ -20,6 +22,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub jwt_secret: String,
     pub open_registration: bool,
+    /// Set by the installer: what creating the first account takes.
+    pub setup_token: Option<String>,
     pub max_upload_bytes: u64,
     /// Largest database dump a user may upload to restore from.
     pub max_backup_bytes: u64,
@@ -51,6 +55,10 @@ impl Config {
             data_dir,
             jwt_secret,
             open_registration: env_flag("MERKEB_OPEN_REGISTRATION"),
+            setup_token: env::var("MERKEB_SETUP_TOKEN")
+                .ok()
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
             max_upload_bytes: env_number("MERKEB_MAX_UPLOAD_MB", 512) * 1024 * 1024,
             max_backup_bytes: env_number("MERKEB_MAX_BACKUP_MB", 10 * 1024) * 1024 * 1024,
             keep_releases: env_number("MERKEB_KEEP_RELEASES", 10).max(2) as i64,

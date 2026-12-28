@@ -42,3 +42,27 @@ pub async fn remove(name: String, force: bool) -> Result<()> {
     output::hint("The agent on that machine can now be stopped and uninstalled.");
     Ok(())
 }
+
+/// `merkeb server grant <server> <user>`
+pub async fn grant(server: String, user: String) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    let _: serde_json::Value = client
+        .put(
+            &format!("/servers/{server}/access/{user}"),
+            &serde_json::json!({}),
+        )
+        .await?;
+    output::success(&format!("'{user}' may now deploy to '{server}'."));
+    Ok(())
+}
+
+/// `merkeb server revoke <server> <user>`
+pub async fn revoke(server: String, user: String) -> Result<()> {
+    let client = ApiClient::from_login()?;
+    client
+        .delete(&format!("/servers/{server}/access/{user}"))
+        .await?;
+    output::success(&format!("'{user}' may no longer deploy to '{server}'."));
+    output::hint("The apps they already have there keep running and stay theirs.");
+    Ok(())
+}

@@ -203,6 +203,20 @@ WantedBy=multi-user.target
 EOF
 }
 
+new_setup_token() {
+    head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+# Listen on IPv6 as well where the machine has it; that socket takes IPv4
+# connections too.
+bind_address() {
+    if [ -e /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null)" = "0" ]; then
+        echo "[::]"
+    else
+        echo "0.0.0.0"
+    fi
+}
+
 install_control() {
     [ -n "$PUBLIC_HOST" ] || fail "PUBLIC_HOST is required for the control server"
     local taken
@@ -221,9 +235,16 @@ install_control() {
         tls="$(grep -E '^MERKEB_TLS=' "$file" | tail -n 1 || true)"
         [ -n "$tls" ] || tls="MERKEB_TLS=auto"
     fi
+    # What creating the first account takes. Without it, whoever reaches
+    # the port first between now and then would become the administrator.
+    if ! printf '%s\n' "$kept" | grep -q '^MERKEB_SETUP_TOKEN=.'; then
+        kept="$(printf '%s\n' "$kept" | grep -v '^MERKEB_SETUP_TOKEN=' || true)"
+        kept="${kept:+$kept
+}MERKEB_SETUP_TOKEN=$(new_setup_token)"
+    fi
     {
         echo "# Written by the merkeb installer. Lines added below are kept."
-        echo "MERKEB_BIND=0.0.0.0:$API_PORT"
+        echo "MERKEB_BIND=$(bind_address):$API_PORT"
         echo "MERKEB_DATA_DIR=$DATA/server"
         echo "$tls"
         echo "MERKEB_TLS_HOSTS=$PUBLIC_HOST"
@@ -249,6 +270,9 @@ install_control() {
         cat "$DATA/server/tls/server.crt"
         echo "-----MERKEB-CERTIFICATE-END-----"
     fi
+    echo "-----MERKEB-SETUP-TOKEN-----"
+    sed -n 's/^MERKEB_SETUP_TOKEN=//p' "$file" | tail -n 1
+    echo "-----MERKEB-SETUP-TOKEN-END-----"
 }
 
 # ── The agent ──────────────────────────────────────────────────────────────
@@ -635,6 +659,11 @@ upgrade_control() {
     rm -rf "$copy"
     mkdir -p "$copy"
     cp -p "$DATA/server"/merkeb.db* "$copy/" 2>/dev/null || true
+    # A server from before setup tokens gets one, so that nothing running
+    # on the machine can make the first account in its place.
+    if ! grep -q '^MERKEB_SETUP_TOKEN=.' "$ETC/merkebd.env"; then
+        echo "MERKEB_SETUP_TOKEN=$(new_setup_token)" >> "$ETC/merkebd.env"
+    fi
     write_control_unit
 
     systemctl daemon-reload

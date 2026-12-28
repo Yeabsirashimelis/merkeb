@@ -39,7 +39,9 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
         .bind(line.app_id)
         .bind(&line.stream)
         .bind(&line.message)
-        .bind(now)
+        // The time the line was written, when the agent says. Never the
+        // future: a wrong clock on a server must not hide lines.
+        .bind(line.at.filter(|at| *at <= now).unwrap_or(now))
         .bind(agent_id)
         .execute(&mut *tx)
         .await?;

@@ -21,6 +21,8 @@ pub struct Config {
     pub jwt_secret: String,
     pub open_registration: bool,
     pub max_upload_bytes: u64,
+    /// Largest database dump a user may upload to restore from.
+    pub max_backup_bytes: u64,
     pub keep_releases: i64,
     /// Name or address clients reach this server at. Apps on the same
     /// machine get their automatic addresses from it.
@@ -50,6 +52,7 @@ impl Config {
             jwt_secret,
             open_registration: env_flag("MERKEB_OPEN_REGISTRATION"),
             max_upload_bytes: env_number("MERKEB_MAX_UPLOAD_MB", 512) * 1024 * 1024,
+            max_backup_bytes: env_number("MERKEB_MAX_BACKUP_MB", 10 * 1024) * 1024 * 1024,
             keep_releases: env_number("MERKEB_KEEP_RELEASES", 10).max(2) as i64,
             public_host: public_host(
                 env::var("MERKEB_PUBLIC_HOST").ok(),

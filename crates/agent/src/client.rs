@@ -1,5 +1,5 @@
 use crate::config::AgentConfig;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response};
 use shared::database::{DatabaseReport, JobResult};
@@ -8,6 +8,31 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+
+/// Longest silence accepted in the middle of a download.
+const STALL: Duration = Duration::from_secs(60);
+
+/// The server answered, and the answer was a refusal.
+#[derive(Debug)]
+pub struct Rejected {
+    pub status: reqwest::StatusCode,
+    pub message: String,
+}
+
+impl Rejected {
+    /// Whether sending the same request again can never work.
+    pub fn is_final(&self) -> bool {
+        self.status.is_client_error() && !matches!(self.status.as_u16(), 401 | 403 | 408 | 429)
+    }
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "server answered {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 /// HTTP client for the agent side of the merkebd API.
 #[derive(Clone)]
@@ -52,7 +77,7 @@ impl ServerClient {
             Ok(body) => body.error,
             Err(_) => "no details".to_string(),
         };
-        bail!("server answered {status}: {message}")
+        Err(Rejected { status, message }.into())
     }
 
     /// Fetch what this agent should run. With a `revision` the server holds
@@ -112,12 +137,17 @@ impl ServerClient {
         let body = tokio::fs::File::open(file)
             .await
             .with_context(|| format!("Failed to open {}", file.display()))?;
+        // Generous, but finite: ten minutes, plus time for the size at a
+        // slow 100 KB a second.
+        let size = body.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+        let limit = Duration::from_secs(600 + size / 100_000);
         let response = self
             .request(
                 self.http
                     .put(format!("{}/agent/backups/{backup_id}", self.base)),
             )
             .body(body)
+            .timeout(limit)
             .send()
             .await?;
         Self::check(response).await?;
@@ -174,14 +204,21 @@ impl ServerClient {
     }
 
     async fn download(&self, url: String, dest: &Path) -> Result<u64> {
-        let response = Self::check(self.request(self.http.get(url)).send().await?).await?;
+        let sent = tokio::time::timeout(STALL, self.request(self.http.get(url)).send())
+            .await
+            .context("The server did not answer")??;
+        let response = Self::check(sent).await?;
 
         let mut file = tokio::fs::File::create(dest)
             .await
             .with_context(|| format!("Failed to create {}", dest.display()))?;
         let mut stream = response.bytes_stream();
         let mut size = 0u64;
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::time::timeout(STALL, stream.next())
+                .await
+                .context("Download stalled")?;
+            let Some(chunk) = next else { break };
             let chunk = chunk.context("Download interrupted")?;
             size += chunk.len() as u64;
             file.write_all(&chunk).await?;

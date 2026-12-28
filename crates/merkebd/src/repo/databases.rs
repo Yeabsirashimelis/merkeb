@@ -304,18 +304,22 @@ pub async fn finish_backup(
     status: &str,
     size: i64,
     message: Option<&str>,
-) -> Result<(), Error> {
-    sqlx::query(
-        "UPDATE backups SET status = $2, size = $3, message = $4, finished_at = $5 WHERE id = $1",
+) -> Result<bool, Error> {
+    // Only a backup that is still being made can be finished. A second
+    // answer about the same one, whatever it says, changes nothing.
+    let result = sqlx::query(
+        "UPDATE backups SET status = $2, size = $3, message = $4, finished_at = $5
+         WHERE id = $1 AND status = $6",
     )
     .bind(id)
     .bind(status)
     .bind(size)
     .bind(message)
     .bind(Utc::now())
+    .bind(database::PENDING)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn delete_backup(db: &Db, id: Uuid) -> Result<(), Error> {
@@ -330,30 +334,45 @@ pub async fn delete_backup(db: &Db, id: Uuid) -> Result<(), Error> {
 /// made as part of the restore.
 pub async fn pending_backups(db: &Db, database_id: Uuid) -> Result<Vec<Uuid>, Error> {
     sqlx::query_scalar(
-        "SELECT id FROM backups WHERE database_id = $1 AND status = $2 AND reason != $3
+        "SELECT id FROM backups WHERE database_id = $1 AND status = $2 AND reason NOT IN ($3, $4)
          ORDER BY created_at",
     )
     .bind(database_id)
     .bind(database::PENDING)
     .bind(database::BEFORE_RESTORE)
+    // A dump being uploaded by its owner is theirs to finish.
+    .bind(database::UPLOADED)
     .fetch_all(db)
     .await
 }
 
 /// Ready databases whose last automatic backup, or creation when there is
 /// none, is older than `every`.
-pub async fn due_for_backup(db: &Db, every: Duration) -> Result<Vec<Uuid>, Error> {
+pub async fn due_for_backup(db: &Db, every: Duration, retry: Duration) -> Result<Vec<Uuid>, Error> {
+    // Due when the last automatic backup that worked is older than `every`,
+    // none is waiting to be made (a server that is offline for a week gets
+    // one backup when it is back, not seven), and the last one that failed
+    // is at least `retry` old.
     sqlx::query_scalar(
         "SELECT d.id FROM databases d
          WHERE d.status = $1
+           AND NOT EXISTS (SELECT 1 FROM backups b
+                           WHERE b.database_id = d.id AND b.reason = $2 AND b.status = $4)
            AND COALESCE(
                  (SELECT MAX(b.created_at) FROM backups b
-                  WHERE b.database_id = d.id AND b.reason = $2),
-                 d.created_at) < $3",
+                  WHERE b.database_id = d.id AND b.reason = $2 AND b.status = $1),
+                 d.created_at) < $3
+           AND COALESCE(
+                 (SELECT MAX(b.created_at) FROM backups b
+                  WHERE b.database_id = d.id AND b.reason = $2 AND b.status = $5),
+                 '') < $6",
     )
     .bind(database::READY)
     .bind(database::AUTOMATIC)
     .bind(Utc::now() - every)
+    .bind(database::PENDING)
+    .bind(database::FAILED)
+    .bind(Utc::now() - retry)
     .fetch_all(db)
     .await
 }
@@ -437,7 +456,7 @@ pub async fn restore_of(
 
 pub async fn pending_restores(db: &Db, database_id: Uuid) -> Result<Vec<RestoreJob>, Error> {
     let rows = sqlx::query(
-        "SELECT id, backup_id, safety_backup_id FROM restores
+        "SELECT id, backup_id, safety_backup_id, created_at FROM restores
          WHERE database_id = $1 AND status = $2 ORDER BY created_at",
     )
     .bind(database_id)
@@ -450,6 +469,7 @@ pub async fn pending_restores(db: &Db, database_id: Uuid) -> Result<Vec<RestoreJ
                 id: row.try_get("id")?,
                 backup: row.try_get("backup_id")?,
                 safety_backup: row.try_get("safety_backup_id")?,
+                requested_at: row.try_get("created_at")?,
             })
         })
         .collect()
@@ -473,15 +493,127 @@ pub async fn finish_restore(
     id: Uuid,
     status: &str,
     message: Option<&str>,
-) -> Result<(), Error> {
-    sqlx::query("UPDATE restores SET status = $2, message = $3, finished_at = $4 WHERE id = $1")
-        .bind(id)
-        .bind(status)
-        .bind(message)
-        .bind(Utc::now())
+) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "UPDATE restores SET status = $2, message = $3, finished_at = $4
+         WHERE id = $1 AND status = $5",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(message)
+    .bind(Utc::now())
+    .bind(database::PENDING)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The database a restore belongs to and the backup that holds what the
+/// database had before it.
+pub async fn restore_safety(db: &Db, restore_id: Uuid) -> Result<Option<(Uuid, Uuid)>, Error> {
+    let row = sqlx::query("SELECT database_id, safety_backup_id FROM restores WHERE id = $1")
+        .bind(restore_id)
+        .fetch_optional(db)
+        .await?;
+    row.map(|row| {
+        Ok((
+            row.try_get("database_id")?,
+            row.try_get("safety_backup_id")?,
+        ))
+    })
+    .transpose()
+}
+
+/// Whether a restore of the database is waiting or under way.
+pub async fn restore_pending(db: &Db, database_id: Uuid) -> Result<bool, Error> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM restores WHERE database_id = $1 AND status = $2")
+            .bind(database_id)
+            .bind(database::PENDING)
+            .fetch_one(db)
+            .await?;
+    Ok(count > 0)
+}
+
+/// Whether a restore that is waiting or under way reads or writes a backup.
+pub async fn backup_in_use(db: &Db, backup_id: Uuid) -> Result<bool, Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM restores
+         WHERE status = $2 AND (backup_id = $1 OR safety_backup_id = $1)",
+    )
+    .bind(backup_id)
+    .bind(database::PENDING)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
+/// How many backups of a database were made for `reason`.
+pub async fn count_backups(db: &Db, database_id: Uuid, reason: &str) -> Result<i64, Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM backups WHERE database_id = $1 AND reason = $2")
+        .bind(database_id)
+        .bind(reason)
+        .fetch_one(db)
+        .await
+}
+
+/// The status of a backup on one of an agent's databases, and the database.
+pub async fn backup_state_for_agent(
+    db: &Db,
+    agent_id: Uuid,
+    backup_id: Uuid,
+) -> Result<Option<(Uuid, String)>, Error> {
+    let row = sqlx::query(
+        "SELECT b.database_id, b.status FROM backups b
+         JOIN databases d ON d.id = b.database_id
+         WHERE b.id = $1 AND d.agent_id = $2",
+    )
+    .bind(backup_id)
+    .bind(agent_id)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| Ok((row.try_get("database_id")?, row.try_get("status")?)))
+        .transpose()
+}
+
+/// Every database on an agent's server, for removing their backup files.
+pub async fn ids_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<Uuid>, Error> {
+    sqlx::query_scalar("SELECT id FROM databases WHERE agent_id = $1")
+        .bind(agent_id)
+        .fetch_all(db)
+        .await
+}
+
+/// Remove records nothing will ever finish or look at again, and return the
+/// backups among them (database, backup) so their files can go too:
+///
+/// - uploads that were cut short and the copies of restores that never ran,
+///   once they are `stale` old;
+/// - the records of restores that ended longer than `kept` ago.
+pub async fn sweep(db: &Db, stale: Duration, kept: Duration) -> Result<Vec<(Uuid, Uuid)>, Error> {
+    let rows = sqlx::query(
+        "SELECT database_id, id FROM backups
+         WHERE status = $1 AND reason IN ($2, $3) AND created_at < $4
+           AND id NOT IN (SELECT safety_backup_id FROM restores WHERE status = $1)",
+    )
+    .bind(database::PENDING)
+    .bind(database::UPLOADED)
+    .bind(database::BEFORE_RESTORE)
+    .bind(Utc::now() - stale)
+    .fetch_all(db)
+    .await?;
+    let mut removed = Vec::new();
+    for row in rows {
+        let (database_id, id): (Uuid, Uuid) = (row.try_get("database_id")?, row.try_get("id")?);
+        delete_backup(db, id).await?;
+        removed.push((database_id, id));
+    }
+    sqlx::query("DELETE FROM restores WHERE status != $1 AND finished_at < $2")
+        .bind(database::PENDING)
+        .bind(Utc::now() - kept)
         .execute(db)
         .await?;
-    Ok(())
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -585,12 +717,60 @@ mod tests {
 
         // Created just now: nothing is due within the day.
         assert!(
-            due_for_backup(&db, Duration::hours(24))
+            due_for_backup(&db, Duration::hours(24), Duration::hours(1))
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(due_for_backup(&db, Duration::zero()).await.unwrap(), [id]);
+        assert_eq!(
+            due_for_backup(&db, Duration::zero(), Duration::zero())
+                .await
+                .unwrap(),
+            [id]
+        );
+
+        // One that is waiting to be made is enough: a server that is away
+        // for days does not collect a backup for each of them.
+        let waiting = add_backup(&db, id, database::AUTOMATIC, database::PENDING, 0)
+            .await
+            .unwrap();
+        assert!(
+            due_for_backup(&db, Duration::zero(), Duration::zero())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // One that failed is tried again, but not at once.
+        assert!(
+            finish_backup(&db, waiting, database::FAILED, 0, Some("no space"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            due_for_backup(&db, Duration::zero(), Duration::hours(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            due_for_backup(&db, Duration::zero(), Duration::zero())
+                .await
+                .unwrap(),
+            [id]
+        );
+        // A second answer about a finished backup changes nothing.
+        assert!(
+            !finish_backup(&db, waiting, database::READY, 5, None)
+                .await
+                .unwrap()
+        );
+        delete_backup(&db, waiting).await.unwrap();
+        assert_eq!(
+            due_for_backup(&db, Duration::zero(), Duration::zero())
+                .await
+                .unwrap(),
+            [id]
+        );
 
         let mut made = Vec::new();
         for _ in 0..4 {
@@ -604,7 +784,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            due_for_backup(&db, Duration::hours(24))
+            due_for_backup(&db, Duration::hours(24), Duration::hours(1))
                 .await
                 .unwrap()
                 .is_empty()

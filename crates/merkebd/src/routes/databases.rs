@@ -29,6 +29,16 @@ const KEEP_AUTOMATIC: i64 = 7;
 /// are kept.
 const KEEP_BEFORE_RESTORE: i64 = 5;
 const KEEP_UPLOADED: i64 = 3;
+/// A failed automatic backup is tried again after this long.
+const RETRY_BACKUP_HOURS: i64 = 1;
+/// Backups made by hand are never removed for the user, so there is a
+/// number beyond which more are refused.
+const MAX_MANUAL: i64 = 50;
+/// An upload that was cut short, or the copy of a restore that never ran,
+/// is cleared away after this long.
+const STALE_HOURS: i64 = 24;
+/// How long the record of a finished restore is kept.
+const KEEP_RESTORE_DAYS: i64 = 30;
 
 fn new_password() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -104,7 +114,14 @@ pub async fn create(
             )));
         }
         if let Some(app_id) = body.app {
+            let already = databases::attached_apps(&state.db, existing.id)
+                .await?
+                .contains(&app_id);
             attach_app(&state, &user, &existing, app_id).await?;
+            // The app only learns the address when it is started again.
+            if !already && existing.status == database::READY {
+                apps::restart_if_running(&state.db, app_id).await?;
+            }
         }
         if existing.status == database::FAILED {
             databases::set_status(&state.db, existing.id, database::CREATING, None, None).await?;
@@ -190,6 +207,18 @@ pub async fn delete(
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
     let stored = owned(&state, &user, &path.into_inner()).await?;
+    if databases::restore_pending(&state.db, stored.id).await? {
+        return Err(ApiError::conflict(format!(
+            "A restore of '{}' is under way. Delete the database when it has finished.",
+            stored.name
+        )));
+    }
+    // The apps that used it stop being given its address, and are started
+    // again so that none keeps running against a database that is gone.
+    for app_id in databases::attached_apps(&state.db, stored.id).await? {
+        databases::detach(&state.db, stored.id, app_id).await?;
+        apps::restart_if_running(&state.db, app_id).await?;
+    }
     databases::set_status(&state.db, stored.id, database::DELETING, None, None).await?;
     state.notify_agents();
     Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
@@ -241,18 +270,27 @@ fn must_be_ready(stored: &Stored) -> ApiResult<()> {
 }
 
 /// Write a request body to `path`, through a temporary file. Returns its size.
-async fn save_body(mut payload: web::Payload, path: &Path) -> ApiResult<u64> {
+async fn save_body(mut payload: web::Payload, path: &Path, limit: Option<u64>) -> ApiResult<u64> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let temp = path.with_extension("part");
+    // A name of its own: two uploads to the same backup never share a file.
+    let temp = path.with_extension(format!("{}.part", Uuid::new_v4().simple()));
     let mut file = tokio::fs::File::create(&temp).await?;
     let mut size: u64 = 0;
     let mut failure: Option<ApiError> = None;
+
     while let Some(chunk) = payload.next().await {
         match chunk {
             Ok(bytes) => {
                 size += bytes.len() as u64;
+                if limit.is_some_and(|limit| size > limit) {
+                    failure = Some(ApiError::bad_request(format!(
+                        "The file is larger than the {} MB this server accepts for a backup. An administrator can raise MERKEB_MAX_BACKUP_MB.",
+                        limit.unwrap_or(0) / (1024 * 1024)
+                    )));
+                    break;
+                }
                 if let Err(e) = file.write_all(&bytes).await {
                     failure = Some(e.into());
                     break;
@@ -267,17 +305,27 @@ async fn save_body(mut payload: web::Payload, path: &Path) -> ApiResult<u64> {
     if failure.is_none() && size == 0 {
         failure = Some(ApiError::bad_request("The backup is empty"));
     }
+    // On the disk, not only handed to it: a backup that is called stored
+    // must survive the power going out a second later.
     if failure.is_none()
-        && let Err(e) = file.flush().await
+        && let Err(e) = async {
+            file.flush().await?;
+            file.sync_all().await
+        }
+        .await
     {
         failure = Some(e.into());
     }
     drop(file);
+
     if let Some(e) = failure {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(e);
     }
-    tokio::fs::rename(&temp, path).await?;
+    if let Err(e) = tokio::fs::rename(&temp, path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e.into());
+    }
     Ok(size)
 }
 
@@ -310,6 +358,12 @@ pub async fn request_backup(
 ) -> ApiResult<HttpResponse> {
     let stored = owned(&state, &user, &path.into_inner()).await?;
     must_be_ready(&stored)?;
+    if databases::count_backups(&state.db, stored.id, database::MANUAL).await? >= MAX_MANUAL {
+        return Err(ApiError::conflict(format!(
+            "'{}' already has {MAX_MANUAL} backups made by hand. Delete some with `merkeb db backups` and `merkeb db backup-delete` first.",
+            stored.name
+        )));
+    }
     let id =
         databases::add_backup(&state.db, stored.id, database::MANUAL, database::PENDING, 0).await?;
     state.notify_agents();
@@ -326,6 +380,7 @@ pub async fn upload_backup(
     payload: web::Payload,
 ) -> ApiResult<HttpResponse> {
     let stored = owned(&state, &user, &path.into_inner()).await?;
+    must_be_ready(&stored)?;
     let id = databases::add_backup(
         &state.db,
         stored.id,
@@ -334,7 +389,8 @@ pub async fn upload_backup(
         0,
     )
     .await?;
-    match save_body(payload, &state.backup_path(stored.id, id)).await {
+    let limit = Some(state.config.max_backup_bytes);
+    match save_body(payload, &state.backup_path(stored.id, id), limit).await {
         Ok(size) => {
             databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
         }
@@ -342,6 +398,10 @@ pub async fn upload_backup(
             databases::delete_backup(&state.db, id).await?;
             return Err(e);
         }
+    }
+    // Uploads are for restoring from. Only the latest are worth keeping.
+    for old in databases::prune(&state.db, stored.id, database::UPLOADED, KEEP_UPLOADED).await? {
+        let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
     }
     let backup = databases::backup_of(&state.db, stored.id, id).await?;
     Ok(HttpResponse::Created().json(backup))
@@ -392,7 +452,17 @@ pub async fn delete_backup(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, id) = path.into_inner();
-    let (stored, _) = owned_backup(&state, &user, &name, id).await?;
+    let (stored, backup) = owned_backup(&state, &user, &name, id).await?;
+    if databases::backup_in_use(&state.db, id).await? {
+        return Err(ApiError::conflict(
+            "A restore that is under way uses this backup. Delete it when the restore has finished.",
+        ));
+    }
+    if backup.status == database::PENDING {
+        return Err(ApiError::conflict(
+            "This backup is still being made. Delete it when it has finished.",
+        ));
+    }
     databases::delete_backup(&state.db, id).await?;
     let _ = tokio::fs::remove_file(state.backup_path(stored.id, id)).await;
     Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": id })))
@@ -411,6 +481,12 @@ pub async fn request_restore(
     if backup.status != database::READY {
         return Err(ApiError::conflict("That backup is not finished"));
     }
+    if databases::restore_pending(&state.db, stored.id).await? {
+        return Err(ApiError::conflict(format!(
+            "A restore of '{}' is already under way. Wait for it to finish.",
+            stored.name
+        )));
+    }
     let safety = databases::add_backup(
         &state.db,
         stored.id,
@@ -421,13 +497,15 @@ pub async fn request_restore(
     .await?;
     let id = databases::add_restore(&state.db, stored.id, backup.id, safety).await?;
     // Restores leave copies behind. Only the latest are worth keeping.
-    for (reason, keep) in [
-        (database::BEFORE_RESTORE, KEEP_BEFORE_RESTORE),
-        (database::UPLOADED, KEEP_UPLOADED),
-    ] {
-        for old in databases::prune(&state.db, stored.id, reason, keep).await? {
-            let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
-        }
+    for old in databases::prune(
+        &state.db,
+        stored.id,
+        database::BEFORE_RESTORE,
+        KEEP_BEFORE_RESTORE,
+    )
+    .await?
+    {
+        let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
     }
     state.notify_agents();
     let restore = databases::restore_of(&state.db, stored.id, id).await?;
@@ -451,7 +529,12 @@ pub async fn get_restore(
 /// Ask for the automatic backups that are due and drop the oldest ones.
 /// Called regularly by the server.
 pub async fn schedule_backups(state: &AppState) -> Result<(), sqlx::Error> {
-    let due = databases::due_for_backup(&state.db, Duration::hours(BACKUP_EVERY_HOURS)).await?;
+    let due = databases::due_for_backup(
+        &state.db,
+        Duration::hours(BACKUP_EVERY_HOURS),
+        Duration::hours(RETRY_BACKUP_HOURS),
+    )
+    .await?;
     for id in &due {
         databases::add_backup(&state.db, *id, database::AUTOMATIC, database::PENDING, 0).await?;
         for old in databases::prune(&state.db, *id, database::AUTOMATIC, KEEP_AUTOMATIC).await? {
@@ -460,6 +543,15 @@ pub async fn schedule_backups(state: &AppState) -> Result<(), sqlx::Error> {
     }
     if !due.is_empty() {
         state.notify_agents();
+    }
+    let gone = databases::sweep(
+        &state.db,
+        Duration::hours(STALE_HOURS),
+        Duration::days(KEEP_RESTORE_DAYS),
+    )
+    .await?;
+    for (database_id, backup_id) in gone {
+        let _ = tokio::fs::remove_file(state.backup_path(database_id, backup_id)).await;
     }
     Ok(())
 }
@@ -511,27 +603,39 @@ pub async fn agent_status(
     let stored = databases::find_for_agent(&state.db, agent.id, path.into_inner())
         .await?
         .ok_or_else(|| ApiError::not_found("Database not found"))?;
-
-    match body.status.as_str() {
-        database::DELETED if stored.status == database::DELETING => {
+    match (body.status.as_str(), stored.status.as_str()) {
+        (database::DELETED, database::DELETING) => {
             databases::delete(&state.db, stored.id).await?;
             let _ = tokio::fs::remove_dir_all(state.backup_dir(stored.id)).await;
         }
-        database::READY if stored.status == database::CREATING => {
+        (database::READY, database::CREATING) => {
             databases::set_status(&state.db, stored.id, database::READY, None, body.port).await?;
             restart_attached(&state, stored.id).await?;
             state.notify_agents();
         }
-        database::FAILED if stored.status != database::READY => {
-            // A database that could not be dropped is still there.
-            let status = if stored.status == database::DELETING {
-                database::READY
-            } else {
-                database::FAILED
-            };
-            databases::set_status(&state.db, stored.id, status, body.message.as_deref(), None)
-                .await?;
+        (database::FAILED, database::CREATING) => {
+            databases::set_status(
+                &state.db,
+                stored.id,
+                database::FAILED,
+                body.message.as_deref(),
+                None,
+            )
+            .await?;
         }
+        (database::FAILED, database::DELETING) => {
+            // It could not be dropped yet. It stays marked for deletion,
+            // with the reason, and the agent tries again.
+            databases::set_status(
+                &state.db,
+                stored.id,
+                database::DELETING,
+                body.message.as_deref(),
+                stored.port,
+            )
+            .await?;
+        }
+        // An answer about a state the database has since left.
         _ => {}
     }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
@@ -545,11 +649,23 @@ pub async fn agent_upload_backup(
     payload: web::Payload,
 ) -> ApiResult<HttpResponse> {
     let id = path.into_inner();
-    let database_id = databases::backup_for_agent(&state.db, agent.id, id)
+    let (database_id, status) = databases::backup_state_for_agent(&state.db, agent.id, id)
         .await?
         .ok_or_else(|| ApiError::not_found("Backup not found"))?;
-    let size = save_body(payload, &state.backup_path(database_id, id)).await?;
-    databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
+    // A backup that is stored is never written over.
+    if status != database::PENDING {
+        return Err(ApiError::conflict("That backup is already finished"));
+    }
+    let size = save_body(payload, &state.backup_path(database_id, id), None).await?;
+    if !databases::finish_backup(&state.db, id, database::READY, size as i64, None).await? {
+        // Deleted while it was being sent: nothing must be left behind.
+        if databases::backup_state_for_agent(&state.db, agent.id, id)
+            .await?
+            .is_none()
+        {
+            let _ = tokio::fs::remove_file(state.backup_path(database_id, id)).await;
+        }
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "size": size })))
 }
 
@@ -597,6 +713,17 @@ pub async fn agent_restore_done(
     } else {
         database::FAILED
     };
-    databases::finish_restore(&state.db, id, status, body.message.as_deref()).await?;
+    let finished =
+        databases::finish_restore(&state.db, id, status, body.message.as_deref()).await?;
+    // A restore that failed changed nothing, so the copy of what was there
+    // before is a copy of what is still there. It would only take up room
+    // and look like something to go back to.
+    if finished
+        && !body.ok
+        && let Some((database_id, safety)) = databases::restore_safety(&state.db, id).await?
+    {
+        databases::delete_backup(&state.db, safety).await?;
+        let _ = tokio::fs::remove_file(state.backup_path(database_id, safety)).await;
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
 }

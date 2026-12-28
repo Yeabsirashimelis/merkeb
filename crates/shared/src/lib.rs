@@ -226,13 +226,56 @@ pub struct AppInfo {
     pub release: Option<i64>,
     pub restarts: i64,
     pub health: Option<String>,
+    /// Version of the release that is answering requests right now.
+    #[serde(default)]
+    pub serving: Option<i64>,
     pub domains: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+/// The settings of a release that are stored together rather than each in
+/// a column of its own.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+pub struct ReleaseSettings {
+    #[serde(default)]
+    pub install: Option<String>,
+    #[serde(default)]
+    pub persist: Vec<String>,
+    #[serde(default)]
+    pub memory: Option<i64>,
+    #[serde(default)]
+    pub start_timeout: Option<i64>,
+    #[serde(default)]
+    pub worker: bool,
+    #[serde(default)]
+    pub flexible_port: bool,
+}
+
+impl ReleaseConfig {
+    pub fn settings(&self) -> ReleaseSettings {
+        ReleaseSettings {
+            install: self.install.clone(),
+            persist: self.persist.clone(),
+            memory: self.memory,
+            start_timeout: self.start_timeout,
+            worker: self.worker,
+            flexible_port: self.flexible_port,
+        }
+    }
+
+    pub fn apply_settings(&mut self, settings: ReleaseSettings) {
+        self.install = settings.install;
+        self.persist = settings.persist;
+        self.memory = settings.memory;
+        self.start_timeout = settings.start_timeout;
+        self.worker = settings.worker;
+        self.flexible_port = settings.flexible_port;
+    }
+}
+
 /// Everything needed to build and run one release of an app.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub struct ReleaseConfig {
     pub command: String,
     #[serde(default)]
@@ -258,6 +301,27 @@ pub struct ReleaseConfig {
     /// `command` is empty and the agent serves the files itself.
     #[serde(default)]
     pub static_dir: Option<String>,
+    /// Command that installs dependencies. It runs before `build`, and is
+    /// skipped when nothing it depends on changed since the last release.
+    #[serde(default)]
+    pub install: Option<String>,
+    /// Files and directories, relative to the project, that are kept from
+    /// one release to the next: uploads, a SQLite file.
+    #[serde(default)]
+    pub persist: Vec<String>,
+    /// Most memory the app may use, in megabytes.
+    #[serde(default)]
+    pub memory: Option<i64>,
+    /// Seconds a new release gets to start listening before the deploy fails.
+    #[serde(default)]
+    pub start_timeout: Option<i64>,
+    /// A background worker: it listens on no port and gets no address.
+    #[serde(default)]
+    pub worker: bool,
+    /// The server chose the port, so the agent may run a new release on
+    /// another one beside the old release and switch traffic over.
+    #[serde(default)]
+    pub flexible_port: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -376,6 +440,14 @@ pub struct AppReport {
     pub restarts: i64,
     pub health: Option<String>,
     pub message: Option<String>,
+    /// Version of the release that is answering requests right now. It
+    /// differs from the deployed one while a deploy is under way or failed.
+    #[serde(default)]
+    pub serving: Option<i64>,
+    /// The port it answers on. An app reached through the proxy may be on
+    /// another port than its release asked for.
+    #[serde(default)]
+    pub port: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -395,6 +467,9 @@ pub struct LogLine {
     pub app_id: Uuid,
     pub stream: String,
     pub message: String,
+    /// When the line was written, so a late delivery keeps its real time.
+    #[serde(default)]
+    pub at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

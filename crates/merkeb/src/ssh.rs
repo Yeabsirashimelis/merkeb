@@ -21,6 +21,18 @@ pub struct RemoteInfo {
     pub arch: String,
 }
 
+/// How often a connection that could not be made is tried again. Setting a
+/// server up takes several connections, and on a poor line one of them
+/// failing must not undo the rest.
+const ATTEMPTS: u32 = 4;
+/// The exit status `ssh` keeps for its own failures, as opposed to those of
+/// the command it ran.
+const SSH_FAILED: i32 = 255;
+
+fn pause_before(attempt: u32) {
+    std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt) * 3));
+}
+
 /// Quote a value for a POSIX shell.
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
@@ -41,7 +53,14 @@ impl Remote {
             .arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg("ConnectTimeout=15");
+            .arg("ConnectTimeout=15")
+            .arg("-o")
+            .arg("ConnectionAttempts=2")
+            // Notice a line that went dead instead of waiting on it forever.
+            .arg("-o")
+            .arg("ServerAliveInterval=15")
+            .arg("-o")
+            .arg("ServerAliveCountMax=4");
         if let Some(port) = self.port {
             command.arg("-p").arg(port.to_string());
         }
@@ -62,13 +81,21 @@ impl Remote {
 
     /// Run a command and return what it printed.
     pub fn run(&self, command: &str) -> Result<String> {
-        let output = self
-            .ssh()
-            .arg(command)
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(Self::spawn_error)?;
+        let mut attempt = 1;
+        let output = loop {
+            let output = self
+                .ssh()
+                .arg(command)
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(Self::spawn_error)?;
+            if output.status.code() != Some(SSH_FAILED) || attempt >= ATTEMPTS {
+                break output;
+            }
+            pause_before(attempt);
+            attempt += 1;
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -105,14 +132,28 @@ impl Remote {
 
     /// Copy a local file to the server by streaming it through ssh.
     pub fn put(&self, local: &Path, remote_path: &str) -> Result<()> {
-        let file = std::fs::File::open(local)
-            .with_context(|| format!("Failed to open {}", local.display()))?;
-        let status = self
-            .ssh()
-            .arg(format!("cat > {}", shell_quote(remote_path)))
-            .stdin(Stdio::from(file))
-            .status()
-            .map_err(Self::spawn_error)?;
+        let mut attempt = 1;
+        let status = loop {
+            let file = std::fs::File::open(local)
+                .with_context(|| format!("Failed to open {}", local.display()))?;
+            // Written whole or not at all, so a copy that was cut short is
+            // never taken for the file.
+            let status = self
+                .ssh()
+                .arg(format!(
+                    "cat > {path}.part && mv -f {path}.part {path}",
+                    path = shell_quote(remote_path)
+                ))
+                .stdin(Stdio::from(file))
+                .status()
+                .map_err(Self::spawn_error)?;
+            if status.code() != Some(SSH_FAILED) || attempt >= ATTEMPTS {
+                break status;
+            }
+            output::warn("The connection dropped. Trying again…");
+            pause_before(attempt);
+            attempt += 1;
+        };
         if !status.success() {
             bail!("Could not copy {} to the server", local.display());
         }
@@ -128,6 +169,43 @@ impl Remote {
         } else {
             "sudo -n bash -s"
         };
+        let mut attempt = 1;
+        let (status, captured, errors) = loop {
+            let (status, captured, errors) = self.script_once(script, shell)?;
+            // Tried again only when the script never started: one that was
+            // cut off halfway has already changed the server.
+            let never_started = status.code() == Some(SSH_FAILED) && captured.is_empty();
+            if !never_started || attempt >= ATTEMPTS {
+                break (status, captured, errors);
+            }
+            output::warn("The connection dropped. Trying again…");
+            pause_before(attempt);
+            attempt += 1;
+        };
+
+        if !status.success() || !captured.contains("-----MERKEB-DONE-----") {
+            if errors.iter().any(|l| l.contains("sudo:")) {
+                bail!(
+                    "{} cannot use sudo without a password. Connect as root, or allow passwordless sudo for that user.",
+                    self.target
+                );
+            }
+            if status.code() == Some(SSH_FAILED) && !captured.is_empty() {
+                bail!(
+                    "The connection to {} dropped while it was being set up. Run the same command again: it picks up where things are.",
+                    self.target
+                );
+            }
+            bail!("The installation on {} did not finish.", self.target);
+        }
+        Ok(captured)
+    }
+
+    fn script_once(
+        &self,
+        script: &str,
+        shell: &str,
+    ) -> Result<(std::process::ExitStatus, String, Vec<String>)> {
         let mut child = self
             .ssh()
             .arg(shell)
@@ -169,17 +247,7 @@ impl Remote {
         let status = child.wait().context("waiting for ssh")?;
         let _ = writer.join();
         let errors = errors.join().unwrap_or_default();
-
-        if !status.success() || !captured.contains("-----MERKEB-DONE-----") {
-            if errors.iter().any(|l| l.contains("sudo:")) {
-                bail!(
-                    "{} cannot use sudo without a password. Connect as root, or allow passwordless sudo for that user.",
-                    self.target
-                );
-            }
-            bail!("The installation on {} did not finish.", self.target);
-        }
-        Ok(captured)
+        Ok((status, captured, errors))
     }
 }
 

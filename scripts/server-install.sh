@@ -8,12 +8,21 @@
 #   ROLE=agent SERVER_URL=https://merkeb.example.com:8443 API_KEY=... \
 #     DOWNLOAD_URL=https://.../merkeb-linux-x86_64.tar.gz bash server-install.sh
 #
-# Running it again is safe: it replaces binaries and configuration in place.
+# Who runs as what:
+#
+#   merkebd        the user `merkeb`. Its data (accounts, keys, backups) is in
+#                  /var/lib/merkeb/server, which only that user can open.
+#   merkeb-agent   root. It creates a system user for every app and starts the
+#                  app as that user in a systemd unit of its own, so an app
+#                  can read neither merkeb's files nor another app's.
+#   PostgreSQL     its tools are run by the agent as the user `merkeb`, the
+#                  only one PostgreSQL lets create databases.
 set -euo pipefail
 
 ROLE="${ROLE:-}"                  # control | agent | upgrade
 BIN_DIR="${BIN_DIR:-}"            # directory holding already uploaded binaries, or
 DOWNLOAD_URL="${DOWNLOAD_URL:-}"  # archive to download them from
+DOWNLOAD_SHA256="${DOWNLOAD_SHA256:-}" # what the archive's SHA-256 must be
 PUBLIC_HOST="${PUBLIC_HOST:-}"    # control: name or address clients connect to
 API_PORT="${API_PORT:-8443}"      # control: port merkebd listens on
 SERVER_URL="${SERVER_URL:-}"      # agent: where merkebd is
@@ -23,30 +32,71 @@ WITH_PROXY="${WITH_PROXY:-yes}"   # agent: install Caddy so apps can have domain
 WITH_SWAP="${WITH_SWAP:-yes}"     # agent: add swap space when memory is short
 
 PREFIX=/usr/local/bin
+LIB=/usr/local/lib/merkeb
 ETC=/etc/merkeb
 DATA=/var/lib/merkeb
 RUN_USER=merkeb
 CADDY_DIR="$ETC/caddy"
+CADDY_FILE=/etc/caddy/Caddyfile
+# Only root and Caddy can open this, unlike the port Caddy takes commands
+# on by default, which every program on the server can reach.
+CADDY_ADMIN="unix//run/caddy/admin.sock"
 
 say() { echo "==> $*"; }
+warn() { echo "warning: $*" >&2; }
 fail() { echo "error: $*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || fail "this script must run as root"
 [ "$(uname -s)" = "Linux" ] || fail "only Linux servers are supported"
 [ -d /run/systemd/system ] || fail "systemd is required, and it is not running on this server"
 
-# Copy the named binaries into place. A running service keeps its old file
-# until it is restarted, because the new one is moved over it in one step.
+# Install packages with the package manager this system has: the names for
+# apt, for dnf and for pacman. What the package manager printed is shown
+# when it fails, and only then.
+packages() {
+    local apt="$1" dnf="$2" pacman="$3" log status=0
+    log="$(mktemp)"
+    if command -v apt-get >/dev/null; then
+        # A new server is often still installing its first updates. Wait
+        # for that instead of failing on the lock it holds.
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update >"$log" 2>&1 || true
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y $apt >>"$log" 2>&1 || status=$?
+    elif command -v dnf >/dev/null; then
+        # shellcheck disable=SC2086
+        dnf install -y $dnf >"$log" 2>&1 || status=$?
+    elif command -v pacman >/dev/null; then
+        # shellcheck disable=SC2086
+        pacman -Sy --noconfirm --needed $pacman >"$log" 2>&1 || status=$?
+    else
+        echo "this system has none of apt-get, dnf and pacman" >"$log"
+        status=1
+    fi
+    if [ "$status" != "0" ]; then
+        echo "The package manager said:" >&2
+        tail -n 15 "$log" | sed 's/^/    /' >&2
+    fi
+    rm -f "$log"
+    return "$status"
+}
+
+# Copy the named binaries into place. The files they replace are kept as
+# `.<name>.old`, to go back to. A running service keeps its old file until
+# it is restarted, because the new one is moved over it in one step.
 install_binaries() {
     local work src file
     work="$(mktemp -d)"
     if [ -n "$BIN_DIR" ]; then
         src="$BIN_DIR"
     elif [ -n "$DOWNLOAD_URL" ]; then
-        command -v curl >/dev/null || fail "curl is needed to download merkeb"
+        command -v curl >/dev/null || packages curl curl curl || fail "curl is needed to download merkeb"
         say "Downloading $DOWNLOAD_URL"
         curl -fsSL --retry 3 "$DOWNLOAD_URL" -o "$work/release.tar.gz" \
             || fail "could not download $DOWNLOAD_URL"
+        if [ -n "$DOWNLOAD_SHA256" ]; then
+            echo "$DOWNLOAD_SHA256  $work/release.tar.gz" | sha256sum -c --status \
+                || fail "the downloaded file is not the one that was published (its checksum differs). Nothing was installed."
+        fi
         tar -xzf "$work/release.tar.gz" -C "$work"
         src="$work"
     else
@@ -56,6 +106,15 @@ install_binaries() {
     for name in "$@"; do
         file="$(find "$src" -maxdepth 2 -type f -name "$name" | head -n 1)"
         [ -n "$file" ] || fail "$name is missing from the uploaded files"
+        # It must run here before it replaces anything: a file for another
+        # kind of processor, or a broken upload, is found out now.
+        chmod 755 "$file"
+        timeout 10 "$file" --version >/dev/null 2>&1 </dev/null \
+            || fail "$name does not run on this server ($(uname -m)). Nothing was changed."
+    done
+    for name in "$@"; do
+        file="$(find "$src" -maxdepth 2 -type f -name "$name" | head -n 1)"
+        [ ! -f "$PREFIX/$name" ] || cp -pf "$PREFIX/$name" "$PREFIX/.$name.old"
         install -m 0755 "$file" "$PREFIX/.$name.new"
         mv -f "$PREFIX/.$name.new" "$PREFIX/$name"
         say "Installed $PREFIX/$name ($(timeout 5 "$PREFIX/$name" --version 2>/dev/null </dev/null || echo "version unknown"))"
@@ -68,14 +127,22 @@ install_binaries() {
     esac
 }
 
+# Put back the binary that was there before `install_binaries`.
+restore_binary() {
+    [ -f "$PREFIX/.$1.old" ] || return 1
+    cp -pf "$PREFIX/.$1.old" "$PREFIX/.$1.new" && mv -f "$PREFIX/.$1.new" "$PREFIX/$1"
+}
+
 ensure_user() {
     if ! id -u "$RUN_USER" >/dev/null 2>&1; then
-        useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin "$RUN_USER"
+        useradd --system --user-group --no-create-home --home-dir "$DATA" \
+            --shell /usr/sbin/nologin "$RUN_USER"
         say "Created user $RUN_USER"
     fi
     mkdir -p "$ETC" "$DATA"
-    chown "$RUN_USER:$RUN_USER" "$DATA"
-    chmod 750 "$DATA"
+    # Everyone may pass through to what is theirs; nobody may look around.
+    chown root:root "$DATA" "$ETC"
+    chmod 711 "$DATA"
     chmod 755 "$ETC"
 }
 
@@ -89,20 +156,19 @@ wait_for_port() {
     done
 }
 
-install_control() {
-    [ -n "$PUBLIC_HOST" ] || fail "PUBLIC_HOST is required for the control server"
-    ensure_user
-    install_binaries merkebd
+# The program listening on a TCP port, or nothing.
+listener_on() {
+    command -v ss >/dev/null || return 0
+    ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
+}
 
-    cat > "$ETC/merkebd.env" <<EOF
-# Written by the merkeb installer.
-MERKEB_BIND=0.0.0.0:$API_PORT
-MERKEB_DATA_DIR=$DATA/server
-MERKEB_TLS=auto
-MERKEB_TLS_HOSTS=$PUBLIC_HOST
-EOF
-    chown "root:$RUN_USER" "$ETC/merkebd.env"
-    chmod 640 "$ETC/merkebd.env"
+# ── The control server ─────────────────────────────────────────────────────
+
+write_control_unit() {
+    mkdir -p "$DATA/server"
+    chown -R "$RUN_USER:$RUN_USER" "$DATA/server"
+    # Accounts, the key that seals secrets and every backup are in here.
+    chmod -R go-rwx "$DATA/server"
 
     cat > /etc/systemd/system/merkebd.service <<EOF
 [Unit]
@@ -112,16 +178,62 @@ Wants=network-online.target
 
 [Service]
 User=$RUN_USER
-WorkingDirectory=$DATA
+Group=$RUN_USER
+WorkingDirectory=$DATA/server
 EnvironmentFile=$ETC/merkebd.env
 ExecStart=$PREFIX/merkebd
 Restart=always
 RestartSec=2
+LimitNOFILE=65536
+# What it writes is for itself alone, and it can write nowhere else.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$DATA/server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
+}
 
+install_control() {
+    [ -n "$PUBLIC_HOST" ] || fail "PUBLIC_HOST is required for the control server"
+    local taken
+    taken="$(listener_on "$API_PORT")"
+    if [ -n "$taken" ] && [ "$taken" != "merkebd" ]; then
+        fail "port $API_PORT is already used by '$taken' on this server. Choose another with --port."
+    fi
+    ensure_user
+    install_binaries merkebd
+
+    # Settings somebody added by hand survive setting up again, and so does
+    # a choice of certificate other than the one merkeb makes itself.
+    local file="$ETC/merkebd.env" kept="" tls="MERKEB_TLS=auto"
+    if [ -f "$file" ]; then
+        kept="$(grep -Ev '^(#|$|MERKEB_BIND=|MERKEB_DATA_DIR=|MERKEB_TLS=|MERKEB_TLS_HOSTS=)' "$file" || true)"
+        tls="$(grep -E '^MERKEB_TLS=' "$file" | tail -n 1 || true)"
+        [ -n "$tls" ] || tls="MERKEB_TLS=auto"
+    fi
+    {
+        echo "# Written by the merkeb installer. Lines added below are kept."
+        echo "MERKEB_BIND=0.0.0.0:$API_PORT"
+        echo "MERKEB_DATA_DIR=$DATA/server"
+        echo "$tls"
+        echo "MERKEB_TLS_HOSTS=$PUBLIC_HOST"
+        [ -z "$kept" ] || echo "$kept"
+    } > "$file.new"
+    chown "root:$RUN_USER" "$file.new"
+    chmod 640 "$file.new"
+    mv -f "$file.new" "$file"
+
+    write_control_unit
     systemctl daemon-reload
     systemctl enable --quiet merkebd
     systemctl restart merkebd
@@ -132,44 +244,124 @@ EOF
     say "merkebd is running on port $API_PORT"
 
     # The client pins this certificate, so hand it back.
-    echo "-----MERKEB-CERTIFICATE-----"
-    cat "$DATA/server/tls/server.crt"
-    echo "-----MERKEB-CERTIFICATE-END-----"
+    if [ -f "$DATA/server/tls/server.crt" ]; then
+        echo "-----MERKEB-CERTIFICATE-----"
+        cat "$DATA/server/tls/server.crt"
+        echo "-----MERKEB-CERTIFICATE-END-----"
+    fi
 }
 
-# Install Caddy and make it load the site files the agent writes.
+# ── The agent ──────────────────────────────────────────────────────────────
+
+# Make Caddy take commands on a socket instead of a local port. Returns 1
+# when the Caddyfile already chooses for itself.
+secure_caddy_admin() {
+    grep -qF "admin $CADDY_ADMIN" "$CADDY_FILE" 2>/dev/null && return 0
+    if grep -Eq '^[[:space:]]*admin[[:space:]]' "$CADDY_FILE" 2>/dev/null; then
+        return 1
+    fi
+    local first new
+    new="$(mktemp)"
+    first="$(grep -Ev '^[[:space:]]*(#|$)' "$CADDY_FILE" 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+    if [ "$first" = "{" ]; then
+        # There are global options already: this one joins them.
+        awk -v line="	admin $CADDY_ADMIN" '
+            !done && /^[[:space:]]*\{[[:space:]]*$/ { print; print line; done = 1; next }
+            { print }' "$CADDY_FILE" > "$new"
+    else
+        {
+            echo "# Added by merkeb: Caddy takes commands on a socket only root can open."
+            echo "{"
+            echo "	admin $CADDY_ADMIN"
+            echo "}"
+            echo
+            cat "$CADDY_FILE" 2>/dev/null || true
+        } > "$new"
+    fi
+    cat "$new" > "$CADDY_FILE"
+    rm -f "$new"
+}
+
+# Install Caddy and make it load the site files the agent writes. Prints
+# the lines for the agent's configuration.
 setup_proxy() {
+    local taken port
     if ! command -v caddy >/dev/null; then
+        # Something else serves the web here. Taking its ports would break
+        # it, and Caddy could not start anyway.
+        for port in 80 443; do
+            taken="$(listener_on "$port")"
+            if [ -n "$taken" ]; then
+                warn "'$taken' already listens on port $port, so Caddy was not installed and merkeb will not serve app domains here."
+                warn "Apps still run, each on its own port: point '$taken' at them, or stop it and set the server up again."
+                return 1
+            fi
+        done
         say "Installing Caddy"
-        if command -v apt-get >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy >/dev/null 2>&1 || true
-        elif command -v dnf >/dev/null; then
-            dnf install -y -q caddy >/dev/null 2>&1 || true
-        elif command -v pacman >/dev/null; then
-            pacman -S --noconfirm --quiet caddy >/dev/null 2>&1 || true
-        fi
+        packages caddy caddy caddy || true
     fi
     if ! command -v caddy >/dev/null; then
-        echo "warning: Caddy could not be installed automatically. Apps will run, but domains" >&2
-        echo "warning: will not be served. Install Caddy and run the installer again." >&2
+        warn "Caddy could not be installed. Apps will run, but their domains will not be served."
+        warn "Install Caddy (https://caddyserver.com/docs/install) and set the server up again."
         return 1
     fi
 
-    mkdir -p "$CADDY_DIR" /etc/caddy
-    chown "$RUN_USER:$RUN_USER" "$CADDY_DIR"
-    chmod 755 "$CADDY_DIR"
+    mkdir -p "$CADDY_DIR" /etc/caddy /etc/systemd/system/caddy.service.d
+    [ -f "$CADDY_FILE" ] || : > "$CADDY_FILE"
     [ -f "$CADDY_DIR/apps.caddy" ] || echo "# No apps yet." > "$CADDY_DIR/apps.caddy"
-    chown "$RUN_USER:$RUN_USER" "$CADDY_DIR/apps.caddy"
+    # Only the agent, which is root, writes what Caddy serves.
+    chown -R root:root "$CADDY_DIR"
+    chmod 755 "$CADDY_DIR"
+    chmod 644 "$CADDY_DIR"/*.caddy
+
+    local before admin_ok=yes restart=no dropin=/etc/systemd/system/caddy.service.d/merkeb.conf
+    before="$(mktemp)"
+    cp -p "$CADDY_FILE" "$before"
+    [ -f "$dropin" ] || restart=yes
 
     # Keep whatever the server already serves and add our sites to it.
     local import_line="import $CADDY_DIR/*.caddy"
-    if ! grep -qF "$import_line" /etc/caddy/Caddyfile 2>/dev/null; then
-        printf '\n# Sites of apps deployed with merkeb.\n%s\n' "$import_line" >> /etc/caddy/Caddyfile
+    if ! grep -qF "$import_line" "$CADDY_FILE"; then
+        printf '\n# Sites of apps deployed with merkeb.\n%s\n' "$import_line" >> "$CADDY_FILE"
     fi
+    secure_caddy_admin || admin_ok=no
+    cat > "$dropin" <<EOF
+# Written by the merkeb installer: a place for Caddy's command socket.
+[Service]
+RuntimeDirectory=caddy
+RuntimeDirectoryMode=0750
+EOF
 
+    if ! caddy validate --config "$CADDY_FILE" --adapter caddyfile >/dev/null 2>&1; then
+        local problem
+        problem="$(caddy validate --config "$CADDY_FILE" --adapter caddyfile 2>&1 | tail -n 3)"
+        cat "$before" > "$CADDY_FILE"
+        rm -f "$before" "$dropin"
+        warn "Caddy does not accept its configuration with merkeb's sites added, so $CADDY_FILE was left as it was:"
+        warn "$problem"
+        warn "merkeb will not serve app domains on this server until that is fixed and the server is set up again."
+        return 1
+    fi
+    cmp -s "$before" "$CADDY_FILE" || restart=yes
+    rm -f "$before"
+
+    systemctl daemon-reload
     systemctl enable --quiet caddy 2>/dev/null || true
-    systemctl restart caddy || { echo "warning: Caddy did not start; check 'journalctl -u caddy'" >&2; return 1; }
+    systemctl is-active --quiet caddy || restart=yes
+    # Restarting drops every connection to every site: only when something
+    # changed, which on an upgrade is the exception.
+    if [ "$restart" = "yes" ] && ! systemctl restart caddy; then
+        journalctl -u caddy -n 10 --no-pager >&2 || true
+        warn "Caddy did not start. Apps will run, but their domains will not be served."
+        return 1
+    fi
+    if [ "$admin_ok" = "yes" ]; then
+        PROXY_LINES="caddy_dir = \"$CADDY_DIR\"
+caddy_reload = \"caddy reload --config $CADDY_FILE --adapter caddyfile --address $CADDY_ADMIN\""
+    else
+        warn "$CADDY_FILE sets Caddy's 'admin' address itself, so merkeb left it. If it is a local port, every app on this server can change what Caddy serves."
+        PROXY_LINES="caddy_dir = \"$CADDY_DIR\""
+    fi
     say "Caddy is running and serves app domains"
 }
 
@@ -185,7 +377,7 @@ ensure_swap() {
     [ ! -e /swapfile ] || return 0
     free="$(df -Pm / | awk 'NR == 2 {print $4}')"
     if [ "$free" -lt 6000 ]; then
-        echo "warning: this server has ${memory} MB of memory and too little free disk for swap space. Large builds may run out of memory." >&2
+        warn "this server has ${memory} MB of memory and too little free disk for swap space. Large builds may run out of memory."
         return 0
     fi
 
@@ -198,7 +390,7 @@ ensure_swap() {
         say "Small server (${memory} MB of memory): added 2 GB of swap space for builds"
     else
         rm -f /swapfile
-        echo "warning: swap space could not be turned on. Large builds may run out of memory." >&2
+        warn "swap space could not be turned on. Large builds may run out of memory."
     fi
 }
 
@@ -209,27 +401,16 @@ ensure_build_tools() {
         return 0
     fi
     say "Installing build tools (compiler, make, git)"
-    if command -v apt-get >/dev/null; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git >/dev/null 2>&1 || true
-    elif command -v dnf >/dev/null; then
-        dnf install -y -q gcc gcc-c++ make git >/dev/null 2>&1 || true
-    elif command -v pacman >/dev/null; then
-        pacman -S --noconfirm --quiet --needed base-devel git >/dev/null 2>&1 || true
-    fi
-    if ! command -v cc >/dev/null; then
-        echo "warning: build tools could not be installed. Apps whose packages compile native code will fail to build." >&2
-    fi
+    packages "build-essential git" "gcc gcc-c++ make git" "base-devel git" \
+        || warn "build tools could not be installed. Apps whose packages compile native code will fail to build."
 }
 
-# Let the agent install PostgreSQL the first time a database is asked for.
-# The agent has no privileges: it may run this one script as root, which
-# takes no arguments, and afterwards creates databases as a PostgreSQL role
-# that can do nothing else.
+# The script the agent runs the first time a database is asked for. It
+# installs PostgreSQL and gives the agent a role in it that may create
+# databases and nothing more. Safe to run again: it only adds what is missing.
 ensure_database_installer() {
-    local dir=/usr/local/lib/merkeb
-    mkdir -p "$dir"
-    cat > "$dir/install-postgres" <<'INSTALLER'
+    mkdir -p "$LIB"
+    cat > "$LIB/install-postgres" <<'INSTALLER'
 #!/bin/sh
 # Installs PostgreSQL and gives the merkeb agent a role in it that may
 # create databases. Written by the merkeb installer; run by the agent.
@@ -239,13 +420,13 @@ export DEBIAN_FRONTEND=noninteractive
 
 if ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq >/dev/null 2>&1 || true
-        apt-get install -y -qq postgresql >/dev/null
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y postgresql >/dev/null
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y -q postgresql-server >/dev/null
+        dnf install -y postgresql-server >/dev/null
         [ -f /var/lib/pgsql/data/PG_VERSION ] || postgresql-setup --initdb >/dev/null
     elif command -v pacman >/dev/null 2>&1; then
-        pacman -S --noconfirm --quiet --needed postgresql >/dev/null
+        pacman -Sy --noconfirm --needed postgresql >/dev/null
         [ -f /var/lib/postgres/data/PG_VERSION ] || su postgres -s /bin/sh -c "initdb -D /var/lib/postgres/data" >/dev/null
     else
         echo "PostgreSQL cannot be installed here: no apt-get, dnf or pacman" >&2
@@ -269,49 +450,130 @@ done
 if [ "$(echo "SELECT 1 FROM pg_roles WHERE rolname = 'RUN_USER'" | run_sql)" != "1" ]; then
     echo "CREATE ROLE RUN_USER LOGIN CREATEROLE CREATEDB" | run_sql
 fi
+# The users of the databases merkeb creates are all members of this role,
+# which is how the login rule below applies to them and to nobody else.
+if [ "$(echo "SELECT 1 FROM pg_roles WHERE rolname = 'RUN_USER_apps'" | run_sql)" != "1" ]; then
+    echo "CREATE ROLE RUN_USER_apps NOLOGIN ADMIN RUN_USER" | run_sql
+fi
+run_sql <<'SQL'
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN
+        SELECT rolname FROM pg_roles
+        WHERE rolcanlogin AND NOT rolsuper
+          AND rolname NOT IN ('RUN_USER', 'RUN_USER_apps') AND rolname NOT LIKE 'pg\_%'
+          AND pg_has_role('RUN_USER', oid, 'MEMBER')
+          AND NOT pg_has_role(oid, 'RUN_USER_apps', 'MEMBER')
+    LOOP
+        EXECUTE format('GRANT RUN_USER_apps TO %I', r.rolname);
+    END LOOP;
+END $$;
+SQL
 
-# Apps connect over localhost with a password. Some systems only allow the
-# system user of the same name there.
+# Apps connect over localhost with a password. The rule is for the users
+# of merkeb's databases only: how anybody else logs in to a PostgreSQL that
+# was here before is not touched.
 hba="$(echo "SHOW hba_file" | run_sql)"
-if [ -f "$hba" ] && ! grep -Eq '^host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1/32[[:space:]]+(scram-sha-256|md5)' "$hba"; then
+if [ -f "$hba" ] && ! grep -qF "+RUN_USER_apps" "$hba"; then
     new="$(mktemp)"
     {
-        echo "# Added by merkeb: apps connect over localhost with a password."
-        echo "host all all 127.0.0.1/32 md5"
-        echo "host all all ::1/128 md5"
-        cat "$hba"
+        echo "# Added by merkeb: the users of its databases log in over localhost with a password."
+        echo "host all +RUN_USER_apps 127.0.0.1/32 md5"
+        echo "host all +RUN_USER_apps ::1/128 md5"
+        # Without the rule for every user that earlier versions added.
+        awk '
+            /^# Added by merkeb: apps connect over localhost with a password\.$/ { old = 2; next }
+            old > 0 && /^host all all (127\.0\.0\.1\/32|::1\/128) md5$/ { old--; next }
+            { old = 0; print }' "$hba"
     } > "$new"
     cat "$new" > "$hba"
     rm -f "$new"
     echo "SELECT pg_reload_conf()" | run_sql >/dev/null
 fi
 INSTALLER
-    sed -i "s/RUN_USER/$RUN_USER/g" "$dir/install-postgres"
-    chown root:root "$dir/install-postgres"
-    chmod 755 "$dir/install-postgres"
+    sed -i "s/RUN_USER/$RUN_USER/g" "$LIB/install-postgres"
+    chown root:root "$LIB" "$LIB/install-postgres"
+    chmod 755 "$LIB" "$LIB/install-postgres"
 
-    if ! command -v sudo >/dev/null; then
-        if command -v apt-get >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo >/dev/null 2>&1 || true
-        elif command -v dnf >/dev/null; then
-            dnf install -y -q sudo >/dev/null 2>&1 || true
-        elif command -v pacman >/dev/null; then
-            pacman -S --noconfirm --quiet --needed sudo >/dev/null 2>&1 || true
-        fi
+    # The agent used to be let run that script through sudo. It is root now.
+    rm -f /etc/sudoers.d/merkeb-databases
+
+    # A PostgreSQL merkeb already uses: bring it in line with the above.
+    if command -v psql >/dev/null 2>&1 \
+        && [ "$(su postgres -s /bin/sh -c "psql -X -q -tA -c \"SELECT 1 FROM pg_roles WHERE rolname = '$RUN_USER'\"" 2>/dev/null)" = "1" ]; then
+        "$LIB/install-postgres" || warn "the PostgreSQL on this server could not be brought up to date; databases keep working as before."
     fi
-    if [ -d /etc/sudoers.d ]; then
-        local rule=/etc/sudoers.d/merkeb-databases
-        echo "$RUN_USER ALL=(root) NOPASSWD: $dir/install-postgres \"\"" > "$rule.new"
-        chmod 440 "$rule.new"
-        if visudo -cf "$rule.new" >/dev/null 2>&1; then
-            mv "$rule.new" "$rule"
-        else
-            rm -f "$rule.new"
-            echo "warning: could not allow the agent to install PostgreSQL. \`merkeb db create\` will not work on this server." >&2
-        fi
-    else
-        echo "warning: sudo is not available. \`merkeb db create\` will not work on this server." >&2
-    fi
+}
+
+# Hand what an agent that ran as `merkeb` left behind to root. The agent
+# gives each app's own files to the app's user when it starts it.
+secure_agent_data() {
+    mkdir -p "$DATA/agent/apps"
+    # Download caches from when every app's build shared one home
+    # directory. Each app has its own now.
+    rm -rf "$DATA/.cache" "$DATA/.npm"
+    chown root:root "$DATA/agent" "$DATA/agent/apps"
+    chmod 711 "$DATA/agent" "$DATA/agent/apps"
+    local entry
+    for entry in "$DATA/agent"/* "$DATA/agent"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        case "$entry" in
+            "$DATA/agent/apps") ;;
+            # Programs every app runs: readable by all, changed by root only.
+            *) chown -R root:root "$entry" ;;
+        esac
+    done
+    for entry in "$DATA/agent/apps"/*; do
+        [ -d "$entry" ] || continue
+        # One from before apps had users of their own: closed until the
+        # agent opens it to the app's user. The others are in use as they are.
+        [ "$(stat -c %U "$entry")" = "$RUN_USER" ] || continue
+        chown root:root "$entry"
+        chmod 700 "$entry"
+    done
+}
+
+write_agent_unit() {
+    # The agent is root: it starts every app as a user of its own. Apps are
+    # not part of this service. They run in units of their own, so stopping
+    # or upgrading the agent leaves them running, and one app running out
+    # of memory takes down neither the agent nor the others.
+    cat > /etc/systemd/system/merkeb-agent.service <<EOF
+[Unit]
+Description=merkeb agent (runs deployed apps)
+After=network-online.target merkebd.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=$DATA/agent
+Environment=HOME=$DATA/agent
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=$PREFIX/merkeb-agent --config $ETC/agent.toml
+Restart=always
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=45
+OOMPolicy=continue
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+start_agent() {
+    systemctl daemon-reload
+    systemctl enable --quiet merkeb-agent
+    systemctl restart merkeb-agent
+    # One that cannot read its configuration or reach nothing at all ends
+    # within moments and is started again by systemd, over and over.
+    local checks=0
+    while [ "$checks" -lt 4 ]; do
+        sleep 1
+        systemctl is-active --quiet merkeb-agent || return 1
+        checks=$((checks + 1))
+    done
 }
 
 install_agent() {
@@ -322,10 +584,11 @@ install_agent() {
     ensure_swap
     ensure_build_tools
     ensure_database_installer
+    secure_agent_data
 
-    local proxy_lines=""
-    if [ "$WITH_PROXY" = "yes" ] && setup_proxy; then
-        proxy_lines="caddy_dir = \"$CADDY_DIR\""
+    PROXY_LINES=""
+    if [ "$WITH_PROXY" = "yes" ]; then
+        setup_proxy || PROXY_LINES=""
     fi
 
     local ca_line=""
@@ -335,82 +598,110 @@ install_agent() {
         ca_line="ca_cert = \"$ETC/ca.crt\""
     fi
 
-    cat > "$ETC/agent.toml" <<EOF
+    # The key in here lets its holder act as this server.
+    (
+        umask 077
+        cat > "$ETC/agent.toml.new" <<EOF
 # Written by the merkeb installer.
 server = "$SERVER_URL"
 api_key = "$API_KEY"
 data_dir = "$DATA/agent"
 $ca_line
-$proxy_lines
+$PROXY_LINES
 EOF
-    chown "root:$RUN_USER" "$ETC/agent.toml"
-    chmod 640 "$ETC/agent.toml"
+    )
+    chown root:root "$ETC/agent.toml.new"
+    chmod 600 "$ETC/agent.toml.new"
+    mv -f "$ETC/agent.toml.new" "$ETC/agent.toml"
 
-    # KillMode=mixed: the agent gets SIGTERM and stops its apps gracefully;
-    # anything still alive after the timeout is killed.
-    cat > /etc/systemd/system/merkeb-agent.service <<EOF
-[Unit]
-Description=merkeb agent (runs deployed apps)
-After=network-online.target merkebd.service
-Wants=network-online.target
-
-[Service]
-User=$RUN_USER
-WorkingDirectory=$DATA
-Environment=HOME=$DATA
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=$PREFIX/merkeb-agent --config $ETC/agent.toml
-Restart=always
-RestartSec=2
-KillMode=mixed
-TimeoutStopSec=45
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    systemctl enable --quiet merkeb-agent
-    systemctl restart merkeb-agent
-    sleep 1
-    if ! systemctl is-active --quiet merkeb-agent; then
+    write_agent_unit
+    if ! start_agent; then
         journalctl -u merkeb-agent -n 20 --no-pager >&2 || true
         fail "the agent did not start"
     fi
     say "The agent is running"
 }
 
-# Replace the binaries of whatever is installed here and restart it.
-upgrade() {
-    local found=0
-    if [ -f /etc/systemd/system/merkebd.service ]; then
-        found=1
-        if [ -f /etc/systemd/system/merkeb-agent.service ]; then
-            # Both live here: install both before the upload directory is removed.
-            install_binaries merkebd merkeb-agent
-            ensure_swap
-            ensure_build_tools
-            ensure_database_installer
-            systemctl restart merkebd
-            wait_for_port "$(sed -n 's/^MERKEB_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/merkebd.env")" || fail "merkebd did not come back"
-            systemctl restart merkeb-agent
-            say "Upgraded merkebd and the agent"
-            return
-        fi
-        install_binaries merkebd
-        systemctl restart merkebd
+# ── Upgrading ──────────────────────────────────────────────────────────────
+
+upgrade_control() {
+    local port copy="$DATA/server/before-upgrade"
+    port="$(sed -n 's/^MERKEB_BIND=.*:\([0-9]*\)$/\1/p' "$ETC/merkebd.env")"
+    [ -n "$port" ] || fail "$ETC/merkebd.env does not say which port merkebd listens on"
+
+    # A new version may change how its data is stored. Keep a copy from
+    # just before, taken while nothing writes to it.
+    systemctl stop merkebd
+    rm -rf "$copy"
+    mkdir -p "$copy"
+    cp -p "$DATA/server"/merkeb.db* "$copy/" 2>/dev/null || true
+    write_control_unit
+
+    systemctl daemon-reload
+    systemctl start merkebd || true
+    if wait_for_port "$port"; then
         say "Upgraded merkebd"
+        return 0
     fi
-    if [ -f /etc/systemd/system/merkeb-agent.service ]; then
-        found=1
-        install_binaries merkeb-agent
-        ensure_swap
-        ensure_build_tools
-        ensure_database_installer
-        systemctl restart merkeb-agent
+
+    journalctl -u merkebd -n 20 --no-pager >&2 || true
+    warn "the new merkebd did not start. Going back to the version that was running."
+    systemctl stop merkebd || true
+    if restore_binary merkebd; then
+        rm -f "$DATA/server"/merkeb.db*
+        cp -p "$copy"/merkeb.db* "$DATA/server/" 2>/dev/null || true
+        chown -R "$RUN_USER:$RUN_USER" "$DATA/server"
+        systemctl start merkebd || true
+        if wait_for_port "$port"; then
+            fail "the upgrade was undone: merkebd runs the earlier version again, with its data as it was"
+        fi
+    fi
+    fail "merkebd does not start, with the new version or the earlier one. See 'journalctl -u merkebd'."
+}
+
+upgrade_agent() {
+    ensure_user
+    ensure_build_tools
+    ensure_database_installer
+    secure_agent_data
+
+    # A server that serves app domains: the same care for Caddy as a new one.
+    if grep -q '^caddy_dir' "$ETC/agent.toml" 2>/dev/null; then
+        PROXY_LINES=""
+        if setup_proxy && [ -n "$PROXY_LINES" ]; then
+            grep -Ev '^(caddy_dir|caddy_reload)[[:space:]]*=' "$ETC/agent.toml" > "$ETC/agent.toml.new"
+            printf '%s\n' "$PROXY_LINES" >> "$ETC/agent.toml.new"
+            mv -f "$ETC/agent.toml.new" "$ETC/agent.toml"
+        fi
+    fi
+    chown root:root "$ETC/agent.toml"
+    chmod 600 "$ETC/agent.toml"
+
+    write_agent_unit
+    if start_agent; then
         say "Upgraded the agent"
+        return 0
     fi
-    [ "$found" = "1" ] || fail "merkeb is not installed on this server"
+    journalctl -u merkeb-agent -n 20 --no-pager >&2 || true
+    warn "the new agent did not start. Going back to the version that was running."
+    if restore_binary merkeb-agent && start_agent; then
+        fail "the upgrade of the agent was undone: it runs the earlier version again"
+    fi
+    fail "the agent does not start, with the new version or the earlier one. See 'journalctl -u merkeb-agent'."
+}
+
+# Replace the binaries of whatever is installed here and bring its services,
+# directories and permissions in line with this version.
+upgrade() {
+    local control=no agent=no names=()
+    [ ! -f /etc/systemd/system/merkebd.service ] || { control=yes; names+=(merkebd); }
+    [ ! -f /etc/systemd/system/merkeb-agent.service ] || { agent=yes; names+=(merkeb-agent); }
+    [ "${#names[@]}" -gt 0 ] || fail "merkeb is not installed on this server"
+
+    # All of them before the upload directory is removed.
+    install_binaries "${names[@]}"
+    [ "$control" = "no" ] || upgrade_control
+    [ "$agent" = "no" ] || upgrade_agent
 }
 
 case "$ROLE" in

@@ -266,16 +266,38 @@ pub async fn wait_until_running(
 
         let app: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
 
+        // The state can get here before the lines that explain it: wait for
+        // them, so that what went wrong is on the screen above the verdict.
+        if matches!(app.status, AppStatus::FAILED | AppStatus::CRASHED) {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Ok(lines) = client
+                .get::<Vec<LogEntry>>(&format!("/apps/{app_id}/logs?after={after}&limit=500"))
+                .await
+            {
+                for line in &lines {
+                    output::print_log(line);
+                    after = line.id;
+                }
+            }
+        }
+
         if !app.server_online {
-            output::warn(&format!(
-                "Server '{}' is offline. The app will start when it comes back.",
+            // Not a success: nothing was started, and a script that deploys
+            // must not go on as if it had been.
+            bail!(
+                "Server '{}' is offline, so the release was stored but is not running. It starts by itself when the server is back; check with `merkeb status`.",
                 app.server.as_deref().unwrap_or("?")
-            ));
-            return Ok(app);
+            );
         }
 
         match app.status {
             AppStatus::RUNNING => return Ok(app),
+            AppStatus::FAILED if app.serving.is_some() => {
+                bail!(
+                    "The deploy failed: {}\n  Your site was not interrupted. See the output above, or run `merkeb logs`.",
+                    app.message.as_deref().unwrap_or("no details")
+                );
+            }
             AppStatus::FAILED | AppStatus::CRASHED => {
                 bail!(
                     "The app did not start: {}\n  See the output above, or run `merkeb logs`.",
@@ -318,7 +340,10 @@ pub fn print_running(app: &AppInfo) {
         app.name,
         app.release.unwrap_or(0)
     ));
-    if let Some(port) = app.port {
+    // An app with an address is reached there; its port is the proxy's business.
+    if let Some(port) = app.port
+        && app.domains.is_empty()
+    {
         output::hint(&format!(
             "Listening on port {port} on server '{}'",
             app.server.as_deref().unwrap_or("?")

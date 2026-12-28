@@ -115,6 +115,16 @@ pub async fn delete(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<u64, Error> 
     Ok(result.rows_affected())
 }
 
+/// The port the app's current release listens on.
+pub async fn release_port(db: &Db, app_id: Uuid) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT r.port FROM apps a JOIN releases r ON r.id = a.current_release_id WHERE a.id = $1",
+    )
+    .bind(app_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Name of another running app on the same agent that already uses `port`.
 pub async fn port_conflict(
     db: &Db,
@@ -136,17 +146,22 @@ pub async fn port_conflict(
     row.map(|row| row.try_get("name")).transpose()
 }
 
-/// First port handed to apps that do not ask for one.
-const FIRST_AUTOMATIC_PORT: i64 = 10000;
+/// Ports handed to apps that do not ask for one. The range above it is
+/// the agent's, for a new release to start in beside the old one.
+const AUTOMATIC_PORTS: std::ops::RangeInclusive<i64> = 10000..=19999;
 
 /// A port for an app that left the choice to the server: the one its last
 /// release had, so the port stays the same across deploys, or else the
-/// lowest one no other app on the server is using.
-pub async fn choose_port(db: &Db, agent_id: Uuid, app_id: Uuid) -> Result<i64, Error> {
+/// lowest one no other app on the server is using. `None` when every one
+/// is taken.
+pub async fn choose_port(db: &Db, agent_id: Uuid, app_id: Uuid) -> Result<Option<i64>, Error> {
+    // What the other apps run on, and what their newest release asks for:
+    // an app whose first deploy is still uploading has a port already.
     let rows = sqlx::query(
-        "SELECT r.port FROM apps a
-         JOIN releases r ON r.id = a.current_release_id
-         WHERE a.agent_id = $1 AND a.id != $2",
+        "SELECT r.port FROM apps a JOIN releases r ON r.app_id = a.id
+         WHERE a.agent_id = $1 AND a.id != $2
+           AND (r.id = a.current_release_id
+                OR r.version = (SELECT MAX(version) FROM releases WHERE app_id = a.id))",
     )
     .bind(agent_id)
     .bind(app_id)
@@ -165,13 +180,13 @@ pub async fn choose_port(db: &Db, agent_id: Uuid, app_id: Uuid) -> Result<i64, E
     if let Some(row) = previous {
         let port: i64 = row.try_get("port")?;
         if !taken.contains(&port) {
-            return Ok(port);
+            return Ok(Some(port));
         }
     }
 
-    Ok((FIRST_AUTOMATIC_PORT..=65535)
-        .find(|port| !taken.contains(port))
-        .unwrap_or(FIRST_AUTOMATIC_PORT))
+    Ok(AUTOMATIC_PORTS
+        .into_iter()
+        .find(|port| !taken.contains(port)))
 }
 
 /// Make `release_id` the release that should run, and ask for it to be started.
@@ -477,12 +492,37 @@ mod tests {
         let (_, _, second) = deployed(&db, "alice", "api", 10001).await;
 
         // A redeploy keeps the port the app already has.
-        assert_eq!(choose_port(&db, agent_id, first).await.unwrap(), 10000);
-        assert_eq!(choose_port(&db, agent_id, second).await.unwrap(), 10001);
+        assert_eq!(
+            choose_port(&db, agent_id, first).await.unwrap(),
+            Some(10000)
+        );
+        assert_eq!(
+            choose_port(&db, agent_id, second).await.unwrap(),
+            Some(10001)
+        );
 
         // A new app gets the lowest port nobody holds.
         let third = create(&db, user_id, "worker", agent_id).await.unwrap();
-        assert_eq!(choose_port(&db, agent_id, third).await.unwrap(), 10002);
+        assert_eq!(
+            choose_port(&db, agent_id, third).await.unwrap(),
+            Some(10002)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_app_still_uploading_its_first_release_holds_its_port() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, _) = deployed(&db, "alice", "web", 10000).await;
+
+        // Two new apps deploy for the first time, one just after the other:
+        // the first has a release recorded, with no archive yet.
+        let one = create(&db, user_id, "one", agent_id).await.unwrap();
+        let two = create(&db, user_id, "two", agent_id).await.unwrap();
+        let port = choose_port(&db, agent_id, one).await.unwrap().unwrap();
+        assert_eq!(port, 10001);
+        releases::create(&db, one, &config(port)).await.unwrap();
+
+        assert_eq!(choose_port(&db, agent_id, two).await.unwrap(), Some(10002));
     }
 
     #[tokio::test]

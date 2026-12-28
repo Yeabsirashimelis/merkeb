@@ -18,6 +18,9 @@ pub struct AppState {
     /// What the first account has to present when it is created from
     /// another machine. Only matters until there is an administrator.
     pub setup_token: String,
+    /// Held while a release is recorded, made current or pruned, so that
+    /// two of those at once cannot each decide on what the other changes.
+    pub changes: tokio::sync::Mutex<()>,
     /// Bumped whenever anything an agent should act on changes. Agents wait on
     /// it so they learn about deploys, stops and restarts immediately.
     revision: watch::Sender<u64>,
@@ -44,6 +47,7 @@ impl AppState {
             vault,
             throttle: Throttle::default(),
             setup_token: config_setup_token,
+            changes: tokio::sync::Mutex::new(()),
             revision,
         }
     }

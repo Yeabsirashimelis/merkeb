@@ -532,6 +532,48 @@ pub fn print_running(app: &AppInfo) {
     }
 }
 
+/// Open the app's address the way its visitors will, and say what is in
+/// the way when it does not open. The app itself is running either way.
+async fn check_address(client: &ApiClient, app: &AppInfo) {
+    let Some(url) = public_url(app) else { return };
+    match crate::reach::address(&url).await {
+        crate::reach::Address::Works => {}
+        crate::reach::Address::Unreachable => {
+            let host = url.trim_start_matches("https://");
+            output::warn(&format!(
+                "{url} does not open from this computer: nothing answers on port 443 of the server."
+            ));
+            output::hint(&format!(
+                "Allow incoming TCP 80 and 443 in your hosting provider's firewall (security group, network security group, security list). If {host} is your own domain, check that it points at the server."
+            ));
+        }
+        crate::reach::Address::NoCertificate => {
+            // The agent writes the reason into the app's log once it knows.
+            let reason = client
+                .get::<Vec<LogEntry>>(&format!("/apps/{}/logs?limit=200", app.id))
+                .await
+                .ok()
+                .and_then(|logs| {
+                    logs.into_iter()
+                        .rev()
+                        .find(|line| line.message.contains("has no certificate yet"))
+                        .map(|line| line.message)
+                });
+            match reason {
+                Some(reason) => output::warn(&reason),
+                None => {
+                    output::warn(&format!(
+                        "{url} has no certificate yet, so browsers will refuse it for now."
+                    ));
+                    output::hint(
+                        "The server asks for one as soon as the address exists, which mostly takes under a minute. If it stays this way, `merkeb logs` says why within a few minutes.",
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The address people reach an app at: its own domain when it has one,
 /// otherwise the automatic one.
 pub fn public_url(app: &AppInfo) -> Option<String> {
@@ -755,6 +797,7 @@ async fn release(
     let app = wait_until_running(client, app_id, after).await?;
     if app.status == AppStatus::RUNNING {
         print_running(&app);
+        check_address(client, &app).await;
     }
     Ok(Some(app))
 }

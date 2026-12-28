@@ -300,14 +300,48 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     settings.push(("CA_CERT", certificate));
     settings.push(("WITH_PROXY", proxy_setting(&args.install)));
     settings.push(("WITH_SWAP", swap_setting(&args.install)));
+    email_setting(&args.install, &mut settings)?;
     run_install(&remote, &info, &settings)?;
 
     let online = wait_online(&client, &args.name).await?;
     report_online(online, &args.name, &remote);
+    if !args.install.no_proxy {
+        check_web_ports(&remote).await;
+    }
     println!();
     output::success(&format!("You are logged in to {server_url}."));
     output::hint("Next: run `merkeb init` and `merkeb deploy` in a project directory.");
     Ok(())
+}
+
+/// The address for the certificate authorities, when one was given.
+fn email_setting(args: &InstallArgs, settings: &mut Vec<(&str, String)>) -> Result<()> {
+    let Some(email) = args.email.as_deref().map(str::trim) else {
+        return Ok(());
+    };
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+    };
+    match email.split_once('@') {
+        Some((name, domain)) if plain(name) && plain(domain) && domain.contains('.') => {
+            settings.push(("ACME_EMAIL", email.to_string()));
+            Ok(())
+        }
+        _ => bail!("'{email}' is not an email address."),
+    }
+}
+
+/// Say so when the web ports of a server that serves app addresses
+/// cannot be reached: nothing on the server can tell.
+async fn check_web_ports(remote: &Remote) {
+    let host = remote.address();
+    let closed = crate::reach::closed_web_ports(&host).await;
+    if !closed.is_empty() {
+        output::warn(&crate::reach::firewall_advice(&host, &closed));
+    }
 }
 
 fn proxy_setting(args: &InstallArgs) -> String {
@@ -375,10 +409,14 @@ pub async fn add_server(
     }
     settings.push(("WITH_PROXY", proxy_setting(&args)));
     settings.push(("WITH_SWAP", swap_setting(&args)));
+    email_setting(&args, &mut settings)?;
     run_install(&remote, &info, &settings)?;
 
     let online = wait_online(&client, &name).await?;
     report_online(online, &name, &remote);
+    if !args.no_proxy {
+        check_web_ports(&remote).await;
+    }
     if online {
         output::hint(&format!(
             "Deploy to it with `merkeb deploy --server {name}`."
@@ -414,8 +452,12 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     let mut settings = binary_source(&remote, &info, &args, &names).await?;
     settings.push(("ROLE", "upgrade".to_string()));
     settings.push(("WITH_SWAP", swap_setting(&args)));
-    run_install(&remote, &info, &settings)?;
+    email_setting(&args, &mut settings)?;
+    let said = run_install(&remote, &info, &settings)?;
     output::success(&format!("{} is upgraded.", remote.target));
+    if said.contains("serves app domains") {
+        check_web_ports(&remote).await;
+    }
     Ok(())
 }
 

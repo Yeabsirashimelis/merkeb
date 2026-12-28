@@ -67,6 +67,10 @@ pub struct InstallArgs {
     /// Do not add swap space on servers with little memory
     #[arg(long)]
     pub no_swap: bool,
+    /// Your email address, given to the certificate authorities. With one,
+    /// a second authority steps in when Let's Encrypt refuses a certificate
+    #[arg(long, value_name = "ADDRESS")]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Args)]

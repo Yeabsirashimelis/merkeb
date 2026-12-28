@@ -269,6 +269,21 @@ pub async fn create_release(
     let app = owned_app(&state, app_id, &user).await?;
     let mut body = body.into_inner();
     validate_release(&body)?;
+    // Refused now, not after an hour of uploading.
+    let limit = state.config.max_upload_bytes;
+    if let Some(size) = request
+        .headers()
+        .get(shared::ARCHIVE_SIZE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        && size > limit
+    {
+        return Err(ApiError::bad_request(format!(
+            "The project packs to {} MB, and this server takes releases of up to {} MB. Leave out what the server does not need by naming it in .merkebignore, or raise MERKEB_MAX_UPLOAD_MB in /etc/merkeb/merkebd.env on the server and restart merkebd.",
+            size.div_ceil(1024 * 1024),
+            limit / 1024 / 1024
+        )));
+    }
 
     let agent_id = apps::agent_of(&state.db, app_id, user.id).await?.ok_or_else(|| {
         ApiError::conflict(format!(

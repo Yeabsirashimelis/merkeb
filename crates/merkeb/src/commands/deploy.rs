@@ -695,11 +695,55 @@ async fn sibling_apps(
 }
 
 /// What a release is made from, in one value: its files and its settings.
-fn fingerprint(archive: &[u8], config: &shared::ReleaseConfig) -> String {
+fn fingerprint(archive_sha256: &str, config: &shared::ReleaseConfig) -> String {
     let mut all = serde_json::to_vec(config).unwrap_or_default();
     all.push(0);
-    all.extend_from_slice(archive);
+    all.extend_from_slice(archive_sha256.as_bytes());
     crate::releases::sha256_hex(&all)
+}
+
+/// A size as people say it.
+fn readable(bytes: u64) -> String {
+    if bytes >= 10 * 1024 * 1024 {
+        format!("{} MB", bytes / 1024 / 1024)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// Say what packing did that is not plain to see.
+fn explain_packing(archive: &pack::Archive) {
+    let list = |names: &[String]| {
+        let shown: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
+        match names.len() - shown.len() {
+            0 => shown.join(", "),
+            more => format!("{} and {more} more", shown.join(", ")),
+        }
+    };
+    if !archive.kept_back.is_empty() {
+        output::warn(&format!(
+            "Not uploaded, because they hold passwords or keys of this computer: {}",
+            list(&archive.kept_back)
+        ));
+        output::hint(
+            "If the app needs one on the server, add a line `!<name>` to .merkebignore, or store its values with `merkeb secret set`.",
+        );
+    }
+    if !archive.secrets.is_empty() {
+        output::warn(&format!(
+            "Uploaded with the project, and holding a key or a password: {}",
+            list(&archive.secrets)
+        ));
+        output::hint(
+            "That is right if the app or its install reads them on the server. To keep one here, name it in .merkebignore.",
+        );
+    }
+    if !archive.mended.is_empty() {
+        output::info(&format!(
+            "Windows line endings were made Unix ones in the copy that is uploaded: {}",
+            list(&archive.mended)
+        ));
+    }
 }
 
 /// Step two of a deploy, in the app's directory: upload the project as a new
@@ -758,14 +802,21 @@ async fn release(
         .flatten()
         .filter_map(|service| service.split('/').next().map(|top| dir.join(top)))
         .collect();
-    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir, &apart))
+    let options = pack::Options {
+        apart,
+        builds: release_config
+            .build
+            .as_deref()
+            .is_some_and(|build| !build.trim().is_empty()),
+        static_dir: release_config.static_dir.clone(),
+    };
+    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir, &options))
         .await
         .context("packing failed")??;
-    let size_kb = archive.bytes.len() / 1024;
 
     // The same files with the same settings as the release that is
     // running: there is nothing to deploy.
-    let source = fingerprint(&archive.bytes, &release_config);
+    let source = fingerprint(&archive.sha256, &release_config);
     if !force {
         let now: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
         if now.source.as_deref() == Some(source.as_str())
@@ -784,9 +835,14 @@ async fn release(
         }
     }
     release_config.source = Some(source);
+    explain_packing(&archive);
 
     let release: serde_json::Value = client
-        .post(&format!("/apps/{app_id}/releases"), &release_config)
+        .post_with(
+            &format!("/apps/{app_id}/releases"),
+            &release_config,
+            (shared::ARCHIVE_SIZE_HEADER, archive.size.to_string()),
+        )
         .await
         .map_err(explain_old_server)?;
     let release_id = release["id"]
@@ -797,15 +853,17 @@ async fn release(
     let after = last_log_id(client, app_id).await;
 
     output::info(&format!(
-        "Uploading release v{version} ({} files, {size_kb} KB)…",
-        archive.files
+        "Uploading release v{version} ({} files, {})…",
+        archive.files,
+        readable(archive.size)
     ));
     let _: AppInfo = client
-        .put_bytes(
+        .upload(
             &format!("/apps/{app_id}/releases/{release_id}/artifact"),
-            archive.bytes,
+            archive.path(),
         )
         .await?;
+    drop(archive);
 
     if no_wait {
         output::success(&format!("Release v{version} uploaded."));
@@ -1061,12 +1119,12 @@ mod tests {
         let config = config::parse_config("name = \"api\"\ncommand = \"node x\"\n")
             .unwrap()
             .release_config();
-        let same = fingerprint(b"files", &config);
-        assert_eq!(same, fingerprint(b"files", &config));
-        assert_ne!(same, fingerprint(b"other files", &config));
+        let same = fingerprint("files", &config);
+        assert_eq!(same, fingerprint("files", &config));
+        assert_ne!(same, fingerprint("other files", &config));
         let mut changed = config.clone();
         changed.env.insert("A".to_string(), "b".to_string());
-        assert_ne!(same, fingerprint(b"files", &changed));
+        assert_ne!(same, fingerprint("files", &changed));
     }
 
     #[test]

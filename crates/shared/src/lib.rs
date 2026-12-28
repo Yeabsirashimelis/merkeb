@@ -169,6 +169,9 @@ pub struct UserInfo {
 /// control server on its answers. Each side uses the other's to explain a
 /// failure that comes from the two being different versions.
 pub const VERSION_HEADER: &str = "X-Merkeb-Version";
+/// Sent when a release is announced: how large its archive is, so that
+/// one the server will not take is refused before it is uploaded.
+pub const ARCHIVE_SIZE_HEADER: &str = "X-Merkeb-Archive-Size";
 pub const SETUP_TOKEN_HEADER: &str = "X-Merkeb-Setup-Token";
 /// What an access token starts with, to tell it from a login token.
 pub const ACCESS_TOKEN_PREFIX: &str = "merkeb_token_";

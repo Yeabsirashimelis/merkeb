@@ -53,7 +53,10 @@ impl ServerClient {
                 .with_context(|| format!("Failed to read CA certificate {}", path.display()))?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .with_context(|| format!("Invalid CA certificate {}", path.display()))?;
-            builder = builder.add_root_certificate(cert);
+            // That certificate and no other.
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(cert);
         }
 
         Ok(Self {

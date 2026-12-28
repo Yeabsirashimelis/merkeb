@@ -59,6 +59,8 @@ working directory):
   MERKEB_MAX_UPLOAD_MB      largest release archive (default 512)
   MERKEB_KEEP_RELEASES      releases kept per app (default 10)
   MERKEB_PUBLIC_HOST        address of this server as the internet sees it
+  MERKEB_BEHIND_PROXY       a reverse proxy is in front of merkebd: servers are
+                            known by the address in its X-Forwarded-For header
 ";
 
 /// What merkebd was started to do.

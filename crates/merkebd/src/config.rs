@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// | `MERKEB_MAX_UPLOAD_MB`     | `512`             | Largest release archive accepted             |
 /// | `MERKEB_KEEP_RELEASES`     | `10`              | Release archives kept per app                |
 /// | `MERKEB_PUBLIC_HOST`       | first TLS host    | Address of this server as the internet sees it |
+/// | `MERKEB_BEHIND_PROXY`      | `false`           | A reverse proxy is in front: take addresses from `X-Forwarded-For` |
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -31,6 +32,9 @@ pub struct Config {
     /// Name or address clients reach this server at. Apps on the same
     /// machine get their automatic addresses from it.
     pub public_host: Option<String>,
+    /// A reverse proxy passes requests on to this server, so the address a
+    /// request comes from is the proxy's and the real one is in a header.
+    pub behind_proxy: bool,
 }
 
 impl Config {
@@ -66,6 +70,7 @@ impl Config {
                 env::var("MERKEB_PUBLIC_HOST").ok(),
                 env::var("MERKEB_TLS_HOSTS").ok(),
             ),
+            behind_proxy: env_flag("MERKEB_BEHIND_PROXY"),
         })
     }
 

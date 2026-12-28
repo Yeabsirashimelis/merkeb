@@ -41,7 +41,8 @@ connection=()
 [ -z "${SSH_PORT:-}" ] || { ssh_options+=(-p "$SSH_PORT"); connection+=(--ssh-port "$SSH_PORT"); }
 [ -z "${IDENTITY:-}" ] || { ssh_options+=(-i "$IDENTITY"); connection+=(--identity "$IDENTITY"); }
 from=()
-[ -z "${BIN:-}" ] || from=(--from "$BIN")
+# merkeb is run from other directories than this one.
+[ -z "${BIN:-}" ] || from=(--from "$(cd "$BIN" && pwd)")
 
 step() { printf '\n── %s\n' "$*"; }
 die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }

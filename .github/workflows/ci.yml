@@ -34,8 +34,13 @@ jobs:
   # trail and the uninstaller, with the programs built the way they are
   # released.
   system:
-    name: System (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: System (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The two kinds of processor servers have.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

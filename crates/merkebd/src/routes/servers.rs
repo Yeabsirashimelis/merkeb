@@ -32,8 +32,10 @@ pub fn validate_name(kind: &str, name: &str) -> ApiResult<String> {
 pub async fn create_server(
     state: web::Data<AppState>,
     _admin: AdminUser,
+    req: actix_web::HttpRequest,
     body: web::Json<CreateServer>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.name.trim());
     let name = validate_name("Server", &body.name)?;
     if agents::find_by_name(&state.db, &name).await?.is_some() {
         return Err(ApiError::conflict(format!(

@@ -605,6 +605,39 @@ pub fn public_url(app: &AppInfo) -> Option<String> {
         .map(|domain| format!("https://{domain}"))
 }
 
+/// What in a configuration cannot be had without a domain: an address to
+/// fill in, or other services served under this one's address.
+fn needs_address(config: &MerkebConfig) -> Option<String> {
+    config
+        .env
+        .iter()
+        .flatten()
+        .find_map(|(_, value)| project::wanted_address(value))
+        .or_else(|| {
+            config
+                .mounts
+                .iter()
+                .flatten()
+                .next()
+                .map(|(path, _)| format!("the mount at {path}"))
+        })
+}
+
+/// `--no-domain` on a project that is wired by addresses: said before
+/// anything is created, not when the first release cannot be filled in.
+fn refuse_no_domain(config: &MerkebConfig, options: &DeployOptions) -> Result<()> {
+    if options.no_domain
+        && config.id.is_none()
+        && let Some(what) = needs_address(config)
+    {
+        bail!(
+            "'{}' is set up with {what} in its merkeb.toml, which needs the app to have an address, and --no-domain creates it without one.\n  Deploy without --no-domain, or take that out of merkeb.toml first.",
+            config.name
+        );
+    }
+    Ok(())
+}
+
 /// Step one of a deploy, in the app's directory: make sure it has a
 /// `merkeb.toml` and an app on the server.
 async fn prepare(
@@ -623,6 +656,7 @@ async fn prepare(
     if options.no_database && config.database.take().is_some() {
         config::save_config(&config)?;
     }
+    refuse_no_domain(&config, options)?;
     let (app_id, created) = ensure_app(
         client,
         &mut config,
@@ -695,11 +729,55 @@ async fn sibling_apps(
 }
 
 /// What a release is made from, in one value: its files and its settings.
-fn fingerprint(archive: &[u8], config: &shared::ReleaseConfig) -> String {
+fn fingerprint(archive_sha256: &str, config: &shared::ReleaseConfig) -> String {
     let mut all = serde_json::to_vec(config).unwrap_or_default();
     all.push(0);
-    all.extend_from_slice(archive);
+    all.extend_from_slice(archive_sha256.as_bytes());
     crate::releases::sha256_hex(&all)
+}
+
+/// A size as people say it.
+fn readable(bytes: u64) -> String {
+    if bytes >= 10 * 1024 * 1024 {
+        format!("{} MB", bytes / 1024 / 1024)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// Say what packing did that is not plain to see.
+fn explain_packing(archive: &pack::Archive) {
+    let list = |names: &[String]| {
+        let shown: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
+        match names.len() - shown.len() {
+            0 => shown.join(", "),
+            more => format!("{} and {more} more", shown.join(", ")),
+        }
+    };
+    if !archive.kept_back.is_empty() {
+        output::warn(&format!(
+            "Not uploaded, because they hold passwords or keys of this computer: {}",
+            list(&archive.kept_back)
+        ));
+        output::hint(
+            "If the app needs one on the server, add a line `!<name>` to .merkebignore, or store its values with `merkeb secret set`.",
+        );
+    }
+    if !archive.secrets.is_empty() {
+        output::warn(&format!(
+            "Uploaded with the project, and holding a key or a password: {}",
+            list(&archive.secrets)
+        ));
+        output::hint(
+            "That is right if the app or its install reads them on the server. To keep one here, name it in .merkebignore.",
+        );
+    }
+    if !archive.mended.is_empty() {
+        output::info(&format!(
+            "Windows line endings were made Unix ones in the copy that is uploaded: {}",
+            list(&archive.mended)
+        ));
+    }
 }
 
 /// Step two of a deploy, in the app's directory: upload the project as a new
@@ -758,14 +836,21 @@ async fn release(
         .flatten()
         .filter_map(|service| service.split('/').next().map(|top| dir.join(top)))
         .collect();
-    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir, &apart))
+    let options = pack::Options {
+        apart,
+        builds: release_config
+            .build
+            .as_deref()
+            .is_some_and(|build| !build.trim().is_empty()),
+        static_dir: release_config.static_dir.clone(),
+    };
+    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir, &options))
         .await
         .context("packing failed")??;
-    let size_kb = archive.bytes.len() / 1024;
 
     // The same files with the same settings as the release that is
     // running: there is nothing to deploy.
-    let source = fingerprint(&archive.bytes, &release_config);
+    let source = fingerprint(&archive.sha256, &release_config);
     if !force {
         let now: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
         if now.source.as_deref() == Some(source.as_str())
@@ -784,9 +869,14 @@ async fn release(
         }
     }
     release_config.source = Some(source);
+    explain_packing(&archive);
 
     let release: serde_json::Value = client
-        .post(&format!("/apps/{app_id}/releases"), &release_config)
+        .post_with(
+            &format!("/apps/{app_id}/releases"),
+            &release_config,
+            (shared::ARCHIVE_SIZE_HEADER, archive.size.to_string()),
+        )
         .await
         .map_err(explain_old_server)?;
     let release_id = release["id"]
@@ -797,15 +887,17 @@ async fn release(
     let after = last_log_id(client, app_id).await;
 
     output::info(&format!(
-        "Uploading release v{version} ({} files, {size_kb} KB)…",
-        archive.files
+        "Uploading release v{version} ({} files, {})…",
+        archive.files,
+        readable(archive.size)
     ));
     let _: AppInfo = client
-        .put_bytes(
+        .upload(
             &format!("/apps/{app_id}/releases/{release_id}/artifact"),
-            archive.bytes,
+            archive.path(),
         )
         .await?;
+    drop(archive);
 
     if no_wait {
         output::success(&format!("Release v{version} uploaded."));
@@ -867,7 +959,7 @@ pub fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) ->
         config.name = if service == project::ROOT {
             name.clone()
         } else {
-            init::app_name_from(&format!("{name}-{service}"))
+            init::service_app_name(&name, &service)
         };
         if service == project::ROOT {
             config.services = Some(below.clone());
@@ -905,12 +997,20 @@ async fn deploy_services(
     project: Project,
     options: DeployOptions,
 ) -> Result<()> {
+    // Before any app is created: all of them can be, or none is.
+    for service in &project.names() {
+        if let Ok(config) = config::load_config_in(&project.dir(root, service)) {
+            refuse_no_domain(&config, &options)?;
+        }
+    }
     let mut prepared = Vec::new();
     let mut shared = Shared::default();
     for service in &project.names() {
         std::env::set_current_dir(project.dir(root, service))
             .with_context(|| format!("Could not enter the service directory '{service}'"))?;
-        let (config, app_id) = prepare(client, &options, &mut shared).await?;
+        let (config, app_id) = prepare(client, &options, &mut shared)
+            .await
+            .with_context(|| format!("The service '{service}' could not be set up"))?;
         prepared.push((service.clone(), config, app_id));
     }
 
@@ -929,26 +1029,57 @@ async fn deploy_services(
     }
     prepared.sort_by_key(|(service, _, _)| !needed.contains(service));
 
+    // One that fails does not keep the others from being deployed: they
+    // are apps of their own, and what went wrong is said at the end.
     let mut running = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     for (service, config, app_id) in &prepared {
         println!();
         output::info(&format!("Deploying {service}…"));
         std::env::set_current_dir(project.dir(root, service))?;
         let force = options.force || shared.restart.contains(app_id);
-        if let Some(app) = release(client, config, *app_id, options.no_wait, force).await? {
-            running.push((service.clone(), app));
+        match release(client, config, *app_id, options.no_wait, force).await {
+            Ok(Some(app)) if app.status == shared::AppStatus::RUNNING => {
+                running.push((service.clone(), app));
+            }
+            Ok(Some(app)) => failed.push((
+                service.clone(),
+                app.message
+                    .unwrap_or_else(|| format!("it is {}", app.status.as_str().to_lowercase())),
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                output::error(&format!("{service}: {e:#}"));
+                failed.push((service.clone(), format!("{e:#}")));
+            }
         }
     }
     std::env::set_current_dir(root)?;
 
+    println!();
     if !running.is_empty() {
-        println!();
-        output::success(&format!("{} is live:", project.name));
+        let all = if failed.is_empty() { "" } else { ", in part" };
+        output::success(&format!("{} is live{all}:", project.name));
         for (service, app) in &running {
             let address =
                 public_url(app).unwrap_or_else(|| format!("port {}", app.port.unwrap_or(0)));
             output::hint(&format!("{service:<12} {address}"));
         }
+    }
+    if !failed.is_empty() {
+        output::error(&format!(
+            "{} of {} services did not deploy:",
+            failed.len(),
+            prepared.len()
+        ));
+        for (service, why) in &failed {
+            let first = why.lines().next().unwrap_or_default();
+            output::hint(&format!("{service:<12} {first}"));
+        }
+        output::hint(
+            "`merkeb logs` in a service's directory shows what happened. `merkeb deploy` here tries again; what has not changed is left running.",
+        );
+        bail!("{} did not deploy completely", project.name);
     }
     Ok(())
 }
@@ -1061,12 +1192,12 @@ mod tests {
         let config = config::parse_config("name = \"api\"\ncommand = \"node x\"\n")
             .unwrap()
             .release_config();
-        let same = fingerprint(b"files", &config);
-        assert_eq!(same, fingerprint(b"files", &config));
-        assert_ne!(same, fingerprint(b"other files", &config));
+        let same = fingerprint("files", &config);
+        assert_eq!(same, fingerprint("files", &config));
+        assert_ne!(same, fingerprint("other files", &config));
         let mut changed = config.clone();
         changed.env.insert("A".to_string(), "b".to_string());
-        assert_ne!(same, fingerprint(b"files", &changed));
+        assert_ne!(same, fingerprint("files", &changed));
     }
 
     #[test]

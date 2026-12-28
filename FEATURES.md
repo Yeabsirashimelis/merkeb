@@ -17,42 +17,72 @@ to use the features listed as done.
 - [x] Static sites served from the build output
 - [x] Projects with several services deployed from their root, with the
       addresses they use to reach each other filled in
-- [x] `.env` offered for import as secrets on the first deploy, placeholders
-      left out
-- [x] `.gitignore` and `.merkebignore` respected when packing
+- [x] `.env` offered for import as secrets at every deploy; placeholders,
+      development switches and addresses of your own computer left out
+- [x] `.gitignore` and `.merkebignore` respected when packing; `.env` files
+      and personal keys kept back, and the deploy says what it kept back
 - [x] Releases kept on the server; `merkeb releases`, `merkeb rollback [version]`
 - [x] Ports chosen by the server, so apps on one server never collide
+- [x] The running release serves until the new one answers; a failed build
+      or start changes nothing
+- [x] No new release when nothing changed (`--force` makes one)
+- [x] Dependencies reused from the last release when they did not change
+- [x] Files kept from one release to the next (`persist`)
+- [x] Background workers with no port (`worker`)
+- [x] One failing service does not stop the others of a project, and the
+      deploy says which failed
+- [x] Projects in languages merkeb cannot install are refused with what to
+      write, never deployed on a guess
 
 ### Running
 - [x] Supervision: restart on crash with a growing delay, give up after 5
       crashes in a row, reset the count after a stable run
-- [x] Apps come back after the agent or the server restarts
+- [x] Apps keep running while the agent restarts or is upgraded
+- [x] Apps come back after a reboot, also when the control server is away
+- [x] A user and a systemd unit per app, with an enforced memory limit
 - [x] Graceful stop on Linux and macOS: SIGTERM, then SIGKILL after `stop_timeout`
 - [x] HTTP health checks (`health_path`), shown in `merkeb status`, with restart
       after 3 failures in a row
 - [x] `start`, `stop`, `restart`, `delete`
-- [x] Logs stored on the server; `merkeb logs`, `merkeb logs -f`
+- [x] Logs stored on the server for 7 days; `merkeb logs`, `merkeb logs -f`
 
 ### Configuration
 - [x] Environment variables in `merkeb.toml` (`merkeb env`)
 - [x] Encrypted secrets stored on the server (`merkeb secret`)
+- [x] Misspelt settings in `merkeb.toml` reported; comments in it kept
 
 ### Databases
 - [x] PostgreSQL databases on the app's server, created by the deploy that
       needs one, installed on first use (`merkeb db`)
 - [x] Daily backups, backups on demand, download, restore from a backup or a
       dump file, with the previous contents saved first
+- [x] A copy before every release command (migration)
+- [x] Restores go into a new database and switch only when complete
+- [x] Backups, running releases and the server's own data copied to S3
+      storage outside the server (`merkeb offsite`)
+- [x] A lost server brought back on a new machine from one sealed file or
+      from that storage (`merkeb setup --restore`, `--restore-offsite`)
 
 ### Reaching apps
 - [x] An HTTPS address for every app without DNS setup
 - [x] One app served under a path of another's address (`[mounts]`)
-- [x] Custom domains (`merkeb domain`)
-- [x] Automatic HTTPS through Caddy, managed by the agent
+- [x] Custom domains (`merkeb domain`), checked to lead to the server
+- [x] Automatic HTTPS through Caddy, managed by the agent; the reason a
+      certificate was refused is written to the app's log
+- [x] Addresses checked from your computer after a deploy
+- [x] Servers with only an IPv6 address
+- [x] Static sites on servers without Caddy
 
 ### Servers
 - [x] `merkeb setup user@host`: one-command install of the first server
 - [x] `merkeb server add name user@host`: add more servers
-- [x] `merkeb server upgrade user@host`
+- [x] `merkeb server upgrade user@host`, going back when the new programs
+      do not start
+- [x] `merkeb server uninstall user@host`: removes what the setup added
+- [x] `merkeb server backup`, `merkeb server reset-password`
+- [x] Ports opened in a firewall running on the server, and tried from
+      your computer
+- [x] Runtimes kept current, installed side by side, removed when unused
 - [x] systemd services, started at boot
 - [x] Swap space and build tools added by the setup where they are missing
 - [x] Agents connect out to the control server; they have no listening port
@@ -60,25 +90,32 @@ to use the features listed as done.
 ### Accounts and security
 - [x] Accounts with bcrypt passwords and expiring login tokens
 - [x] First account is the administrator; registration closed afterwards
-- [x] Each user sees and controls only their own apps
+- [x] Each user sees and controls only their own apps and databases, on
+      the servers they were let onto (`merkeb server grant`)
+- [x] Access tokens for scripts and CI (`merkeb token`)
+- [x] Password changes, resets, and a limit on wrong guesses
+- [x] An audit record of every change (`merkeb audit`)
+- [x] The stored login encrypted on Windows
 - [x] Per-server agent keys, stored as digests, rotatable
 - [x] TLS between CLI, agents and control server, with a pinned self-signed
-      certificate or your own
+      certificate or your own, renewed without a restart
 
 ### Distribution
 - [x] Install scripts for Linux, macOS and Windows
 - [x] Release builds for Linux (x86_64, aarch64), macOS (x86_64, aarch64) and
       Windows (x86_64)
 - [x] `merkeb upgrade`, `merkeb version`
-- [x] CI on Linux, Windows and macOS, with an end-to-end test
+- [x] CI on Linux, Windows and macOS, with an end-to-end test, and a test
+      on real x86_64 and ARM64 machines from setup to uninstall
 
 ## Planned
 
 - [ ] One-command server install on Windows (the agent already runs there
       when started by hand)
-- [ ] Zero-downtime deploys: start the new release before stopping the old
-- [ ] A directory per app that survives deploys, for uploaded files
-- [ ] Databases other than PostgreSQL, and backups copied off the server
+- [ ] Databases other than PostgreSQL
+- [ ] Installer tested on Debian, Fedora and Arch
+- [ ] A domain of merkeb's own for automatic addresses, with its own
+      certificate allowance
 - [ ] Web dashboard
 - [ ] CPU and memory metrics per app
 - [ ] Teams and roles beyond administrator and user

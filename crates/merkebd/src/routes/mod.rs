@@ -52,6 +52,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::delete().to(accounts::revoke_access),
         )
         // Servers
+        .route("/audit", web::get().to(accounts::audit))
         .route("/offsite", web::get().to(offsite::status))
         .route("/offsite", web::put().to(offsite::set))
         .route("/offsite", web::delete().to(offsite::remove))
@@ -152,6 +153,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route(
             "/agent/backups/{id}",
             web::get().to(databases::agent_download_backup),
+        )
+        .route(
+            "/agent/backups/{id}/state",
+            web::get().to(databases::agent_backup_state),
         )
         .route(
             "/agent/backups/{id}/failed",

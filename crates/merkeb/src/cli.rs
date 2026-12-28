@@ -276,6 +276,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: UserAction,
     },
+    /// Show who did what on the server (administrators only)
+    Audit {
+        /// How many entries to show, the newest last
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: i64,
+        /// Only what this user did
+        #[arg(long)]
+        user: Option<String>,
+    },
 
     /// Show the version of this program and of the server
     Version,
@@ -438,6 +447,19 @@ pub enum ServerAction {
         ssh: SshArgs,
         /// The account
         username: String,
+    },
+    /// Take merkeb off a machine over SSH: its programs, the apps it runs,
+    /// their data and databases, and what it installed for them
+    Uninstall {
+        #[command(flatten)]
+        ssh: SshArgs,
+        /// Leave the data in place: releases, backups, settings and the
+        /// apps' databases
+        #[arg(long)]
+        keep_data: bool,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
     },
     /// Download the control server's own data, with the newest backup of
     /// every database, as one sealed file (administrators only)

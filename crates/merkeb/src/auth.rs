@@ -22,6 +22,16 @@ pub struct Credentials {
     pub issued_at: Option<i64>,
 }
 
+/// The login as it lies in the file: with the token encrypted where the
+/// system can do that for the signed-in user.
+#[derive(Deserialize, Serialize, Default)]
+struct OnDisk {
+    #[serde(flatten)]
+    creds: Credentials,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_sealed: Option<String>,
+}
+
 /// A login is renewed once it is this old.
 const RENEW_AFTER_SECS: i64 = 24 * 60 * 60;
 
@@ -93,7 +103,48 @@ pub fn load_credentials() -> Result<Credentials> {
     }
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    let (creds, in_the_clear) =
+        from_disk(&content).with_context(|| format!("Failed to parse {}", path.display()))?;
+    // Written in the clear by an earlier version: seal it now.
+    if in_the_clear && crate::keystore::seal("").is_some() {
+        let _ = save_credentials(&creds);
+    }
+    Ok(creds)
+}
+
+/// The login a credentials file holds, and whether its token lay there
+/// in the clear.
+fn from_disk(content: &str) -> Result<(Credentials, bool), toml::de::Error> {
+    let stored: OnDisk = toml::from_str(content)?;
+    let mut creds = stored.creds;
+    let in_the_clear = creds
+        .token
+        .as_deref()
+        .is_some_and(|token| !token.is_empty());
+    if let Some(sealed) = stored.token_sealed {
+        // Sealed by another user or on another computer: no login.
+        creds.token = crate::keystore::open(&sealed);
+    }
+    Ok((creds, in_the_clear))
+}
+
+/// A login as it is written to the credentials file.
+fn to_disk(creds: &Credentials) -> Result<String> {
+    let mut stored = OnDisk {
+        creds: creds.clone(),
+        token_sealed: None,
+    };
+    if let Some(token) = stored
+        .creds
+        .token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        && let Some(sealed) = crate::keystore::seal(token)
+    {
+        stored.token_sealed = Some(sealed);
+        stored.creds.token = None;
+    }
+    toml::to_string_pretty(&stored).context("Failed to serialize credentials")
 }
 
 pub fn save_credentials(creds: &Credentials) -> Result<()> {
@@ -102,7 +153,7 @@ pub fn save_credentials(creds: &Credentials) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
-    let content = toml::to_string_pretty(creds).context("Failed to serialize credentials")?;
+    let content = to_disk(creds)?;
     // Written beside the file and moved over it: never half a file, and on
     // Unix never readable by others, not even for the moment of writing.
     let partial = path.with_extension("toml.part");
@@ -201,5 +252,53 @@ pub fn read_password(given: Option<String>, prompt: &str) -> Result<String> {
         Some(password) => Ok(password),
         None => rpassword::prompt_password(prompt)
             .context("Could not read the password. Pass it with --password or MERKEB_PASSWORD."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login() -> Credentials {
+        Credentials {
+            server: Some("https://203.0.113.10:8443".to_string()),
+            token: Some("eyJhbGciOiJIUzI1NiJ9.payload.signature".to_string()),
+            username: Some("abebe".to_string()),
+            accept_invalid_certs: None,
+            ca_cert: None,
+            issued_at: Some(1_700_000_000),
+        }
+    }
+
+    #[test]
+    fn a_stored_login_comes_back_whole() {
+        let written = to_disk(&login()).unwrap();
+        let (read, in_the_clear) = from_disk(&written).unwrap();
+        assert_eq!(read.token, login().token);
+        assert_eq!(read.server, login().server);
+        assert_eq!(read.username, login().username);
+        assert_eq!(read.issued_at, login().issued_at);
+        // Where the system can encrypt for the user, the token is not
+        // to be read in the file.
+        let sealed = crate::keystore::seal("x").is_some();
+        assert_eq!(written.contains("eyJhbGciOiJIUzI1NiJ9"), !sealed);
+        assert_eq!(in_the_clear, !sealed);
+    }
+
+    #[test]
+    fn a_login_from_an_earlier_version_still_works() {
+        let old = "server = \"https://203.0.113.10:8443\"\ntoken = \"plain-token\"\nusername = \"abebe\"\n";
+        let (read, in_the_clear) = from_disk(old).unwrap();
+        assert_eq!(read.token.as_deref(), Some("plain-token"));
+        assert!(in_the_clear);
+    }
+
+    #[test]
+    fn a_login_sealed_elsewhere_is_no_login() {
+        let foreign = "server = \"https://203.0.113.10:8443\"\ntoken_sealed = \"00ff\"\n";
+        let (read, in_the_clear) = from_disk(foreign).unwrap();
+        assert_eq!(read.token, None);
+        assert_eq!(read.server.as_deref(), Some("https://203.0.113.10:8443"));
+        assert!(!in_the_clear);
     }
 }

@@ -19,7 +19,7 @@
 #                  only one PostgreSQL lets create databases.
 set -euo pipefail
 
-ROLE="${ROLE:-}"                  # control | agent | upgrade
+ROLE="${ROLE:-}"                  # control | agent | upgrade | uninstall
 BIN_DIR="${BIN_DIR:-}"            # directory holding already uploaded binaries, or
 DOWNLOAD_URL="${DOWNLOAD_URL:-}"  # archive to download them from
 DOWNLOAD_SHA256="${DOWNLOAD_SHA256:-}" # what the archive's SHA-256 must be
@@ -36,6 +36,8 @@ RESTORE_OFFSITE="${RESTORE_OFFSITE:-}" # control: yes to fetch the newest snapsh
                                   # storage named by the MERKEB_OFFSITE_* settings
 RESTORE_SERVER="${RESTORE_SERVER:-}" # control: the server this machine takes the place of
 
+KEEP_DATA="${KEEP_DATA:-no}"     # uninstall: yes to leave the data and the databases
+
 PREFIX=/usr/local/bin
 LIB=/usr/local/lib/merkeb
 ETC=/etc/merkeb
@@ -46,6 +48,15 @@ CADDY_FILE=/etc/caddy/Caddyfile
 # Only root and Caddy can open this, unlike the port Caddy takes commands
 # on by default, which every program on the server can reach.
 CADDY_ADMIN="unix//run/caddy/admin.sock"
+
+# What this installer added to the server besides merkeb itself, so that
+# removing merkeb takes away that much and nothing that was there before.
+INSTALLED="$ETC/installed"
+note_installed() {
+    mkdir -p "$ETC"
+    grep -qxF "$1" "$INSTALLED" 2>/dev/null || echo "$1" >> "$INSTALLED"
+}
+was_installed() { grep -qxF "$1" "$INSTALLED" 2>/dev/null; }
 
 say() { echo "==> $*"; }
 warn() { echo "warning: $*" >&2; }
@@ -176,14 +187,15 @@ open_ports() {
         tool=ufw
         for port in "$@"; do
             ufw status | grep -Eq "^$port(/tcp)?[[:space:]]+ALLOW" && continue
-            ufw allow "$port/tcp" >/dev/null && opened+=("$port")
+            ufw allow "$port/tcp" >/dev/null && opened+=("$port") && note_installed "port:ufw:$port"
         done
     elif command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
         tool=firewalld
         for port in "$@"; do
             firewall-cmd --quiet --query-port="$port/tcp" 2>/dev/null && continue
             firewall-cmd --quiet --permanent --add-port="$port/tcp" \
-                && firewall-cmd --quiet --add-port="$port/tcp" && opened+=("$port")
+                && firewall-cmd --quiet --add-port="$port/tcp" && opened+=("$port") \
+                && note_installed "port:firewalld:$port"
         done
     elif command -v iptables >/dev/null \
         && iptables -S INPUT 2>/dev/null | grep -Eq -- '^-P INPUT (DROP|REJECT)|-j (REJECT|DROP)'; then
@@ -192,7 +204,8 @@ open_ports() {
         tool=iptables
         for port in "$@"; do
             iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null && continue
-            iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT && opened+=("$port")
+            iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT && opened+=("$port") \
+                && note_installed "port:iptables:$port"
         done
         if [ "${#opened[@]}" -gt 0 ]; then
             # Kept over a restart where the system has a place for it.
@@ -447,6 +460,7 @@ setup_proxy() {
         done
         say "Installing Caddy"
         packages caddy caddy caddy || true
+        ! command -v caddy >/dev/null || note_installed caddy
     fi
     if ! command -v caddy >/dev/null; then
         warn "Caddy could not be installed. Apps will run, but their domains will not be served."
@@ -537,6 +551,7 @@ ensure_swap() {
     chmod 600 /swapfile
     if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
         grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        note_installed swap
         say "Small server (${memory} MB of memory): added 2 GB of swap space for builds"
     else
         rm -f /swapfile
@@ -551,8 +566,11 @@ ensure_build_tools() {
         return 0
     fi
     say "Installing build tools (compiler, make, git)"
-    packages "build-essential git" "gcc gcc-c++ make git" "base-devel git" \
-        || warn "build tools could not be installed. Apps whose packages compile native code will fail to build."
+    if packages "build-essential git" "gcc gcc-c++ make git" "base-devel git"; then
+        note_installed build-tools
+    else
+        warn "build tools could not be installed. Apps whose packages compile native code will fail to build."
+    fi
 }
 
 # The script the agent runs the first time a database is asked for. It
@@ -582,6 +600,9 @@ if ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; th
         echo "PostgreSQL cannot be installed here: no apt-get, dnf or pacman" >&2
         exit 1
     fi
+    # Noted, so that removing merkeb can remove it again.
+    mkdir -p /etc/merkeb
+    grep -qxF postgresql /etc/merkeb/installed 2>/dev/null || echo postgresql >> /etc/merkeb/installed
 fi
 systemctl enable --now postgresql >/dev/null 2>&1 || true
 
@@ -860,11 +881,239 @@ upgrade() {
     [ "$agent" = "no" ] || upgrade_agent
 }
 
+# ── Taking merkeb off a server ─────────────────────────────────────────────
+
+# Run SQL as the PostgreSQL superuser; quiet when there is no PostgreSQL.
+pg() { su postgres -s /bin/sh -c "psql -X -q -tA -v ON_ERROR_STOP=1" 2>/dev/null; }
+
+# The databases and users merkeb made carry its stamp: those go, and
+# nothing else in a PostgreSQL that may hold other people's data.
+remove_databases() {
+    command -v psql >/dev/null 2>&1 || return 0
+    echo "SELECT 1" | pg >/dev/null || return 0
+    local name hba new others
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        echo "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$name'" | pg >/dev/null || true
+        if echo "DROP DATABASE IF EXISTS \"$name\"" | pg; then
+            say "Removed the database $name"
+        else
+            LEFT+=("the PostgreSQL database $name, which could not be dropped")
+        fi
+    done < <(echo "SELECT d.datname FROM pg_database d JOIN pg_shdescription s ON s.objoid = d.oid AND s.classoid = 'pg_database'::regclass WHERE s.description LIKE 'merkeb:%'" | pg)
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        echo "DROP ROLE IF EXISTS \"$name\"" | pg \
+            || LEFT+=("the PostgreSQL user $name, which still owns something")
+    done < <(echo "SELECT r.rolname FROM pg_roles r JOIN pg_shdescription s ON s.objoid = r.oid AND s.classoid = 'pg_authid'::regclass WHERE s.description LIKE 'merkeb:%'" | pg)
+    for name in "${RUN_USER}_apps" "$RUN_USER"; do
+        echo "DROP ROLE IF EXISTS \"$name\"" | pg \
+            || LEFT+=("the PostgreSQL role $name, which still owns something")
+    done
+
+    hba="$(echo "SHOW hba_file" | pg || true)"
+    if [ -f "$hba" ] && grep -qF "+${RUN_USER}_apps" "$hba"; then
+        new="$(mktemp)"
+        grep -vF -e "+${RUN_USER}_apps" \
+            -e "# Added by merkeb: the users of its databases log in over localhost with a password." \
+            "$hba" > "$new" || true
+        cat "$new" > "$hba"
+        rm -f "$new"
+        echo "SELECT pg_reload_conf()" | pg >/dev/null || true
+    fi
+
+    # PostgreSQL itself goes only when merkeb brought it and nothing else
+    # has come to live in it.
+    others="$(echo "SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'" | pg || echo 1)"
+    if was_installed postgresql && [ "$others" = "0" ]; then
+        say "Removing PostgreSQL, which merkeb installed and nothing else uses"
+        systemctl disable --now postgresql >/dev/null 2>&1 || true
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y \
+                'postgresql*' >/dev/null 2>&1 \
+                || LEFT+=("the PostgreSQL packages, which could not be removed: apt-get purge 'postgresql*'")
+        elif command -v dnf >/dev/null; then
+            dnf remove -y postgresql-server postgresql >/dev/null 2>&1 \
+                || LEFT+=("the PostgreSQL packages, which could not be removed: dnf remove postgresql-server")
+        elif command -v pacman >/dev/null; then
+            pacman -Rns --noconfirm postgresql >/dev/null 2>&1 \
+                || LEFT+=("the PostgreSQL package, which could not be removed: pacman -Rns postgresql")
+        fi
+    elif was_installed postgresql; then
+        LEFT+=("PostgreSQL, which now holds $others database(s) that are not merkeb's")
+    else
+        LEFT+=("PostgreSQL, which is not known to have come with merkeb (remove it yourself if nothing else uses it)")
+    fi
+}
+
+# Take merkeb's lines out of the Caddyfile, and Caddy itself when merkeb
+# brought it.
+remove_proxy() {
+    rm -f /etc/systemd/system/caddy.service.d/merkeb.conf
+    rmdir /etc/systemd/system/caddy.service.d 2>/dev/null || true
+    if [ -f "$CADDY_FILE" ]; then
+        local new
+        new="$(mktemp)"
+        # The import, its comment, and the command socket. A block of
+        # global options that held nothing but that socket goes whole.
+        awk -v import_line="import $CADDY_DIR/*.caddy" -v admin="admin $CADDY_ADMIN" '
+            { lines[NR] = $0 }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    line = lines[i]; bare = line; gsub(/^[ \t]+|[ \t]+$/, "", bare)
+                    if (bare == import_line) continue
+                    if (bare == "# Sites of apps deployed with merkeb.") continue
+                    if (bare == "# Added by merkeb: Caddy takes commands on a socket only root can open.") continue
+                    if (bare == admin) continue
+                    if (bare == "{") {
+                        next_bare = lines[i + 1]; gsub(/^[ \t]+|[ \t]+$/, "", next_bare)
+                        after = lines[i + 2]; gsub(/^[ \t]+|[ \t]+$/, "", after)
+                        if (next_bare == admin && after == "}") { i += 2; continue }
+                    }
+                    # The empty line that followed what was taken out
+                    # of the top of the file.
+                    if (!printed && bare == "") continue
+                    printed = 1
+                    print line
+                }
+            }' "$CADDY_FILE" > "$new"
+        cat "$new" > "$CADDY_FILE"
+        rm -f "$new"
+    fi
+    rm -rf "$CADDY_DIR"
+    systemctl daemon-reload
+    command -v caddy >/dev/null || return 0
+
+    if was_installed caddy; then
+        say "Removing Caddy, which merkeb installed"
+        systemctl disable --now caddy >/dev/null 2>&1 || true
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y caddy >/dev/null 2>&1 \
+                || LEFT+=("the Caddy package, which could not be removed: apt-get purge caddy")
+        elif command -v dnf >/dev/null; then
+            dnf remove -y caddy >/dev/null 2>&1 \
+                || LEFT+=("the Caddy package, which could not be removed: dnf remove caddy")
+        elif command -v pacman >/dev/null; then
+            pacman -Rns --noconfirm caddy >/dev/null 2>&1 \
+                || LEFT+=("the Caddy package, which could not be removed: pacman -Rns caddy")
+        fi
+        rm -rf /etc/caddy /var/lib/caddy
+    else
+        # Somebody's own Caddy: it goes on serving what it served before.
+        if caddy validate --config "$CADDY_FILE" --adapter caddyfile >/dev/null 2>&1; then
+            systemctl restart caddy >/dev/null 2>&1 || true
+        fi
+        LEFT+=("Caddy, which is not known to have come with merkeb. Its $CADDY_FILE no longer loads merkeb's sites")
+    fi
+}
+
+# Close what `open_ports` opened.
+close_ports() {
+    local entry tool port changed=no
+    [ -f "$INSTALLED" ] || return 0
+    while IFS= read -r entry; do
+        case "$entry" in port:*) ;; *) continue ;; esac
+        tool="$(echo "$entry" | cut -d: -f2)"
+        port="$(echo "$entry" | cut -d: -f3)"
+        # The port of the control server stays open if another one of
+        # merkeb's programs is not what uses it: only ours were noted.
+        case "$tool" in
+            ufw) ufw delete allow "$port/tcp" >/dev/null 2>&1 || true ;;
+            firewalld)
+                firewall-cmd --quiet --permanent --remove-port="$port/tcp" 2>/dev/null || true
+                firewall-cmd --quiet --remove-port="$port/tcp" 2>/dev/null || true
+                ;;
+            iptables)
+                iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+                changed=yes
+                ;;
+        esac
+        say "Closed port $port in the server's firewall ($tool)"
+    done < "$INSTALLED"
+    if [ "$changed" = "yes" ]; then
+        if command -v netfilter-persistent >/dev/null; then
+            netfilter-persistent save >/dev/null 2>&1 || true
+        elif [ -f /etc/iptables/rules.v4 ]; then
+            iptables-save > /etc/iptables/rules.v4
+        elif [ -f /etc/sysconfig/iptables ]; then
+            iptables-save > /etc/sysconfig/iptables
+        fi
+    fi
+}
+
+uninstall() {
+    LEFT=()
+    [ -f /etc/systemd/system/merkebd.service ] || [ -f /etc/systemd/system/merkeb-agent.service ] \
+        || [ -d "$DATA" ] || [ -d "$ETC" ] || fail "merkeb is not installed on this server"
+
+    say "Stopping merkeb and the apps it runs"
+    systemctl disable --now merkeb-agent merkebd >/dev/null 2>&1 || true
+    local unit user
+    while IFS= read -r unit; do
+        [ -n "$unit" ] || continue
+        systemctl stop "$unit" >/dev/null 2>&1 || true
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    done < <(systemctl list-units --all --plain --no-legend 'merkeb-app-*' 'merkeb-build-*' 2>/dev/null | awk '{print $1}')
+    systemctl stop merkeb-apps.slice merkeb-builds.slice merkeb.slice >/dev/null 2>&1 || true
+
+    if [ "$KEEP_DATA" = "yes" ]; then
+        LEFT+=("$DATA and $ETC, with every release, backup, setting and key (kept: --keep-data)")
+        LEFT+=("the PostgreSQL databases of the apps (kept: --keep-data)")
+    else
+        remove_databases
+    fi
+    remove_proxy
+    close_ports
+
+    if was_installed swap && [ -e /swapfile ]; then
+        swapoff /swapfile 2>/dev/null || true
+        rm -f /swapfile
+        sed -i '\|^/swapfile none swap sw 0 0$|d' /etc/fstab
+        say "Removed the swap space merkeb added"
+    elif [ -e /swapfile ]; then
+        LEFT+=("/swapfile, which is not known to be merkeb's (to remove it: swapoff /swapfile, delete it and its line in /etc/fstab)")
+    fi
+    if was_installed build-tools; then
+        LEFT+=("the compiler, make and git that merkeb installed, since other programs may use them by now")
+    fi
+
+    # The users apps ran as, and the one merkebd ran as.
+    while IFS= read -r user; do
+        [ -n "$user" ] || continue
+        pkill -KILL -u "$user" 2>/dev/null || true
+        userdel "$user" 2>/dev/null || true
+    done < <(getent passwd | awk -F: '$1 ~ /^mkb-[0-9a-f]+$/ {print $1}')
+    if [ "$KEEP_DATA" != "yes" ]; then
+        pkill -KILL -u "$RUN_USER" 2>/dev/null || true
+        userdel "$RUN_USER" 2>/dev/null || true
+        groupdel "$RUN_USER" 2>/dev/null || true
+    fi
+
+    rm -f /etc/systemd/system/merkebd.service /etc/systemd/system/merkeb-agent.service \
+        /etc/sudoers.d/merkeb-databases
+    rm -f "$PREFIX/merkebd" "$PREFIX/merkeb-agent" "$PREFIX"/.merkebd.* "$PREFIX"/.merkeb-agent.*
+    rm -rf "$LIB"
+    if [ "$KEEP_DATA" != "yes" ]; then
+        rm -rf "$DATA" "$ETC"
+    fi
+    systemctl daemon-reload
+
+    say "merkeb is removed from this server"
+    if [ "${#LEFT[@]}" -gt 0 ]; then
+        echo "Left in place:"
+        local item
+        for item in "${LEFT[@]}"; do
+            echo "  - $item"
+        done
+    fi
+}
+
 case "$ROLE" in
     control) install_control ;;
     agent) install_agent ;;
     upgrade) upgrade ;;
-    *) fail "ROLE must be control, agent or upgrade" ;;
+    uninstall) uninstall ;;
+    *) fail "ROLE must be control, agent, upgrade or uninstall" ;;
 esac
 
 echo "-----MERKEB-DONE-----"

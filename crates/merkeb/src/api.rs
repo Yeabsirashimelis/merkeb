@@ -151,6 +151,11 @@ impl ApiClient {
                 (result, _) => break result,
             }
         };
+        self.settle(sent).await
+    }
+
+    /// Turn what came back, or did not, into a response or the reason.
+    async fn settle(&self, sent: reqwest::Result<Response>) -> Result<Response> {
         let response = sent.map_err(|e| {
             let detail = error_chain(&e);
             if detail.contains("certificate") {
@@ -213,6 +218,26 @@ impl ApiClient {
             .context("Unexpected response from the server")
     }
 
+    /// POST with one more header.
+    pub async fn post_with<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        header: (&str, String),
+    ) -> Result<T> {
+        let response = self
+            .send(
+                self.request(Method::POST, path)
+                    .header(header.0, header.1)
+                    .json(body),
+            )
+            .await?;
+        response
+            .json()
+            .await
+            .context("Unexpected response from the server")
+    }
+
     /// POST with no request body.
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let response = self.send(self.request(Method::POST, path)).await?;
@@ -246,31 +271,32 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Upload raw bytes. Uploads get a long timeout since archives can be large.
-    pub async fn put_bytes<T: DeserializeOwned>(&self, path: &str, bytes: Vec<u8>) -> Result<T> {
-        let builder = self
-            .request(Method::PUT, path)
-            .timeout(Duration::from_secs(30 * 60))
-            .header("content-type", "application/gzip")
-            .body(bytes);
-        let response = self.send(builder).await?;
-        response
-            .json()
-            .await
-            .context("Unexpected response from the server")
-    }
-
     /// Upload a file as it is, without holding it in memory.
     pub async fn upload<T: DeserializeOwned>(&self, path: &str, file: &Path) -> Result<T> {
-        let body = tokio::fs::File::open(file)
-            .await
-            .with_context(|| format!("Could not open {}", file.display()))?;
-        let builder = self
-            .request(Method::PUT, path)
-            .timeout(Duration::from_secs(6 * 60 * 60))
-            .header("content-type", "application/octet-stream")
-            .body(body);
-        let response = self.send(builder).await?;
+        // A file that is being read cannot be sent a second time, so a
+        // connection that could not be made is tried again from here.
+        let mut attempt: u64 = 1;
+        let sent = loop {
+            let body = tokio::fs::File::open(file)
+                .await
+                .with_context(|| format!("Could not open {}", file.display()))?;
+            let size = body.metadata().await.map(|meta| meta.len()).ok();
+            let mut builder = self
+                .request(Method::PUT, path)
+                .timeout(Duration::from_secs(6 * 60 * 60))
+                .header("content-type", "application/octet-stream");
+            if let Some(size) = size {
+                builder = builder.header("content-length", size);
+            }
+            match builder.body(body).send().await {
+                Err(e) if e.is_connect() && attempt < CONNECT_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_secs(attempt)).await;
+                    attempt += 1;
+                }
+                result => break result,
+            }
+        };
+        let response = self.settle(sent).await?;
         response
             .json()
             .await

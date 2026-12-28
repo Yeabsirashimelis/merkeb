@@ -169,6 +169,9 @@ pub struct UserInfo {
 /// control server on its answers. Each side uses the other's to explain a
 /// failure that comes from the two being different versions.
 pub const VERSION_HEADER: &str = "X-Merkeb-Version";
+/// Sent when a release is announced: how large its archive is, so that
+/// one the server will not take is refused before it is uploaded.
+pub const ARCHIVE_SIZE_HEADER: &str = "X-Merkeb-Archive-Size";
 pub const SETUP_TOKEN_HEADER: &str = "X-Merkeb-Setup-Token";
 /// What an access token starts with, to tell it from a login token.
 pub const ACCESS_TOKEN_PREFIX: &str = "merkeb_token_";
@@ -460,6 +463,14 @@ pub struct AppSpec {
     /// Other apps served under a path of this app's domains.
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    /// This release has run before: its release command is not run again
+    /// when the release has to be built a second time.
+    #[serde(default)]
+    pub released: bool,
+    /// A backup of the app's database to wait for before the release
+    /// command runs.
+    #[serde(default)]
+    pub backup_first: Option<Uuid>,
 }
 
 /// Another app on the same server, reachable under `path` of the domains
@@ -492,6 +503,22 @@ pub struct MountTarget {
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub struct MountsRequest {
     pub mounts: Vec<MountTarget>,
+}
+
+/// One line of the record of who did what on a server.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    /// Who did it. `None` when the request never said who it was from.
+    pub user: Option<String>,
+    /// What was done, in words.
+    pub action: String,
+    /// The request as it was made.
+    pub request: String,
+    /// How the server answered: 2xx for done, anything else for refused.
+    pub status: i64,
+    pub address: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

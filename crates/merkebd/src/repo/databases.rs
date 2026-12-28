@@ -238,10 +238,40 @@ fn backup(row: &sqlx::sqlite::SqliteRow) -> Result<BackupInfo, Error> {
         size: row.try_get("size")?,
         created_at: row.try_get("created_at")?,
         offsite: row.try_get("offsite")?,
+        note: row.try_get("note")?,
     })
 }
 
-const BACKUP: &str = "SELECT id, reason, status, message, size, created_at, offsite_at IS NOT NULL AS offsite FROM backups";
+const BACKUP: &str = "SELECT id, reason, status, message, size, created_at, offsite_at IS NOT NULL AS offsite, note FROM backups";
+
+/// Say what a backup was made for.
+pub async fn note_backup(db: &Db, id: Uuid, note: &str) -> Result<(), Error> {
+    sqlx::query("UPDATE backups SET note = $2 WHERE id = $1")
+        .bind(id)
+        .bind(note)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// How far a backup on one of an agent's databases is.
+pub async fn backup_progress(
+    db: &Db,
+    agent_id: Uuid,
+    id: Uuid,
+) -> Result<Option<(String, Option<String>)>, Error> {
+    let row = sqlx::query(
+        "SELECT b.status, b.message FROM backups b
+         JOIN databases d ON d.id = b.database_id
+         WHERE b.id = $1 AND d.agent_id = $2",
+    )
+    .bind(id)
+    .bind(agent_id)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| Ok((row.try_get("status")?, row.try_get("message")?)))
+        .transpose()
+}
 
 pub async fn add_backup(
     db: &Db,
@@ -645,6 +675,39 @@ pub async fn sweep(db: &Db, stale: Duration, kept: Duration) -> Result<Vec<(Uuid
     Ok(removed)
 }
 
+/// Give up on databases no server made in time, and say why one that is
+/// to be dropped is still there. Returns how many records changed.
+pub async fn unstick(db: &Db, creating: Duration, deleting: Duration) -> Result<u64, Error> {
+    let now = Utc::now();
+    let failed = sqlx::query(
+        "UPDATE databases SET status = $1, updated_at = $2,
+                message = 'The server ''' || COALESCE((SELECT name FROM agents WHERE id = agent_id), '?')
+                    || ''' did not make this database within ' || $3 || ' minutes. Check that the server is connected (`merkeb server list`), then delete the database and create it again.'
+         WHERE status = $4 AND updated_at < $5",
+    )
+    .bind(database::FAILED)
+    .bind(now)
+    .bind(creating.num_minutes())
+    .bind(database::CREATING)
+    .bind(now - creating)
+    .execute(db)
+    .await?
+    .rows_affected();
+    let waiting = sqlx::query(
+        "UPDATE databases SET
+                message = 'Waiting for the server ''' || COALESCE((SELECT name FROM agents WHERE id = agent_id), '?')
+                    || ''', which is not connected, to drop it. It goes as soon as the server is back. If the server is gone for good, `merkeb server remove <server> --force` forgets it and everything on it.'
+         WHERE status = $1 AND message IS NULL AND updated_at < $2
+           AND agent_id IN (SELECT id FROM agents WHERE status != 'ONLINE')",
+    )
+    .bind(database::DELETING)
+    .bind(now - deleting)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(failed + waiting)
+}
+
 // ── Copies outside the server ──────────────────────────────────────────────
 
 /// The oldest finished backup that has no copy outside the server yet.
@@ -1039,5 +1102,39 @@ mod tests {
         assert_eq!(noted, expected);
         removal_done(&db, &noted[0]).await.unwrap();
         assert_eq!(removals(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_database_nobody_works_on_says_so() {
+        let db = connect_in_memory().await;
+        let (user, agent, making) = setup(&db).await;
+        let going = create(&db, user, agent, "old", b"sealed").await.unwrap();
+        set_status(&db, going, database::DELETING, None, None)
+            .await
+            .unwrap();
+        let (long, short) = (Duration::minutes(30), Duration::minutes(5));
+
+        // Still within the time a server gets.
+        assert_eq!(unstick(&db, long, short).await.unwrap(), 0);
+        sqlx::query("UPDATE databases SET updated_at = $1")
+            .bind(Utc::now() - Duration::minutes(40))
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(unstick(&db, long, short).await.unwrap(), 2);
+
+        let failed = get(&db, making).await.unwrap();
+        assert_eq!(failed.status, database::FAILED);
+        let why = failed.message.unwrap();
+        assert!(
+            why.contains("'vps' did not make this database within 30 minutes"),
+            "{why}"
+        );
+        // The one to be dropped stays to be dropped, and says what it waits for.
+        let waiting = get(&db, going).await.unwrap();
+        assert_eq!(waiting.status, database::DELETING);
+        assert!(waiting.message.unwrap().contains("which is not connected"));
+        // Said once.
+        assert_eq!(unstick(&db, long, short).await.unwrap(), 0);
     }
 }

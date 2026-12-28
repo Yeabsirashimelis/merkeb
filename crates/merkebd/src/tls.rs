@@ -1,9 +1,16 @@
 use rustls::ServerConfig;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls_pemfile::{certs, private_key};
 use std::env;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How often the certificate files are looked at for a renewal.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -131,7 +138,8 @@ fn restrict_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) {}
 
-fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig, BoxError> {
+/// Read a certificate chain and its key from their files.
+fn load_certified(cert_path: &Path, key_path: &Path) -> Result<CertifiedKey, BoxError> {
     let cert_file = fs::File::open(cert_path).map_err(|e| {
         format!(
             "Failed to open certificate file '{}': {e}",
@@ -150,12 +158,99 @@ fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig,
     let key = private_key(&mut BufReader::new(key_file))
         .map_err(|e| format!("Failed to parse key file: {e}"))?
         .ok_or("No private key found in key file")?;
+    let key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|e| format!("The private key is of a kind that cannot be used: {e}"))?;
+    let certified = CertifiedKey::new(cert_chain, key);
+    certified
+        .keys_match()
+        .map_err(|e| format!("The certificate and the key do not belong together: {e}"))?;
+    Ok(certified)
+}
 
-    let config = ServerConfig::builder()
+/// When the certificate files were last written.
+fn written(cert_path: &Path, key_path: &Path) -> Option<SystemTime> {
+    let cert = fs::metadata(cert_path).and_then(|m| m.modified()).ok()?;
+    let key = fs::metadata(key_path).and_then(|m| m.modified()).ok()?;
+    Some(cert.max(key))
+}
+
+/// Hands out the certificate in the files, reading them again after they
+/// change: a certificate that was renewed is used without a restart.
+#[derive(Debug)]
+struct Renewing {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    current: Mutex<Current>,
+}
+
+#[derive(Debug)]
+struct Current {
+    certified: Arc<CertifiedKey>,
+    written: Option<SystemTime>,
+    looked: Instant,
+    /// The files as they were when reading them last failed, so that the
+    /// same failure is reported once.
+    refused: Option<SystemTime>,
+}
+
+impl Renewing {
+    fn new(cert_path: &Path, key_path: &Path) -> Result<Self, BoxError> {
+        Ok(Self {
+            current: Mutex::new(Current {
+                certified: Arc::new(load_certified(cert_path, key_path)?),
+                written: written(cert_path, key_path),
+                looked: Instant::now(),
+                refused: None,
+            }),
+            cert_path: cert_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+        })
+    }
+
+    /// The certificate to use now, having looked for a newer one when
+    /// `every` has passed since the last look.
+    fn certificate(&self, every: Duration) -> Arc<CertifiedKey> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.looked.elapsed() >= every {
+            current.looked = Instant::now();
+            let now = written(&self.cert_path, &self.key_path);
+            if now != current.written && now != current.refused {
+                match load_certified(&self.cert_path, &self.key_path) {
+                    Ok(certified) => {
+                        current.certified = Arc::new(certified);
+                        current.written = now;
+                        current.refused = None;
+                        println!(
+                            "Loaded the renewed certificate from {}",
+                            self.cert_path.display()
+                        );
+                    }
+                    // Caught between the two files being replaced, or a
+                    // bad file: the one in use keeps being used.
+                    Err(e) => {
+                        current.refused = now;
+                        eprintln!(
+                            "The certificate files changed but could not be loaded, so the previous certificate stays in use: {e}"
+                        );
+                    }
+                }
+            }
+        }
+        current.certified.clone()
+    }
+}
+
+impl ResolvesServerCert for Renewing {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.certificate(LOOK_EVERY))
+    }
+}
+
+fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig, BoxError> {
+    let renewing = Renewing::new(cert_path, key_path)?;
+    Ok(ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .map_err(|e| format!("Failed to build TLS config: {e}"))?;
-    Ok(config)
+        .with_cert_resolver(Arc::new(renewing)))
 }
 
 #[cfg(test)]
@@ -256,5 +351,59 @@ mod tests {
         assert_ne!(fs::read_to_string(&cert_path).unwrap(), original);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_renewed_certificate_is_used_without_a_restart() {
+        install_provider();
+        let dir = scratch();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let write = |host: &str| {
+            let made = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+            fs::write(&cert, made.cert.pem()).unwrap();
+            fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+            made.cert.der().to_vec()
+        };
+        let stamp = |seconds: u64| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds);
+            for file in [&cert, &key] {
+                fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .unwrap()
+                    .set_modified(at)
+                    .unwrap();
+            }
+        };
+        let in_use = |renewing: &Renewing| renewing.certificate(Duration::ZERO).cert[0].to_vec();
+
+        let first = write("one.example.com");
+        stamp(0);
+        let renewing = Renewing::new(&cert, &key).unwrap();
+        assert_eq!(in_use(&renewing), first);
+
+        // Renewed: the next connection gets the new one.
+        let second = write("two.example.com");
+        stamp(60);
+        assert_eq!(in_use(&renewing), second);
+        // Not looked at again before it is time.
+        write("three.example.com");
+        stamp(120);
+        assert_eq!(
+            renewing.certificate(Duration::from_secs(3600)).cert[0].to_vec(),
+            second
+        );
+
+        // A key that does not belong to the certificate, as when only one
+        // of the two files has been replaced so far: the old pair stays.
+        let other = rcgen::generate_simple_self_signed(vec!["x.example.com".to_string()]).unwrap();
+        fs::write(&key, other.signing_key.serialize_pem()).unwrap();
+        stamp(180);
+        assert_eq!(in_use(&renewing), second);
+        // And once the pair is whole it is taken.
+        let fourth = write("four.example.com");
+        stamp(240);
+        assert_eq!(in_use(&renewing), fourth);
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1338,6 +1338,21 @@ fn placeholder(key: &str) -> Option<(Option<&str>, bool)> {
     }
 }
 
+/// The first placeholder in `value` that is filled in with an address:
+/// this app's or another service's.
+pub fn wanted_address(value: &str) -> Option<String> {
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let end = after.find('}')?;
+        if placeholder(&after[..end]).is_some() {
+            return Some(format!("${{{}}}", &after[..end]));
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
 /// The services other than this one that `value` refers to as `${name.url}`.
 pub fn referenced_services(value: &str) -> Vec<String> {
     let mut names = Vec::new();
@@ -1374,11 +1389,11 @@ pub fn expand(
             Some((service, socket)) => {
                 let url = match service {
                     None => own_url.with_context(|| format!(
-                        "This app has no address to put in ${{{key}}}. Give it one with `merkeb domain add`."
+                        "This app has no address to put in ${{{key}}}. Give it one with `merkeb domain add auto`, or with `merkeb domain add <your domain>`."
                     ))?,
                     Some(name) => services.get(name).with_context(|| {
                         format!(
-                            "${{{key}}} needs the address of the service '{name}', which is not deployed or has no address. Deploy from the project root."
+                            "${{{key}}} needs the address of the service '{name}', which has none. If '{name}' is not deployed yet, deploy from the project root. If it is, give it an address: run `merkeb domain add auto` in its directory."
                         )
                     })?,
                 };
@@ -1956,5 +1971,19 @@ mod tests {
         .unwrap();
         assert!(load(&dir).is_err());
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn placeholders_that_need_an_address_are_found() {
+        assert_eq!(
+            wanted_address("${api.url}/v1"),
+            Some("${api.url}".to_string())
+        );
+        assert_eq!(
+            wanted_address("x ${HOME} ${ws_url}"),
+            Some("${ws_url}".to_string())
+        );
+        assert_eq!(wanted_address("postgres://${USER}@db"), None);
+        assert_eq!(wanted_address("plain"), None);
     }
 }

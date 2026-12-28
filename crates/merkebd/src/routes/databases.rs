@@ -40,6 +40,11 @@ const MAX_MANUAL: i64 = 50;
 const STALE_HOURS: i64 = 24;
 /// How long the record of a finished restore is kept.
 const KEEP_RESTORE_DAYS: i64 = 30;
+/// How long a server gets to make a database, installing PostgreSQL
+/// included, before the database is called failed.
+const CREATE_MINUTES: i64 = 30;
+/// How long a database waits to be dropped before it says what for.
+const DELETE_MINUTES: i64 = 5;
 
 fn new_password() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -114,8 +119,10 @@ pub async fn list(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpR
 pub async fn create(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: actix_web::HttpRequest,
     body: web::Json<CreateDatabase>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.name.trim());
     let name = body.name.trim().to_string();
     database::validate_name(&name).map_err(ApiError::bad_request)?;
 
@@ -549,6 +556,12 @@ pub async fn schedule_backups(state: &AppState) -> Result<(), sqlx::Error> {
     for (database_id, backup_id) in gone {
         let _ = tokio::fs::remove_file(state.backup_path(database_id, backup_id)).await;
     }
+    databases::unstick(
+        &state.db,
+        Duration::minutes(CREATE_MINUTES),
+        Duration::minutes(DELETE_MINUTES),
+    )
+    .await?;
     Ok(())
 }
 
@@ -666,6 +679,18 @@ pub async fn agent_upload_backup(
         }
     }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "size": size })))
+}
+
+/// `GET /agent/backups/{id}/state` — how far a backup is.
+pub async fn agent_backup_state(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let (status, message) = databases::backup_progress(&state.db, agent.id, path.into_inner())
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    Ok(HttpResponse::Ok().json(database::BackupState { status, message }))
 }
 
 /// `POST /agent/backups/{id}/failed`

@@ -80,12 +80,6 @@ fn login_response(
     })
 }
 
-/// The address a request really came from. Not what its headers claim:
-/// those are the sender's to write.
-fn peer(req: &HttpRequest) -> Option<std::net::IpAddr> {
-    req.peer_addr().map(|address| address.ip())
-}
-
 /// Whether a request may create the first account of this server. Between
 /// installing the server and creating that account, anybody who can reach
 /// its port could otherwise make themselves the administrator.
@@ -98,7 +92,8 @@ fn may_set_up(state: &AppState, req: &HttpRequest) -> bool {
     // A server somebody started by hand has no token to give out: there,
     // being on the machine itself is the proof.
     presented
-        || (state.config.setup_token.is_none() && peer(req).is_some_and(|ip| ip.is_loopback()))
+        || (state.config.setup_token.is_none()
+            && crate::address::client(req, &state.config).is_some_and(|ip| ip.is_loopback()))
 }
 
 /// `POST /auth/register` — the first account becomes the administrator. After
@@ -108,6 +103,7 @@ pub async fn register(
     req: HttpRequest,
     body: web::Json<Credentials>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.username.trim());
     let first = users::count(&state.db).await? == 0;
     if first && !may_set_up(&state, &req) {
         return Err(ApiError::forbidden(
@@ -151,7 +147,10 @@ pub async fn login(
     body: web::Json<Credentials>,
 ) -> ApiResult<HttpResponse> {
     let username = body.username.trim();
-    let address = peer(&req).map(|ip| ip.to_string()).unwrap_or_default();
+    crate::audit::actor(&req, username);
+    let address = crate::address::client(&req, &state.config)
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     if let Some(wait) = state.throttle.blocked(username, &address) {
         return Err(ApiError::too_many(format!(
             "Too many failed logins. Try again in {} minute(s).",
@@ -252,8 +251,10 @@ pub async fn list_tokens(state: web::Data<AppState>, user: AuthUser) -> ApiResul
 pub async fn create_token_route(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: HttpRequest,
     body: web::Json<CreateToken>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.name.trim());
     user.require_login()?;
     let name = validate_name("Token", &body.name)?;
     if users::tokens(&state.db, user.id).await?.len() >= MAX_TOKENS {
@@ -291,8 +292,10 @@ pub async fn remove_token(
 pub async fn add_user(
     state: web::Data<AppState>,
     admin: AdminUser,
+    req: HttpRequest,
     body: web::Json<NewUser>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.username.trim());
     admin.0.require_login()?;
     let username = validate_username(&body.username)?;
     validate_password(&body.password)?;
@@ -415,6 +418,23 @@ pub async fn revoke_access(
         )));
     }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "server": server, "user": user.username })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AuditQuery {
+    user: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET /audit?user=&limit=` — who did what, newest first.
+pub async fn audit(
+    state: web::Data<AppState>,
+    _admin: AdminUser,
+    query: web::Query<AuditQuery>,
+) -> ApiResult<HttpResponse> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
+    let entries = crate::repo::audit::list(&state.db, query.user.as_deref(), limit).await?;
+    Ok(HttpResponse::Ok().json(entries))
 }
 
 #[cfg(test)]

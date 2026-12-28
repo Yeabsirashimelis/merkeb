@@ -221,6 +221,8 @@ mod tests {
             },
             domains: domains.iter().map(|d| d.to_string()).collect(),
             mounts: Vec::new(),
+            released: false,
+            backup_first: None,
         }
     }
 

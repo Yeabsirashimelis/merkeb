@@ -1,4 +1,5 @@
 mod address;
+mod audit;
 mod auth;
 mod config;
 mod db;
@@ -59,6 +60,8 @@ working directory):
   MERKEB_MAX_UPLOAD_MB      largest release archive (default 512)
   MERKEB_KEEP_RELEASES      releases kept per app (default 10)
   MERKEB_PUBLIC_HOST        address of this server as the internet sees it
+  MERKEB_BEHIND_PROXY       a reverse proxy is in front of merkebd: servers are
+                            known by the address in its X-Forwarded-For header
 ";
 
 /// What merkebd was started to do.
@@ -349,6 +352,8 @@ async fn main() -> std::io::Result<()> {
             if let Err(e) = routes::databases::schedule_backups(&backup_state).await {
                 eprintln!("Scheduling database backups failed: {e}");
             }
+            // A year of who did what.
+            let _ = repo::audit::prune(&backup_state.db, chrono::Duration::days(365)).await;
         }
     });
 
@@ -363,6 +368,7 @@ async fn main() -> std::io::Result<()> {
                 actix_web::middleware::DefaultHeaders::new()
                     .add((shared::VERSION_HEADER, env!("CARGO_PKG_VERSION"))),
             )
+            .wrap(actix_web::middleware::from_fn(audit::record))
             .configure(routes::configure)
     })
     // Agents hold spec requests open; do not cut them off on shutdown for long.

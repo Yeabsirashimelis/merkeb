@@ -88,7 +88,7 @@ pub async fn report(
 ) -> ApiResult<HttpResponse> {
     agents::update_info(&state.db, agent.id, &body).await?;
 
-    let peer = request.peer_addr().map(|address| address.ip());
+    let peer = crate::address::client(&request, &state.config);
     let address = crate::address::agent_address(peer, state.config.public_host.as_deref()).await;
     // A machine that came back at another address (a new machine from a
     // snapshot, or a cloud server that was given a new one): the addresses

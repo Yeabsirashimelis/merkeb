@@ -1016,6 +1016,8 @@ pub mod test_support {
             },
             domains: Vec::new(),
             mounts: Vec::new(),
+            released: false,
+            backup_first: None,
         }
     }
 }

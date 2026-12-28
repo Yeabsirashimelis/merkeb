@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Uses merkeb the way a person does, against a real Linux machine over SSH:
+# sets it up, deploys a project of several services with a database, backs
+# up, rolls back, reads the audit trail, and uninstalls again.
+#
+# It installs and removes software on the machine it is pointed at. Run it
+# against a CI runner or a virtual machine made for the purpose, never
+# against a server that is in use.
+#
+#   MERKEB_SYSTEM_TEST=yes TARGET=root@203.0.113.10 BIN=target/release \
+#       scripts/system-test.sh
+#
+#   TARGET     user@host to set up (root, or a user with passwordless sudo)
+#   SSH_PORT   its SSH port, when not 22
+#   IDENTITY   SSH private key file
+#   BIN        directory with merkebd and merkeb-agent built for that machine;
+#              without it the published release is downloaded
+#   ADDRESS    address this computer reaches the machine's API at
+#              (default: the host in TARGET)
+#   MERKEB     the merkeb program to test (default: merkeb)
+#
+# shellcheck disable=SC2016  # what runs on the machine is quoted to expand there
+set -euo pipefail
+
+[ "${MERKEB_SYSTEM_TEST:-}" = "yes" ] || {
+    echo "This installs and removes software on TARGET. Set MERKEB_SYSTEM_TEST=yes to run it against a machine made for it." >&2
+    exit 2
+}
+: "${TARGET:?TARGET is not set (user@host)}"
+MERKEB="${MERKEB:-merkeb}"
+HOST="${TARGET#*@}"
+ADDRESS="${ADDRESS:-$HOST}"
+
+WORK="$(mktemp -d)"
+export MERKEB_HOME="$WORK/home"
+MERKEB_PASSWORD="st-$(od -An -N9 -tx1 /dev/urandom | tr -d ' \n')"
+export MERKEB_PASSWORD
+
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=30 -o ConnectionAttempts=3)
+connection=()
+[ -z "${SSH_PORT:-}" ] || { ssh_options+=(-p "$SSH_PORT"); connection+=(--ssh-port "$SSH_PORT"); }
+[ -z "${IDENTITY:-}" ] || { ssh_options+=(-i "$IDENTITY"); connection+=(--identity "$IDENTITY"); }
+from=()
+# merkeb is run from other directories than this one.
+[ -z "${BIN:-}" ] || from=(--from "$(cd "$BIN" && pwd)")
+
+step() { printf '\n── %s\n' "$*"; }
+die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
+
+# Run a command on the machine as root.
+remote() {
+    local sudo="sudo -n "
+    [ "${TARGET%%@*}" != "root" ] || sudo=""
+    # shellcheck disable=SC2029  # expanded here on purpose
+    ssh "${ssh_options[@]}" "$TARGET" "${sudo}bash -c $(printf '%q' "$1")"
+}
+
+# Run merkeb, show what it says, and keep it in $said.
+said=""
+where="$WORK"
+m() {
+    local status=0
+    said="$(cd "$where" && "$MERKEB" "$@" 2>&1 </dev/null)" || status=$?
+    printf '%s\n' "$said" | sed 's/^/    /'
+    return "$status"
+}
+# Run the rest in a directory: inside ./api m deploy
+inside() {
+    local status=0
+    where="$1"
+    shift
+    "$@" || status=$?
+    where="$WORK"
+    return "$status"
+}
+# The same, for a command that has to be refused.
+refused() {
+    if m "$@"; then
+        die "\`merkeb $*\` went through, and it must not"
+    fi
+}
+expect() {
+    case "$said" in
+        *"$1"*) ;;
+        *) die "expected to read: $1" ;;
+    esac
+}
+# What an app answers on its port, asked on the machine itself.
+answer() { remote "curl -s --max-time 10 http://127.0.0.1:$1$2" || true; }
+status_of() { remote "curl -s -o /dev/null --max-time 10 -w '%{http_code}' http://127.0.0.1:$1$2" || true; }
+
+# ── A project of three services ────────────────────────────────────────────
+PROJECT="$WORK/stshop"
+mkdir -p "$PROJECT/api" "$PROJECT/web/uploads" "$PROJECT/broken"
+cat > "$PROJECT/merkeb.toml" <<'EOF'
+name = "stshop"
+services = ["api", "web", "broken"]
+EOF
+
+cat > "$PROJECT/api/server.py" <<'EOF'
+import http.server, os, subprocess
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        asked = subprocess.run(
+            ["psql", os.environ["DATABASE_URL"], "-tAc", "select count(*) from notes"],
+            capture_output=True, text=True)
+        body = "version=1 notes=%s greeting=%s" % (asked.stdout.strip(), os.environ.get("GREETING", ""))
+        self.send_response(200 if asked.returncode == 0 else 500)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$PROJECT/api/merkeb.toml" <<'EOF'
+name = "stshop-api"
+runtime = "system"
+command = "python3 server.py"
+release = "psql \"$DATABASE_URL\" -c 'CREATE TABLE IF NOT EXISTS notes(id serial primary key, body text)' -c \"INSERT INTO notes(body) VALUES ('deployed')\""
+database = "postgres"
+port = 18081
+EOF
+# Settings of the computer it was written on: these must stay here.
+printf 'GREETING=hello\nNODE_ENV=development\n' > "$PROJECT/api/.env"
+printf 'TOKEN=not-for-the-server\n' > "$PROJECT/api/.env.staging"
+
+cat > "$PROJECT/web/merkeb.toml" <<'EOF'
+name = "stshop-web"
+static = "."
+port = 18082
+EOF
+echo '<h1>stshop</h1>' > "$PROJECT/web/index.html"
+echo 'CREATE TABLE secret();' > "$PROJECT/web/dump.sql"
+printf '#!/bin/sh\r\necho started\r\n' > "$PROJECT/web/hello.sh"
+
+cat > "$PROJECT/broken/merkeb.toml" <<'EOF'
+name = "stshop-broken"
+runtime = "system"
+build = "echo this build fails; exit 7"
+command = "sleep 600"
+port = 18083
+EOF
+echo 'x' > "$PROJECT/broken/file.txt"
+
+# ── Set up ─────────────────────────────────────────────────────────────────
+step "Setting the machine up"
+m setup "$TARGET" "${connection[@]}" "${from[@]}" --address "$ADDRESS" --username st-admin \
+    || die "setup did not finish"
+m whoami || die "not logged in after setup"
+expect "st-admin"
+
+# ── Deploy ─────────────────────────────────────────────────────────────────
+step "A project that is wired by addresses cannot be created without domains"
+mkdir -p "$WORK/wired"
+cat > "$WORK/wired/merkeb.toml" <<'EOF'
+name = "st-wired"
+runtime = "system"
+command = "sleep 600"
+
+[env]
+SELF = "${url}/callback"
+EOF
+inside "$WORK/wired" refused deploy --no-domain
+expect "--no-domain creates it without one"
+m apps || die "could not list apps"
+case "$said" in *st-wired*) die "the app was created although its deploy was refused" ;; esac
+
+step "Deploying the project: two services come up, one fails, and it is said which"
+inside "$PROJECT" refused deploy --import-env
+expect "1 of 3 services did not deploy"
+expect "broken"
+expect "stshop is live, in part"
+# What packing did is said.
+expect ".env.staging"
+expect "Windows line endings"
+# The copy of the database from before the migration.
+expect "Copying the database before the release command changes it"
+
+[ "$(answer 18081 /)" = "version=1 notes=1 greeting=hello" ] \
+    || die "the API answers: $(answer 18081 /)"
+[ "$(status_of 18082 /)" = "200" ] || die "the site does not answer"
+[ "$(status_of 18082 /dump.sql)" = "404" ] || die "the site hands out a database dump"
+[ "$(status_of 18082 /merkeb.toml)" = "404" ] || die "the site hands out merkeb.toml"
+remote 'd="$(ls -dt /var/lib/merkeb/agent/apps/*/releases/* | head -n 40 | while read -r r; do [ -f "$r/hello.sh" ] && echo "$r" && break; done)"; [ -d "$d/uploads" ] && ! grep -q "$(printf "\r")" "$d/hello.sh"' \
+    || die "the empty folder is missing on the server, or the script kept its Windows line endings"
+
+step "Nothing changed: nothing is deployed again"
+inside "$PROJECT/web" m deploy || die "deploying the unchanged site failed"
+expect "has not changed"
+
+# ── The database ───────────────────────────────────────────────────────────
+step "Backups"
+inside "$PROJECT/api" m db backups || die "could not list backups"
+expect "before-release"
+expect "before v1 of stshop-api"
+inside "$PROJECT/api" m db backup || die "the backup failed"
+
+step "A second release, and back to the first"
+sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
+inside "$PROJECT/api" m deploy || die "the second deploy failed"
+[ "$(answer 18081 /)" = "version=2 notes=2 greeting=hello" ] \
+    || die "after the second deploy the API answers: $(answer 18081 /)"
+inside "$PROJECT/api" m rollback || die "the rollback failed"
+expect "going back does not undo their migrations"
+# The first release runs again, and its release command did not: still two rows.
+[ "$(answer 18081 /)" = "version=1 notes=2 greeting=hello" ] \
+    || die "after the rollback the API answers: $(answer 18081 /)"
+
+# ── After a restart, without the control server ────────────────────────────
+step "The apps come back after a restart while the control server is down"
+remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/dev/null; systemctl start merkeb-agent"
+came_back=no
+for _ in $(seq 1 30); do
+    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ]; then
+        came_back=yes
+        break
+    fi
+    sleep 1
+done
+remote "systemctl start merkebd"
+[ "$came_back" = "yes" ] || die "the apps did not start without the control server"
+for _ in $(seq 1 30); do
+    if m whoami >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+
+# ── Who did what ───────────────────────────────────────────────────────────
+step "The audit trail"
+m audit -n 100 || die "could not read the audit trail"
+expect "created the app 'stshop-api'"
+expect "deployed the app 'stshop-api'"
+expect "rolled the app 'stshop-api' back"
+expect "created the database 'stshop_api'"
+
+# ── A copy of everything ───────────────────────────────────────────────────
+step "A snapshot of the server's own data"
+m server backup "$WORK/snapshot.mkb" || die "the snapshot failed"
+[ -s "$WORK/snapshot.mkb" ] || die "the snapshot is empty"
+
+# ── Uninstall ──────────────────────────────────────────────────────────────
+step "Taking merkeb off the machine again"
+m server uninstall "$TARGET" "${connection[@]}" --yes || die "uninstall did not finish"
+remote '
+    left=""
+    for path in /var/lib/merkeb /etc/merkeb /usr/local/lib/merkeb /usr/local/bin/merkebd \
+        /usr/local/bin/merkeb-agent /etc/systemd/system/merkebd.service \
+        /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf; do
+        [ ! -e "$path" ] || left="$left $path"
+    done
+    [ -z "$(getent passwd | grep -E "^(mkb-|merkeb:)")" ] || left="$left users"
+    [ -z "$(systemctl list-units --all --plain --no-legend "merkeb*" | grep -v "not-found")" ] || left="$left units"
+    ! grep -qs merkeb /etc/caddy/Caddyfile || left="$left Caddyfile"
+    if command -v psql >/dev/null 2>&1; then
+        stamped="$(su postgres -s /bin/sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
+        [ "$stamped" = "0" ] || left="$left databases"
+    fi
+    [ -z "$left" ] || { echo "still there:$left"; exit 1; }
+' || die "uninstall left things behind"
+[ "$(status_of 18081 /)" != "200" ] || die "an app still answers after uninstall"
+
+rm -rf "$WORK"
+printf '\nPASSED: set up, deployed, backed up, rolled back, restarted, audited, uninstalled.\n'

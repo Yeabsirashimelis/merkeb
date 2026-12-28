@@ -113,6 +113,30 @@ pub async fn list(db: &Db, app_id: Uuid) -> Result<Vec<ReleaseInfo>, Error> {
         .collect()
 }
 
+/// The version of a release that has a release command it has not run
+/// yet, with the name of its app.
+pub async fn about_to_run(db: &Db, release_id: Uuid) -> Result<Option<(i64, String)>, Error> {
+    let row = sqlx::query(
+        "SELECT r.version, a.name FROM releases r JOIN apps a ON a.id = r.app_id
+         WHERE r.id = $1 AND r.released = 0 AND TRIM(COALESCE(r.release_command, '')) != ''",
+    )
+    .bind(release_id)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| Ok((row.try_get("version")?, row.try_get("name")?)))
+        .transpose()
+}
+
+/// Note the backup made before a release runs.
+pub async fn set_backup(db: &Db, release_id: Uuid, backup_id: Uuid) -> Result<(), Error> {
+    sqlx::query("UPDATE releases SET backup_id = $2 WHERE id = $1")
+        .bind(release_id)
+        .bind(backup_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// The release to roll back to: the given version, or the newest ready release
 /// older than the current one.
 pub async fn rollback_target(

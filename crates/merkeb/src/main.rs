@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod detect;
 mod dotenv;
+mod keystore;
 mod output;
 mod pack;
 mod project;
@@ -152,6 +153,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             ServerAction::ResetPassword { ssh, username } => {
                 install_cmd::reset_password(ssh, username).await
             }
+            ServerAction::Uninstall {
+                ssh,
+                keep_data,
+                yes,
+            } => install_cmd::uninstall(ssh, keep_data, yes).await,
             ServerAction::Backup { file, no_databases } => {
                 offsite_cmd::download(file, no_databases).await
             }
@@ -163,6 +169,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             OffsiteAction::Key => offsite_cmd::key().await,
             OffsiteAction::Remove => offsite_cmd::remove().await,
         },
+        Commands::Audit { lines, user } => user_cmd::audit(lines, user).await,
         Commands::User { action } => match action {
             UserAction::Add {
                 username,

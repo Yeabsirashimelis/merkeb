@@ -718,6 +718,7 @@ mod tests {
             max_backup_bytes: 1 << 20,
             keep_releases: 10,
             public_host: None,
+            behind_proxy: false,
         };
         let db = crate::db::connect(&config.database_path()).await.unwrap();
         AppState::new(db, config, crate::vault::Vault::for_tests())

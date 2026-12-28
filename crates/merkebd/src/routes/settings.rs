@@ -131,12 +131,15 @@ async fn domain_state(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiRes
     })
 }
 
+/// The most domains one app may have.
+const MAX_DOMAINS: i64 = 100;
+
 /// What `merkeb domain add` sends to ask for the automatic address.
 pub const AUTOMATIC: &str = "auto";
 
 /// Give the app `<name>.<server ip>.sslip.io`, an address that works without
 /// any DNS setup. Returns `None` when the server has no reverse proxy or no
-/// public IPv4 address to build one from.
+/// public address to build one from.
 pub(crate) async fn attach_automatic_domain(
     state: &AppState,
     app_id: Uuid,
@@ -173,9 +176,11 @@ pub async fn list_domains(
 pub async fn add_domain(
     state: web::Data<AppState>,
     user: AuthUser,
+    req: actix_web::HttpRequest,
     path: web::Path<Uuid>,
     body: web::Json<DomainRequest>,
 ) -> ApiResult<HttpResponse> {
+    crate::audit::detail(&req, body.domain.trim());
     let app_id = path.into_inner();
     let app = owned_app(&state, app_id, &user).await?;
 
@@ -187,13 +192,37 @@ pub async fn add_domain(
         };
         if added.is_none() {
             return Err(ApiError::bad_request(
-                "This app's server has no automatic address to offer: it needs the reverse proxy and a public IPv4 address. Add a domain of your own with `merkeb domain add app.example.com`.",
+                "This app's server has no automatic address to offer: it needs the reverse proxy and an address the internet can reach. Add a domain of your own with `merkeb domain add app.example.com`.",
             ));
         }
         state.notify_agents();
         return Ok(HttpResponse::Created().json(domain_state(&state, app_id, &user).await?));
     }
     let domain = normalize_domain(wanted)?;
+    if domains::count(&state.db, app_id).await? >= MAX_DOMAINS {
+        return Err(ApiError::bad_request(format!(
+            "An app can have {MAX_DOMAINS} domains, and this one has that many. Remove one first."
+        )));
+    }
+    // Whoever runs the server may attach any name. Anybody else has to
+    // show the name is theirs, which only its owner can do: by pointing
+    // it at the server first.
+    if !user.is_admin {
+        let address = match apps::agent_of(&state.db, app_id, user.id).await? {
+            Some(agent_id) => agents::reach(&state.db, agent_id).await?.1,
+            None => None,
+        };
+        let Some(address) = address else {
+            return Err(ApiError::bad_request(
+                "The address of this app's server is not known, so it cannot be checked that the domain leads to it. Ask an administrator to add the domain.",
+            ));
+        };
+        if !crate::address::points_at(&domain, &address).await {
+            return Err(ApiError::bad_request(format!(
+                "{domain} does not lead to this app's server yet. Create its DNS record first (an A or AAAA record with {address}), wait until it is known, and add the domain again. That is how the server can tell the domain is yours."
+            )));
+        }
+    }
 
     if !domains::add(&state.db, app_id, &domain).await? {
         return Err(if domains::belongs_to(&state.db, app_id, &domain).await? {

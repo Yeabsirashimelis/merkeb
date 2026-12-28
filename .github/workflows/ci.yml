@@ -29,6 +29,40 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # merkeb as a person uses it, on a real machine: the installer, a project
+  # of several services with a database, backups, a rollback, the audit
+  # trail and the uninstaller, with the programs built the way they are
+  # released.
+  system:
+    name: System (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The two kinds of processor servers have.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build what is released
+        run: cargo build --release --locked -p merkeb -p merkebd -p merkeb-agent
+      - name: Let this machine be reached over SSH
+        run: |
+          sudo apt-get install -y openssh-server >/dev/null
+          sudo systemctl start ssh
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/system-test
+          cat ~/.ssh/system-test.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
+      - name: Set up, deploy, back up, roll back, uninstall
+        env:
+          MERKEB_SYSTEM_TEST: "yes"
+        run: |
+          TARGET="$USER@127.0.0.1" IDENTITY="$HOME/.ssh/system-test" BIN=target/release \
+            MERKEB="$PWD/target/release/merkeb" bash scripts/system-test.sh
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -44,7 +78,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The scripts that install merkeb on people's machines and servers.
       - name: Shell scripts
-        run: shellcheck -S warning install.sh scripts/server-install.sh
+        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh
       - name: PowerShell script
         shell: pwsh
         run: |

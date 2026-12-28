@@ -451,4 +451,32 @@ fn deploy_lifecycle_through_the_cli() {
         http_get(app_port, "/").is_none().then_some(())
     });
     assert!(!platform.ok(&root, &["apps"]).contains("web"));
+
+    // ── Who did what ────────────────────────────────────────────────────────
+    let trail = platform.ok(&root, &["audit", "-n", "200"]);
+    for line in [
+        "added the server 'box'",
+        "created the app 'web'",
+        "deployed the app 'web'",
+        "rolled the app 'web' back",
+        "deleted the app 'web'",
+        // What was refused is kept too, with who tried.
+        "added the server  [refused: not allowed]",
+        "added the domain 'not a domain' to the app 'web'  [refused (400)]",
+    ] {
+        assert!(trail.contains(line), "missing {line:?} in:\n{trail}");
+    }
+    let bob = trail
+        .lines()
+        .find(|line| line.contains("added the server  [refused"))
+        .unwrap();
+    assert!(bob.contains(" bob "), "{bob}");
+    // Reading is not recorded, and neither is what agents send.
+    assert!(
+        !trail.contains("GET /") && !trail.contains("/agent/"),
+        "{trail}"
+    );
+    // Not for everybody to read.
+    let out = platform.merkeb_as("bob", &root, &["audit"]);
+    assert!(!out.status.success());
 }

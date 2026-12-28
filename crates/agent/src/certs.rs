@@ -223,6 +223,8 @@ mod tests {
             config: ReleaseConfig::default(),
             domains: vec![domain.to_string()],
             mounts: Vec::new(),
+            released: false,
+            backup_first: None,
         }
     }
 

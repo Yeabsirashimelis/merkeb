@@ -376,9 +376,10 @@ pub async fn backups(name: Option<String>) -> Result<()> {
             backup.reason,
             size(backup.size),
             if backup.offsite { "offsite" } else { "-" },
-            match &backup.message {
-                Some(message) => format!("{}: {message}", backup.status.to_lowercase()),
-                None => backup.status.to_lowercase(),
+            match (&backup.message, &backup.note) {
+                (Some(message), _) => format!("{}: {message}", backup.status.to_lowercase()),
+                (None, Some(note)) => format!("{} ({note})", backup.status.to_lowercase()),
+                (None, None) => backup.status.to_lowercase(),
             }
         );
     }

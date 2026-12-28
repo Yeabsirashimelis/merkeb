@@ -365,20 +365,26 @@ pub async fn backups(name: Option<String>) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<10} {:<18} {:<16} {:<10} STATUS",
-        "BACKUP", "MADE (UTC)", "WHY", "SIZE"
+        "{:<10} {:<18} {:<16} {:<10} {:<8} STATUS",
+        "BACKUP", "MADE (UTC)", "WHY", "SIZE", "COPY"
     );
     for backup in &backups {
         println!(
-            "{:<10} {:<18} {:<16} {:<10} {}",
+            "{:<10} {:<18} {:<16} {:<10} {:<8} {}",
             short(backup.id),
             backup.created_at.format("%Y-%m-%d %H:%M"),
             backup.reason,
             size(backup.size),
+            if backup.offsite { "offsite" } else { "-" },
             match &backup.message {
                 Some(message) => format!("{}: {message}", backup.status.to_lowercase()),
                 None => backup.status.to_lowercase(),
             }
+        );
+    }
+    if !backups.iter().any(|backup| backup.offsite) {
+        output::hint(
+            "These are kept on the server the database is on. An administrator can have them copied elsewhere with `merkeb offsite set`.",
         );
     }
     Ok(())

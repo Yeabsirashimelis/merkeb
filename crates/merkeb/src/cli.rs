@@ -92,6 +92,67 @@ pub struct SetupArgs {
     /// Administrator password. Prompted for when omitted.
     #[arg(short, long, env = "MERKEB_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
+    /// Bring back a server that was lost: put the snapshot in this file
+    /// (from `merkeb server backup`) on the new machine
+    #[arg(long, value_name = "FILE", conflicts_with = "restore_offsite")]
+    pub restore: Option<PathBuf>,
+    /// Bring back a server that was lost from the newest copy in the
+    /// storage its backups were copied to. Takes --endpoint, --bucket and
+    /// --access-key, as `merkeb offsite set` did
+    #[arg(long, requires_all = ["endpoint", "bucket", "access_key"])]
+    pub restore_offsite: bool,
+    /// With --restore-offsite: address of the storage service
+    #[arg(long, requires = "restore_offsite")]
+    pub endpoint: Option<String>,
+    /// With --restore-offsite: the bucket
+    #[arg(long, requires = "restore_offsite")]
+    pub bucket: Option<String>,
+    /// With --restore-offsite: the storage's region
+    #[arg(long, requires = "restore_offsite")]
+    pub region: Option<String>,
+    /// With --restore-offsite: what the copies' names begin with
+    #[arg(long, requires = "restore_offsite")]
+    pub prefix: Option<String>,
+    /// With --restore-offsite: the access key's id. Its secret is read
+    /// from MERKEB_OFFSITE_SECRET_KEY or asked for
+    #[arg(long, requires = "restore_offsite")]
+    pub access_key: Option<String>,
+}
+
+/// A bucket at a storage service that speaks the S3 protocol.
+#[derive(Debug, Args)]
+pub struct OffsiteArgs {
+    /// Address of the storage service, such as
+    /// https://s3.eu-central-1.amazonaws.com or
+    /// https://<account>.r2.cloudflarestorage.com
+    #[arg(long)]
+    pub endpoint: String,
+    /// The bucket copies go into. It has to exist already
+    #[arg(long)]
+    pub bucket: String,
+    /// The storage's region, when it has regions
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Put in front of every copy's name, to share a bucket
+    #[arg(long)]
+    pub prefix: Option<String>,
+    /// The access key's id. Its secret is read from
+    /// MERKEB_OFFSITE_SECRET_KEY or asked for, so that it stays out of
+    /// the shell's history
+    #[arg(long)]
+    pub access_key: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OffsiteAction {
+    /// Copy every backup to a bucket outside the server from now on
+    Set(OffsiteArgs),
+    /// Show where copies go and how far along they are
+    Status,
+    /// Show the key that opens copies of the server's own data
+    Key,
+    /// Stop copying. What is in the bucket stays there
+    Remove,
 }
 
 #[derive(Debug, Subcommand)]
@@ -204,6 +265,11 @@ pub enum Commands {
     Server {
         #[command(subcommand)]
         action: ServerAction,
+    },
+    /// Keep copies of backups outside the server (administrators only)
+    Offsite {
+        #[command(subcommand)]
+        action: OffsiteAction,
     },
     /// Manage user accounts (administrators only)
     User {
@@ -372,6 +438,15 @@ pub enum ServerAction {
         ssh: SshArgs,
         /// The account
         username: String,
+    },
+    /// Download the control server's own data, with the newest backup of
+    /// every database, as one sealed file (administrators only)
+    Backup {
+        /// Where to save it. Defaults to merkeb-<date>.mkb here
+        file: Option<PathBuf>,
+        /// Leave the databases' backups out
+        #[arg(long)]
+        no_databases: bool,
     },
     /// Remove a server
     Remove {

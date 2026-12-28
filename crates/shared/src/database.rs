@@ -165,6 +165,9 @@ pub struct BackupInfo {
     pub message: Option<String>,
     pub size: i64,
     pub created_at: DateTime<Utc>,
+    /// Whether a copy of it is kept outside the server.
+    #[serde(default)]
+    pub offsite: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

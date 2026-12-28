@@ -385,6 +385,7 @@ pub async fn upload_backup(
     match save_body(payload, &state.backup_path(stored.id, id), limit).await {
         Ok(size) => {
             databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
+            state.wake_offsite();
         }
         Err(e) => {
             databases::delete_backup(&state.db, id).await?;
@@ -434,7 +435,10 @@ pub async fn download_backup(
     if backup.status != database::READY {
         return Err(ApiError::conflict("That backup is not finished"));
     }
-    send_file(&state.backup_path(stored.id, id)).await
+    let file = crate::offsite::local_backup(&state, stored.id, id)
+        .await
+        .map_err(ApiError::conflict)?;
+    send_file(&file).await
 }
 
 /// `DELETE /databases/{name}/backups/{id}`
@@ -649,7 +653,10 @@ pub async fn agent_upload_backup(
         return Err(ApiError::conflict("That backup is already finished"));
     }
     let size = save_body(payload, &state.backup_path(database_id, id), None).await?;
-    if !databases::finish_backup(&state.db, id, database::READY, size as i64, None).await? {
+    let finished =
+        databases::finish_backup(&state.db, id, database::READY, size as i64, None).await?;
+    state.wake_offsite();
+    if !finished {
         // Deleted while it was being sent: nothing must be left behind.
         if databases::backup_state_for_agent(&state.db, agent.id, id)
             .await?
@@ -686,7 +693,10 @@ pub async fn agent_download_backup(
     let database_id = databases::backup_for_agent(&state.db, agent.id, id)
         .await?
         .ok_or_else(|| ApiError::not_found("Backup not found"))?;
-    send_file(&state.backup_path(database_id, id)).await
+    let file = crate::offsite::local_backup(&state, database_id, id)
+        .await
+        .map_err(ApiError::conflict)?;
+    send_file(&file).await
 }
 
 /// `DELETE /databases/{name}/restores` — cancel the restore that is waiting.

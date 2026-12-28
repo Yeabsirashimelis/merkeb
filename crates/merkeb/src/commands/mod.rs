@@ -7,6 +7,7 @@ pub mod env_cmd;
 pub mod init;
 pub mod install_cmd;
 pub mod logs;
+pub mod offsite_cmd;
 pub mod secret_cmd;
 pub mod server_cmd;
 pub mod token_cmd;

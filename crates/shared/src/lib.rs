@@ -557,3 +557,42 @@ pub struct LogEntry {
 pub struct ErrorBody {
     pub error: String,
 }
+
+/// Where copies of backups go: a bucket at a storage service that speaks
+/// the S3 protocol.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct OffsiteSettings {
+    pub endpoint: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct OffsiteStatus {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub bucket: Option<String>,
+    pub prefix: Option<String>,
+    pub access_key: Option<String>,
+    /// Finished backups that have a copy outside the server.
+    pub copied: i64,
+    /// Finished backups that have none yet.
+    pub waiting: i64,
+    /// Why the last copy of a backup failed.
+    pub error: Option<String>,
+    /// When the server's own data was last copied.
+    pub snapshot_at: Option<DateTime<Utc>>,
+    pub snapshot_error: Option<String>,
+}
+
+/// The key that opens snapshots of a server.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct RecoveryKey {
+    pub recovery_key: String,
+}

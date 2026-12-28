@@ -14,12 +14,12 @@ mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
-    Commands, DbAction, DomainAction, EnvAction, SecretAction, ServerAction, TokenAction,
-    UserAction, parse_cli,
+    Commands, DbAction, DomainAction, EnvAction, OffsiteAction, SecretAction, ServerAction,
+    TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, secret_cmd,
-    server_cmd, token_cmd, upgrade_cmd, user_cmd,
+    app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, offsite_cmd,
+    secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -133,7 +133,16 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             ServerAction::ResetPassword { ssh, username } => {
                 install_cmd::reset_password(ssh, username).await
             }
+            ServerAction::Backup { file, no_databases } => {
+                offsite_cmd::download(file, no_databases).await
+            }
             ServerAction::Remove { name, force } => server_cmd::remove(name, force).await,
+        },
+        Commands::Offsite { action } => match action {
+            OffsiteAction::Set(args) => offsite_cmd::set(args).await,
+            OffsiteAction::Status => offsite_cmd::status().await,
+            OffsiteAction::Key => offsite_cmd::key().await,
+            OffsiteAction::Remove => offsite_cmd::remove().await,
         },
         Commands::User { action } => match action {
             UserAction::Add {

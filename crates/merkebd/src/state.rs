@@ -24,6 +24,8 @@ pub struct AppState {
     /// Bumped whenever anything an agent should act on changes. Agents wait on
     /// it so they learn about deploys, stops and restarts immediately.
     revision: watch::Sender<u64>,
+    /// Bumped when there is something new to copy off the server.
+    pub offsite_wake: watch::Sender<u64>,
 }
 
 impl AppState {
@@ -49,12 +51,18 @@ impl AppState {
             setup_token: config_setup_token,
             changes: tokio::sync::Mutex::new(()),
             revision,
+            offsite_wake: watch::channel(0).0,
         }
     }
 
     /// Tell waiting agents that the desired state changed.
     pub fn notify_agents(&self) {
         self.revision.send_modify(|r| *r += 1);
+    }
+
+    /// Have what is new copied off the server now, not at the next look.
+    pub fn wake_offsite(&self) {
+        self.offsite_wake.send_modify(|n| *n += 1);
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {

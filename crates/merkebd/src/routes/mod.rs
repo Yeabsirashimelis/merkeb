@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod agent_api;
 pub mod apps;
 pub mod databases;
+pub mod offsite;
 pub mod servers;
 pub mod settings;
 
@@ -51,6 +52,11 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::delete().to(accounts::revoke_access),
         )
         // Servers
+        .route("/offsite", web::get().to(offsite::status))
+        .route("/offsite", web::put().to(offsite::set))
+        .route("/offsite", web::delete().to(offsite::remove))
+        .route("/offsite/key", web::get().to(offsite::key))
+        .route("/snapshot", web::get().to(offsite::download))
         .route("/servers", web::get().to(servers::list_servers))
         .route("/servers", web::post().to(servers::create_server))
         .route("/servers/{name}", web::delete().to(servers::remove_server))

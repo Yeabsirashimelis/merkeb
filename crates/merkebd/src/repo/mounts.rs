@@ -4,20 +4,22 @@ use shared::Mount;
 use sqlx::{Error, Row};
 use uuid::Uuid;
 
-/// Replace the mounts of `host` with `mounts`: pairs of path and mounted app.
-pub async fn replace(db: &Db, host: Uuid, mounts: &[(String, Uuid)]) -> Result<(), Error> {
+/// Replace the mounts of `host` with `mounts`: the path, the mounted app,
+/// and whether requests are forwarded without the path.
+pub async fn replace(db: &Db, host: Uuid, mounts: &[(String, Uuid, bool)]) -> Result<(), Error> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM mounts WHERE host_app_id = $1")
         .bind(host)
         .execute(&mut *tx)
         .await?;
-    for (path, app_id) in mounts {
+    for (path, app_id, strip) in mounts {
         sqlx::query(
-            "INSERT INTO mounts (host_app_id, path, app_id, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO mounts (host_app_id, path, app_id, strip, created_at) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(host)
         .bind(path)
         .bind(app_id)
+        .bind(strip)
         .bind(Utc::now())
         .execute(&mut *tx)
         .await?;
@@ -29,7 +31,7 @@ pub async fn replace(db: &Db, host: Uuid, mounts: &[(String, Uuid)]) -> Result<(
 /// same server, with the port each one listens on.
 pub async fn for_host(db: &Db, host: Uuid) -> Result<Vec<Mount>, Error> {
     let rows = sqlx::query(
-        "SELECT m.path, a.name, r.port
+        "SELECT m.path, a.name, r.port, m.strip
          FROM mounts m
          JOIN apps h ON h.id = m.host_app_id
          JOIN apps a ON a.id = m.app_id AND a.agent_id = h.agent_id
@@ -46,6 +48,7 @@ pub async fn for_host(db: &Db, host: Uuid) -> Result<Vec<Mount>, Error> {
                 path: row.try_get("path")?,
                 app: row.try_get("name")?,
                 port: row.try_get("port")?,
+                strip: row.try_get("strip")?,
             })
         })
         .collect()

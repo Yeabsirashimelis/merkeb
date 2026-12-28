@@ -454,11 +454,15 @@ pub struct AppSpec {
 /// of the app that lists it.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Mount {
-    /// Path prefix such as `/api`. Requests keep it when forwarded.
+    /// Path prefix such as `/api`. Requests keep it when forwarded,
+    /// unless `strip` is set.
     pub path: String,
     /// Name of the mounted app.
     pub app: String,
     pub port: i64,
+    /// Forward `/api/users` as `/users`.
+    #[serde(default)]
+    pub strip: bool,
 }
 
 /// One entry of [`MountsRequest`].
@@ -467,6 +471,9 @@ pub struct MountTarget {
     pub path: String,
     /// Id of the app to serve under the path.
     pub app: Uuid,
+    /// Forward requests without the path: `/api/users` as `/users`.
+    #[serde(default)]
+    pub strip: bool,
 }
 
 /// The complete list of mounts an app should have.

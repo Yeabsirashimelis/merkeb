@@ -260,7 +260,7 @@ pub async fn set_mounts(
     owned_app(&state, host, &user).await?;
     let host_agent = apps::agent_of(&state.db, host, user.id).await?;
 
-    let mut wanted: Vec<(String, Uuid)> = Vec::new();
+    let mut wanted: Vec<(String, Uuid, bool)> = Vec::new();
     for target in &body.mounts {
         let mount_path = normalize_mount_path(&target.path)?;
         if target.app == host {
@@ -273,12 +273,12 @@ pub async fn set_mounts(
                 app.name
             )));
         }
-        if wanted.iter().any(|(path, _)| *path == mount_path) {
+        if wanted.iter().any(|(path, _, _)| *path == mount_path) {
             return Err(ApiError::bad_request(format!(
                 "{mount_path} is listed twice"
             )));
         }
-        wanted.push((mount_path, target.app));
+        wanted.push((mount_path, target.app, target.strip));
     }
 
     mounts::replace(&state.db, host, &wanted).await?;

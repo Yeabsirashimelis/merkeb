@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod detect;
 mod dotenv;
+mod keystore;
 mod output;
 mod pack;
 mod project;

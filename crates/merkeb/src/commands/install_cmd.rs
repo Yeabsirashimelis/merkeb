@@ -90,6 +90,19 @@ fn prompt(question: &str) -> Result<String> {
     Ok(answer)
 }
 
+/// The address an agent uses when it runs on the control server's own
+/// machine: the same port, on the loopback address. `None` when `host` is
+/// another machine.
+fn local_control_url(control: &str, host: &str) -> Option<String> {
+    let url = reqwest::Url::parse(control).ok()?;
+    let control_host = url.host_str()?.trim_matches(|c| c == '[' || c == ']');
+    if !control_host.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://127.0.0.1:{port}", url.scheme()))
+}
+
 fn is_local(url: &str) -> bool {
     ["//localhost", "//127.0.0.1", "//[::1]"]
         .iter()
@@ -297,10 +310,25 @@ pub async fn add_server(
 ) -> Result<()> {
     let creds = auth::require_login()?;
     let client = ApiClient::with_credentials(&creds)?;
-    let server_url = server_url.unwrap_or_else(|| client.server().to_string());
     let remote = remote_of(&args);
+    let given = server_url.is_some();
+    // On the machine the control server runs on, the agent talks to it
+    // locally, as `merkeb setup` arranges it.
+    let beside_control = local_control_url(client.server(), &remote.address());
+    let server_url = server_url
+        .or_else(|| beside_control.clone())
+        .unwrap_or_else(|| client.server().to_string());
 
-    if is_local(&server_url) && !is_local(&format!("//{}", remote.host())) {
+    if is_local(&server_url)
+        && beside_control.is_none()
+        && !is_local(&format!("//{}", remote.host()))
+    {
+        if given {
+            bail!(
+                "{server_url} is an address only the control server's own machine can reach, and {} is another machine. Pass the address it should use with --server-url.",
+                remote.target
+            );
+        }
         bail!(
             "You are logged in to {server_url}, which another machine cannot reach. Pass the address servers should use with --server-url."
         );
@@ -403,4 +431,29 @@ echo "-----MERKEB-DONE-----"
         "Log in with `merkeb login -u {username}`, then choose your own with `merkeb password`."
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_beside_the_control_server_talks_to_it_locally() {
+        assert_eq!(
+            local_control_url("https://203.0.113.10:8443", "203.0.113.10").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://[2001:db8::1]:8443", "2001:db8::1").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://Example.com:8443", "example.com").as_deref(),
+            Some("https://127.0.0.1:8443")
+        );
+        assert_eq!(
+            local_control_url("https://203.0.113.10:8443", "203.0.113.11"),
+            None
+        );
+    }
 }

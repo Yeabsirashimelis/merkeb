@@ -65,8 +65,10 @@ pub async fn delete(db: &Db, id: Uuid) -> Result<u64, Error> {
 }
 
 /// Replace the API key of an existing server.
+/// Issue a key to replace a server's key. The one in use keeps working
+/// until the new one is first presented.
 pub async fn set_key(db: &Db, id: Uuid, api_key_hash: &str) -> Result<(), Error> {
-    sqlx::query("UPDATE agents SET api_key_hash = $2 WHERE id = $1")
+    sqlx::query("UPDATE agents SET pending_key_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(api_key_hash)
         .execute(db)

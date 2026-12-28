@@ -159,6 +159,56 @@ pub struct UserInfo {
     pub username: String,
     pub is_admin: bool,
     pub created_at: DateTime<Utc>,
+    /// The servers the user may deploy to. An administrator may use all.
+    #[serde(default)]
+    pub servers: Vec<String>,
+}
+
+/// Header carrying the setup token when the first account is created.
+pub const SETUP_TOKEN_HEADER: &str = "X-Merkeb-Setup-Token";
+/// What an access token starts with, to tell it from a login token.
+pub const ACCESS_TOKEN_PREFIX: &str = "merkeb_token_";
+
+/// A new account an administrator adds.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NewUser {
+    pub username: String,
+    pub password: String,
+    /// Servers the account may deploy to.
+    #[serde(default)]
+    pub servers: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordChange {
+    pub current: String,
+    pub new: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NewPassword {
+    pub password: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct CreateToken {
+    pub name: String,
+}
+
+/// An access token as it is listed: without the token itself.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct TokenInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// A new access token. This is the only time the token is shown.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NewToken {
+    pub name: String,
+    pub token: String,
 }
 
 // ── Servers (a machine running the agent) ───────────────────────────────────

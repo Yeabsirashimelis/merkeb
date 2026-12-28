@@ -1,7 +1,7 @@
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{agents, apps, logs, releases};
-use crate::routes::servers::validate_name;
+use crate::repo::{apps, logs, releases};
+use crate::routes::servers::{self, validate_name};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use futures::StreamExt;
@@ -43,27 +43,8 @@ pub async fn create_app(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(server_name) => agents::find_by_name(&state.db, server_name)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("Server '{server_name}' not found")))?,
-        None => {
-            let mut servers = agents::list(&state.db).await?;
-            match servers.len() {
-                0 => {
-                    return Err(ApiError::bad_request(
-                        "No servers yet. Add one with `merkeb server add`.",
-                    ));
-                }
-                1 => servers.remove(0),
-                _ => {
-                    let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
-                    return Err(ApiError::bad_request(format!(
-                        "Several servers exist ({}). Choose one with --server.",
-                        names.join(", ")
-                    )));
-                }
-            }
-        }
+        Some(server_name) => servers::named(&state, &user, server_name).await?,
+        None => servers::only(&state, &user).await?,
     };
 
     let id = apps::create(&state.db, user.id, &name, server.id).await?;

@@ -6,8 +6,9 @@
 
 use crate::auth::{AgentAuth, AuthUser};
 use crate::error::{ApiError, ApiResult};
+use crate::repo::apps;
 use crate::repo::databases::{self, Stored};
-use crate::repo::{agents, apps};
+use crate::routes::servers;
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use chrono::Duration;
@@ -144,29 +145,9 @@ pub async fn create(
             })?
             .ok_or_else(|| ApiError::bad_request("The app is not on any server"))?,
         (None, Some(server)) if !server.is_empty() => {
-            agents::find_by_name(&state.db, server)
-                .await?
-                .ok_or_else(|| ApiError::not_found(format!("Server '{server}' not found")))?
-                .id
+            servers::named(&state, &user, server).await?.id
         }
-        _ => {
-            let servers = agents::list(&state.db).await?;
-            match servers.as_slice() {
-                [] => {
-                    return Err(ApiError::bad_request(
-                        "No servers yet. Add one with `merkeb server add`.",
-                    ));
-                }
-                [only] => only.id,
-                several => {
-                    let names: Vec<_> = several.iter().map(|s| s.name.as_str()).collect();
-                    return Err(ApiError::bad_request(format!(
-                        "Several servers exist ({}). Choose one with --server.",
-                        names.join(", ")
-                    )));
-                }
-            }
-        }
+        _ => servers::only(&state, &user).await?.id,
     };
 
     let sealed = state.vault.seal(&new_password());

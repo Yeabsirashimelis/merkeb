@@ -1,10 +1,10 @@
 use crate::auth::{AdminUser, AuthUser, generate_agent_key, hash_agent_key};
 use crate::error::{ApiError, ApiResult};
-use crate::repo::agents;
+use crate::repo::{agents, users};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use serde::Deserialize;
-use shared::{CreateServer, ServerKey};
+use shared::{CreateServer, ServerInfo, ServerKey};
 
 /// Names are used in commands and file paths, so keep them simple.
 pub fn validate_name(kind: &str, name: &str) -> ApiResult<String> {
@@ -47,7 +47,8 @@ pub async fn create_server(
     Ok(HttpResponse::Created().json(ServerKey { id, name, api_key }))
 }
 
-/// `POST /servers/{name}/key` — issue a new key, invalidating the old one.
+/// `POST /servers/{name}/key` — issue a new key. The old one stops working
+/// when the new one is first used.
 pub async fn rotate_key(
     state: web::Data<AppState>,
     _admin: AdminUser,
@@ -68,9 +69,56 @@ pub async fn rotate_key(
     }))
 }
 
+/// The servers a user may deploy to: all of them for an administrator,
+/// those they were given for anybody else.
+pub async fn usable(state: &AppState, user: &AuthUser) -> ApiResult<Vec<ServerInfo>> {
+    let mut servers = agents::list(&state.db).await?;
+    if !user.is_admin {
+        let given = users::servers_of(&state.db, user.id).await?;
+        servers.retain(|server| given.contains(&server.name));
+    }
+    Ok(servers)
+}
+
+/// The server of that name, if the user may deploy to it.
+pub async fn named(state: &AppState, user: &AuthUser, name: &str) -> ApiResult<ServerInfo> {
+    let server = agents::find_by_name(&state.db, name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Server '{name}' not found")))?;
+    if !user.is_admin && !users::may_use(&state.db, server.id, user.id).await? {
+        return Err(ApiError::forbidden(format!(
+            "You have no access to server '{name}'. An administrator can give it with `merkeb server grant {name} {}`.",
+            user.username
+        )));
+    }
+    Ok(server)
+}
+
+/// The server to use when none was named: the only one there is.
+pub async fn only(state: &AppState, user: &AuthUser) -> ApiResult<ServerInfo> {
+    let mut servers = usable(state, user).await?;
+    match servers.len() {
+        0 if user.is_admin => Err(ApiError::bad_request(
+            "No servers yet. Add one with `merkeb server add`.",
+        )),
+        0 => Err(ApiError::forbidden(format!(
+            "You have access to no server yet. An administrator can give it with `merkeb server grant <server> {}`.",
+            user.username
+        ))),
+        1 => Ok(servers.remove(0)),
+        _ => {
+            let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+            Err(ApiError::bad_request(format!(
+                "Several servers exist ({}). Choose one with --server.",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
 /// `GET /servers`
-pub async fn list_servers(state: web::Data<AppState>, _user: AuthUser) -> ApiResult<HttpResponse> {
-    Ok(HttpResponse::Ok().json(agents::list(&state.db).await?))
+pub async fn list_servers(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
+    Ok(HttpResponse::Ok().json(usable(&state, &user).await?))
 }
 
 #[derive(Deserialize)]

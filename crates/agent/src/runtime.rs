@@ -9,9 +9,11 @@ use crate::logs::LogSink;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use shared::runtime::{self, Runtime};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -60,12 +62,49 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// How long an answer is used before a version that moves (`node`,
+/// `go@latest`) is looked up again.
+const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// An environment and when it was put together.
+type Prepared = (BTreeMap<String, String>, Instant);
+
 pub struct Runtimes {
     root: PathBuf,
     logs: LogSink,
-    /// Environment of each runtime list already prepared since the agent
-    /// started. Holding the lock also keeps two installs from overlapping.
-    ready: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// Environment of each runtime list prepared lately. Held only to
+    /// look or to note: an install under way keeps nobody else waiting
+    /// who does not need that same runtime.
+    ready: Mutex<HashMap<String, Prepared>>,
+    /// One at a time per runtime, and for fetching the installer.
+    gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// Whether a version names one release exactly, as `22.11.0` does and
+/// `22`, `lts` or `latest` do not.
+fn is_exact(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() >= 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The folders of installed runtimes that an environment leads into.
+pub fn installs_in(env: &BTreeMap<String, String>, root: &Path) -> HashSet<PathBuf> {
+    let installs = root.join("data").join("installs");
+    let mut found = HashSet::new();
+    for value in env.values() {
+        for part in value.split(':') {
+            if let Ok(inside) = Path::new(part).strip_prefix(&installs) {
+                let mut names = inside.components();
+                if let (Some(tool), Some(version)) = (names.next(), names.next()) {
+                    found.insert(installs.join(tool).join(version));
+                }
+            }
+        }
+    }
+    found
 }
 
 impl Runtimes {
@@ -74,7 +113,21 @@ impl Runtimes {
             root: data_dir.join("runtimes"),
             logs,
             ready: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    async fn gate(&self, name: &str) -> Arc<Mutex<()>> {
+        self.gates
+            .lock()
+            .await
+            .entry(name.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Make sure the runtimes in `spec` are installed and return the
@@ -96,8 +149,9 @@ impl Runtimes {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let mut ready = self.ready.lock().await;
-        if let Some(env) = ready.get(&key) {
+        if let Some((env, at)) = self.ready.lock().await.get(&key)
+            && at.elapsed() < REFRESH
+        {
             return Ok(env.clone());
         }
 
@@ -109,12 +163,21 @@ impl Runtimes {
                     "Runtimes cannot be installed automatically on this system; using the {key} found on the server."
                 ),
             );
-            ready.insert(key, BTreeMap::new());
+            self.ready
+                .lock()
+                .await
+                .insert(key, (BTreeMap::new(), Instant::now()));
             return Ok(BTreeMap::new());
         };
 
-        let mise = self.ensure_mise(build, checksum).await?;
+        let mise = {
+            let gate = self.gate("mise").await;
+            let _fetching = gate.lock().await;
+            self.ensure_mise(build, checksum).await?
+        };
         for runtime in &runtimes {
+            let gate = self.gate(&runtime.to_string()).await;
+            let _installing = gate.lock().await;
             self.install(&mise, app_id, runtime).await?;
         }
 
@@ -131,8 +194,64 @@ impl Runtimes {
         let env: BTreeMap<String, String> = serde_json::from_slice(&output.stdout)
             .context("mise returned an environment that could not be read")?;
 
-        ready.insert(key, env.clone());
+        self.ready
+            .lock()
+            .await
+            .insert(key, (env.clone(), Instant::now()));
         Ok(env)
+    }
+
+    /// Remove the installed runtimes that lead nowhere in `in_use`, the
+    /// folders that releases on this server were built with or run with.
+    pub async fn prune(&self, in_use: &HashSet<PathBuf>) {
+        let mise = self.mise_path();
+        if !mise.exists() {
+            return;
+        }
+        // Nothing is being installed while this looks and removes.
+        let gates: Vec<Arc<Mutex<()>>> = self.gates.lock().await.values().cloned().collect();
+        let mut held = Vec::new();
+        for gate in &gates {
+            held.push(gate.lock().await);
+        }
+        let Ok(output) = self.mise(&mise, &["ls", "--installed", "--json"]).await else {
+            return;
+        };
+        let Ok(installed) = serde_json::from_slice::<
+            BTreeMap<String, Vec<BTreeMap<String, serde_json::Value>>>,
+        >(&output.stdout) else {
+            return;
+        };
+        let mut removed = false;
+        for (tool, versions) in installed {
+            for entry in versions {
+                let (Some(version), Some(path)) = (
+                    entry.get("version").and_then(|v| v.as_str()),
+                    entry.get("install_path").and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                if in_use.contains(Path::new(path)) {
+                    continue;
+                }
+                let name = format!("{tool}@{version}");
+                match self.mise(&mise, &["uninstall", &name]).await {
+                    Ok(done) if done.status.success() => {
+                        println!("Removed {tool} {version}: no release uses it any more");
+                        removed = true;
+                    }
+                    Ok(done) => eprintln!(
+                        "Could not remove the unused {tool} {version}: {}",
+                        last_lines(&done.stderr)
+                    ),
+                    Err(e) => eprintln!("Could not remove the unused {tool} {version}: {e:#}"),
+                }
+            }
+        }
+        if removed {
+            // What was remembered may lead into what is gone.
+            self.ready.lock().await.clear();
+        }
     }
 
     fn mise_path(&self) -> PathBuf {
@@ -203,10 +322,60 @@ impl Runtimes {
             .with_context(|| format!("could not run {}", mise.display()))
     }
 
+    async fn has(&self, mise: &Path, name: &str) -> Result<bool> {
+        Ok(self.mise(mise, &["where", name]).await?.status.success())
+    }
+
+    /// The newest release of a runtime whose version moves, when it can
+    /// be found out and is not installed yet.
+    async fn newer(&self, mise: &Path, runtime: &Runtime) -> Option<String> {
+        let wanted = if runtime.version == "latest" {
+            runtime.tool.clone()
+        } else {
+            runtime.to_string()
+        };
+        let output = self.mise(mise, &["latest", &wanted]).await.ok()?;
+        let newest = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || !is_exact(&newest) {
+            return None;
+        }
+        let name = format!("{}@{newest}", runtime.tool);
+        match self.has(mise, &name).await {
+            Ok(false) => Some(newest),
+            _ => None,
+        }
+    }
+
     async fn install(&self, mise: &Path, app_id: Uuid, runtime: &Runtime) -> Result<()> {
         let name = runtime.to_string();
-        // Already there: start without touching the network.
-        if self.mise(mise, &["where", &name]).await?.status.success() {
+        if self.has(mise, &name).await? {
+            // An exact version that is there: start without touching the
+            // network. One that moves (`node@24`) is brought up to date,
+            // or else the server would run the release of the day it was
+            // first installed for ever, security fixes not included.
+            if is_exact(&runtime.version) {
+                return Ok(());
+            }
+            let Some(newest) = self.newer(mise, runtime).await else {
+                return Ok(());
+            };
+            self.logs.system(
+                app_id,
+                format!("Updating {} {} to {newest}", runtime.tool, runtime.version),
+            );
+            let exact = format!("{}@{newest}", runtime.tool);
+            let output = self.mise(mise, &["install", &exact]).await?;
+            if !output.status.success() || !self.has(mise, &exact).await? {
+                // The one that is installed still works.
+                self.logs.system(
+                    app_id,
+                    format!(
+                        "Could not update {} to {newest}, so the installed one is used: {}",
+                        runtime.tool,
+                        last_lines(&output.stderr)
+                    ),
+                );
+            }
             return Ok(());
         }
 
@@ -216,7 +385,7 @@ impl Runtimes {
         );
         let output = self.mise(mise, &["install", &name]).await?;
         // mise can report a failed download and still exit with success.
-        if !output.status.success() || !self.mise(mise, &["where", &name]).await?.status.success() {
+        if !output.status.success() || !self.has(mise, &name).await? {
             bail!(
                 "could not install {} {}: {}",
                 runtime.tool,
@@ -260,6 +429,47 @@ mod tests {
         for (_, _, _, sum) in MISE_BUILDS {
             assert_eq!(sum.len(), 64);
         }
+    }
+
+    #[test]
+    fn exact_versions_are_told_from_ones_that_move() {
+        for exact in ["22.11.0", "3.12.16", "1.23.4"] {
+            assert!(is_exact(exact), "{exact}");
+        }
+        for moving in ["22", "3.12", "latest", "stable", "lts", "22.x.1", ""] {
+            assert!(!is_exact(moving), "{moving}");
+        }
+    }
+
+    #[test]
+    fn the_runtimes_an_environment_uses_are_found() {
+        let root = Path::new("/var/lib/merkeb/agent/runtimes");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            "/var/lib/merkeb/agent/runtimes/data/installs/node/24.24.0/bin:/var/lib/merkeb/agent/runtimes/data/installs/python/3.12.16/bin:/usr/bin".to_string(),
+        );
+        env.insert(
+            "GOROOT".to_string(),
+            "/var/lib/merkeb/agent/runtimes/data/installs/go/1.23.4".to_string(),
+        );
+        env.insert(
+            "HOME".to_string(),
+            "/var/lib/merkeb/agent/apps/x".to_string(),
+        );
+        let mut found: Vec<String> = installs_in(&env, root)
+            .into_iter()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "/var/lib/merkeb/agent/runtimes/data/installs/go/1.23.4",
+                "/var/lib/merkeb/agent/runtimes/data/installs/node/24.24.0",
+                "/var/lib/merkeb/agent/runtimes/data/installs/python/3.12.16",
+            ]
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ use clap::Parser;
 use shared::{AgentReport, AppSpec};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -34,6 +34,10 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(20);
 /// Time given to apps to stop when the agent shuts down. Only apps that are
 /// children of the agent are stopped; apps in units of their own stay up.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// How often installed runtimes that nothing uses are looked for.
+const RUNTIME_PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// The first look after a start: late enough for the apps to be up.
+const RUNTIME_PRUNE_FIRST: Duration = Duration::from_secs(15 * 60);
 
 struct Supervised {
     target: watch::Sender<Target>,
@@ -209,6 +213,7 @@ async fn run(config: AgentConfig) -> Result<()> {
     let mut leaving: HashMap<Uuid, JoinHandle<()>> = HashMap::new();
     let mut specs: Vec<AppSpec> = Vec::new();
     let mut certificates = certs::Certificates::default();
+    let mut runtimes_pruned = Instant::now() + RUNTIME_PRUNE_FIRST - RUNTIME_PRUNE_EVERY;
     let mut moved = routes.watch();
     let mut revision: Option<u64> = None;
     let mut connected = false;
@@ -263,6 +268,11 @@ async fn run(config: AgentConfig) -> Result<()> {
             certificates.look(&specs, &logs).await;
         }
         routes.mark_applied(version);
+        if runtimes_pruned.elapsed() >= RUNTIME_PRUNE_EVERY {
+            runtimes_pruned = Instant::now();
+            let ctx = ctx.clone();
+            tokio::spawn(async move { ctx.releases.prune_runtimes().await });
+        }
     }
 
     println!("Shutting down");

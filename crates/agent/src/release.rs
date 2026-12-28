@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 /// Written into a release directory once it is unpacked and built.
 const READY_MARKER: &str = ".merkeb-ready";
+/// Lists the installed runtimes a release needs, one folder a line, so
+/// that the ones no release needs can be told and removed.
+const RUNTIMES_MARKER: &str = ".merkeb-runtimes";
 /// Holds the fingerprint of what the installed dependencies were made from.
 const DEPS_MARKER: &str = ".merkeb-deps";
 /// The file-server configuration written into a static site's release.
@@ -284,7 +287,7 @@ impl Releases {
             .context("Failed to unpack the release")?;
         tokio::fs::remove_file(&archive).await.ok();
         // These names mean something to the agent: an upload cannot set them.
-        for marker in [READY_MARKER, DEPS_MARKER, STATIC_CONFIG] {
+        for marker in [READY_MARKER, DEPS_MARKER, STATIC_CONFIG, RUNTIMES_MARKER] {
             tokio::fs::remove_file(dir.join(marker)).await.ok();
         }
         self.logs.system(
@@ -349,6 +352,8 @@ impl Releases {
             self.run_step(spec, "Running", "release command", release, dir, user)
                 .await?;
         }
+        let env = self.env(spec, spec.config.port).await?;
+        self.note_runtimes(dir, &env).await;
         tokio::fs::write(dir.join(READY_MARKER), spec.release_version.to_string()).await?;
         Ok(())
     }
@@ -469,6 +474,10 @@ impl Releases {
                 .context("Failed to hand the release to the app's user")?;
         }
         let env = self.env(spec, port).await?;
+        // A release from before runtimes were noted.
+        if !dir.join(RUNTIMES_MARKER).exists() {
+            self.note_runtimes(dir, &env).await;
+        }
         let command = self.start_command(spec, dir).await?;
         let run_dir = self.run_dir(spec.app_id);
         let job = Job {
@@ -521,6 +530,50 @@ impl Releases {
         let _ = tokio::task::spawn_blocking(move || prune(&app_dir, &keep, &units)).await;
     }
 
+    /// Write down which installed runtimes the release in `dir` needs:
+    /// the ones its environment leads to, and the ones a Python
+    /// environment inside it was made from.
+    async fn note_runtimes(&self, dir: &Path, env: &BTreeMap<String, String>) {
+        let root = self.runtimes.root().to_path_buf();
+        let mut used = crate::runtime::installs_in(env, &root);
+        let release = dir.to_path_buf();
+        let from_environments = tokio::task::spawn_blocking(move || {
+            let mut homes = BTreeMap::new();
+            for config in python_environments(&release) {
+                if let Ok(text) = fs::read_to_string(&config) {
+                    for line in text.lines() {
+                        if let Some((name, value)) = line.split_once('=')
+                            && name.trim() == "home"
+                        {
+                            homes.insert(format!("home{}", homes.len()), value.trim().to_string());
+                        }
+                    }
+                }
+            }
+            crate::runtime::installs_in(&homes, &root)
+        })
+        .await
+        .unwrap_or_default();
+        used.extend(from_environments);
+        let mut lines: Vec<String> = used.iter().map(|path| path.display().to_string()).collect();
+        lines.sort();
+        let _ = tokio::fs::write(dir.join(RUNTIMES_MARKER), lines.join("\n")).await;
+    }
+
+    /// Remove the installed runtimes that no release on this server
+    /// needs. Nothing is removed while a release is being built, or while
+    /// there is a release whose needs are not written down.
+    pub async fn prune_runtimes(&self) {
+        let apps = self.root.join("apps");
+        let in_use = tokio::task::spawn_blocking(move || runtimes_in_use(&apps))
+            .await
+            .ok()
+            .flatten();
+        if let Some(in_use) = in_use {
+            self.runtimes.prune(&in_use).await;
+        }
+    }
+
     /// Remove everything stored for an app that no longer exists here.
     pub async fn remove_app(&self, app_id: Uuid) {
         self.launcher.stop_others(app_id, &[]).await;
@@ -529,6 +582,62 @@ impl Releases {
             sandbox::remove_user(app_id).await;
         }
     }
+}
+
+/// The `pyvenv.cfg` of every Python environment near the top of a release.
+fn python_environments(release: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut look_in = vec![(release.to_path_buf(), 0)];
+    while let Some((dir, depth)) = look_in.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if entry.file_name() == "pyvenv.cfg" {
+                found.push(path);
+            } else if depth < 2
+                && entry.file_name() != "node_modules"
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                look_in.push((path, depth + 1));
+            }
+        }
+    }
+    found
+}
+
+/// The runtime folders the releases under `apps` need, or `None` when
+/// that cannot be told for all of them.
+fn runtimes_in_use(apps: &Path) -> Option<std::collections::HashSet<PathBuf>> {
+    let mut in_use = std::collections::HashSet::new();
+    let Ok(entries) = fs::read_dir(apps) else {
+        return Some(in_use);
+    };
+    for app in entries.filter_map(|entry| entry.ok()) {
+        let Ok(releases) = fs::read_dir(app.path().join("releases")) else {
+            continue;
+        };
+        for release in releases.filter_map(|entry| entry.ok()) {
+            let dir = release.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            // Being built: what it installs is in no list yet.
+            if !dir.join(READY_MARKER).exists() {
+                return None;
+            }
+            let noted = fs::read_to_string(dir.join(RUNTIMES_MARKER)).ok()?;
+            in_use.extend(
+                noted
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    Some(in_use)
 }
 
 /// A fingerprint of everything that decides what `install` produces.
@@ -1108,5 +1217,55 @@ mod tests {
         spec.config.install = Some("npm install".to_string());
         assert_ne!(fingerprint(&spec, &dir), changed_lock);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_runtimes_releases_need_are_gathered() {
+        let apps = std::env::temp_dir().join(format!("merkeb-inuse-{}", Uuid::new_v4()));
+        let release = |app: &str, name: &str| {
+            let dir = apps.join(app).join("releases").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let one = release("a", "one");
+        fs::write(one.join(READY_MARKER), "1").unwrap();
+        fs::write(one.join(RUNTIMES_MARKER), "/r/installs/node/24.1.0\n").unwrap();
+        let two = release("b", "two");
+        fs::write(two.join(READY_MARKER), "1").unwrap();
+        fs::write(
+            two.join(RUNTIMES_MARKER),
+            "/r/installs/node/24.1.0\n/r/installs/python/3.12.16\n",
+        )
+        .unwrap();
+        let mut found: Vec<PathBuf> = runtimes_in_use(&apps).unwrap().into_iter().collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                PathBuf::from("/r/installs/node/24.1.0"),
+                PathBuf::from("/r/installs/python/3.12.16")
+            ]
+        );
+
+        // A release from before this was written down: nothing can be told.
+        let old = release("b", "old");
+        fs::write(old.join(READY_MARKER), "1").unwrap();
+        assert!(runtimes_in_use(&apps).is_none());
+        fs::write(old.join(RUNTIMES_MARKER), "").unwrap();
+        assert!(runtimes_in_use(&apps).is_some());
+        // One being built: what it installs is not listed yet.
+        release("a", "building");
+        assert!(runtimes_in_use(&apps).is_none());
+
+        // A Python environment says which Python it was made from.
+        let env_dir = two.join(".venv");
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::write(
+            env_dir.join("pyvenv.cfg"),
+            "home = /r/installs/python/3.12.16/bin\n",
+        )
+        .unwrap();
+        assert_eq!(python_environments(&two), [env_dir.join("pyvenv.cfg")]);
+        fs::remove_dir_all(apps).ok();
     }
 }

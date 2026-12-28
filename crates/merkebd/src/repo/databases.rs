@@ -508,6 +508,22 @@ pub async fn finish_restore(
     Ok(result.rows_affected() > 0)
 }
 
+/// The database a restore belongs to and the backup that holds what the
+/// database had before it.
+pub async fn restore_safety(db: &Db, restore_id: Uuid) -> Result<Option<(Uuid, Uuid)>, Error> {
+    let row = sqlx::query("SELECT database_id, safety_backup_id FROM restores WHERE id = $1")
+        .bind(restore_id)
+        .fetch_optional(db)
+        .await?;
+    row.map(|row| {
+        Ok((
+            row.try_get("database_id")?,
+            row.try_get("safety_backup_id")?,
+        ))
+    })
+    .transpose()
+}
+
 /// Whether a restore of the database is waiting or under way.
 pub async fn restore_pending(db: &Db, database_id: Uuid) -> Result<bool, Error> {
     let count: i64 =

@@ -662,6 +662,25 @@ fn looks_like_sql(start: &[u8]) -> bool {
     odd * 100 < start.len()
 }
 
+/// An error line of psql without the name of the file it was reading,
+/// which is a temporary one on the server: `psql:/path/x.dump:12: ERROR: …`
+/// becomes `line 12: ERROR: …`.
+fn without_path(line: &str) -> String {
+    let Some(rest) = line.strip_prefix("psql:") else {
+        return line.to_string();
+    };
+    let Some(at) = rest.find(": ") else {
+        return line.to_string();
+    };
+    let (location, message) = rest.split_at(at);
+    match location.rsplit_once(':') {
+        Some((_, number)) if number.chars().all(|c| c.is_ascii_digit()) && !number.is_empty() => {
+            format!("line {number}{message}")
+        }
+        _ => line.to_string(),
+    }
+}
+
 /// What loading a dump came to.
 struct Loaded {
     /// Statements that could not be applied.
@@ -732,7 +751,7 @@ async fn load(into: &str, role: &str, archive: &Path, sql_file: Option<&Path>) -
             if text.contains("ERROR:") || text.contains("error:") {
                 loaded.errors += 1;
                 if loaded.first.is_none() {
-                    loaded.first = Some(text.chars().take(300).collect());
+                    loaded.first = Some(without_path(text).chars().take(300).collect());
                 }
             }
             if text.contains("errors ignored on restore") {
@@ -1284,6 +1303,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Journal>("{}").unwrap(),
             Journal::default()
+        );
+    }
+
+    #[test]
+    fn errors_name_the_line_and_not_a_file_on_the_server() {
+        assert_eq!(
+            without_path("psql:/var/lib/merkeb/agent/databases/2daf.dump:12: ERROR:  syntax error"),
+            "line 12: ERROR:  syntax error"
+        );
+        assert_eq!(
+            without_path("pg_restore: error: could not execute query"),
+            "pg_restore: error: could not execute query"
         );
     }
 

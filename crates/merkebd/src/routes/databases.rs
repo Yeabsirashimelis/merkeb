@@ -713,6 +713,17 @@ pub async fn agent_restore_done(
     } else {
         database::FAILED
     };
-    databases::finish_restore(&state.db, id, status, body.message.as_deref()).await?;
+    let finished =
+        databases::finish_restore(&state.db, id, status, body.message.as_deref()).await?;
+    // A restore that failed changed nothing, so the copy of what was there
+    // before is a copy of what is still there. It would only take up room
+    // and look like something to go back to.
+    if finished
+        && !body.ok
+        && let Some((database_id, safety)) = databases::restore_safety(&state.db, id).await?
+    {
+        databases::delete_backup(&state.db, safety).await?;
+        let _ = tokio::fs::remove_file(state.backup_path(database_id, safety)).await;
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "ok": true })))
 }

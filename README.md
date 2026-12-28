@@ -695,8 +695,9 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 ## Limits to know about
 
 - The one-command installer supports Linux servers with systemd, on x86_64
-  and ARM64. It is tested on Ubuntu on both; it has code for Debian,
-  Fedora-like and Arch-like systems that is not tested on them yet.
+  and ARM64. Every change is tested from setup to uninstall on Ubuntu
+  (both processors), Debian, Fedora and Arch. It is not tested on a system
+  with SELinux enforcing.
 - On Windows and macOS the agent runs when started by hand, for
   development: apps run as the user who started it, without a user or unit
   of their own, without the proxy setup, and `persist` needs a Unix system.
@@ -721,7 +722,9 @@ cargo test --workspace     # the end-to-end test needs Node.js
 `scripts/system-test.sh` uses merkeb the way a person does against a real
 Linux machine over SSH, from `merkeb setup` to `merkeb server uninstall`.
 It installs and removes software there, so point it only at a machine made
-for it; CI runs it on x86_64 and ARM64.
+for it. `scripts/system-test-container.sh debian` (or `fedora`, `arch`)
+runs it against that distribution booted in a container. CI runs all of
+them.
 
 The binaries are `target/release/merkeb`, `merkebd` and `merkeb-agent`.
 

@@ -106,14 +106,15 @@ to use the features listed as done.
       Windows (x86_64)
 - [x] `merkeb upgrade`, `merkeb version`
 - [x] CI on Linux, Windows and macOS, with an end-to-end test, and a test
-      on real x86_64 and ARM64 machines from setup to uninstall
+      from setup to uninstall on Ubuntu (x86_64 and ARM64), Debian, Fedora
+      and Arch
 
 ## Planned
 
 - [ ] One-command server install on Windows (the agent already runs there
       when started by hand)
 - [ ] Databases other than PostgreSQL
-- [ ] Installer tested on Debian, Fedora and Arch
+- [ ] Installer tested with SELinux enforcing
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
 - [ ] Web dashboard

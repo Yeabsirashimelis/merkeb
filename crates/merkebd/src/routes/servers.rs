@@ -101,11 +101,17 @@ pub async fn remove_server(
     let databases = crate::repo::databases::count_for_agent(&state.db, server.id).await?;
     if databases > 0 && !query.force {
         return Err(ApiError::conflict(format!(
-            "Server '{name}' still has {databases} database(s). Delete them first with `merkeb db delete`, or remove the server with --force: merkeb then forgets them and their backups, and the data stays on the server."
+            "Server '{name}' still has {databases} database(s). Delete them first with `merkeb db delete`, or remove the server with --force: merkeb then forgets them and deletes their backups, and the data stays on the server."
         )));
     }
 
+    // The records of the server's databases go with it, and so do the
+    // backups stored here: nothing could reach them afterwards.
+    let stored = crate::repo::databases::ids_for_agent(&state.db, server.id).await?;
     agents::delete(&state.db, server.id).await?;
+    for database_id in stored {
+        let _ = tokio::fs::remove_dir_all(state.backup_dir(database_id)).await;
+    }
     state.notify_agents();
     Ok(HttpResponse::Ok().json(serde_json::json!({ "removed": name })))
 }

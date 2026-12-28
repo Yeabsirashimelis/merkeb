@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -278,26 +278,6 @@ async fn ship(client: ServerClient, mut rx: mpsc::Receiver<LogLine>, dropped: Ar
     }
 }
 
-/// Read everything a build tool wrote to a pipe, keeping only the end of it.
-/// Used where the output is wanted for an error message, not for the log.
-pub async fn tail<R: AsyncRead + Unpin>(mut reader: R, keep: usize) -> String {
-    let mut kept: VecDeque<u8> = VecDeque::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                kept.extend(&chunk[..read]);
-                while kept.len() > keep {
-                    kept.pop_front();
-                }
-            }
-        }
-    }
-    let bytes: Vec<u8> = kept.into_iter().collect();
-    String::from_utf8_lossy(&bytes).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,11 +327,5 @@ mod tests {
         assert_eq!(first.at.unwrap().timestamp(), 1_798_380_000);
         assert!(rx.recv().await.unwrap().message.starts_with("hi"));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn tail_keeps_the_end() {
-        let text = tail(&b"0123456789"[..], 4).await;
-        assert_eq!(text, "6789");
     }
 }

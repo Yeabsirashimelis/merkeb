@@ -155,6 +155,10 @@ pub struct RestoreJob {
     pub backup: Uuid,
     /// Where to upload the contents the database had before.
     pub safety_backup: Uuid,
+    /// When the restore was asked for. One that could not be started for
+    /// a long time is not run: the person who asked has moved on.
+    #[serde(default)]
+    pub requested_at: Option<DateTime<Utc>>,
 }
 
 /// The agent's news about a database.

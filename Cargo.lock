@@ -1636,6 +1636,7 @@ dependencies = [
  "tar",
  "tokio",
  "toml",
+ "toml_edit",
  "uuid",
 ]
 

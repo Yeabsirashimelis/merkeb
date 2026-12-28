@@ -452,9 +452,13 @@ pub enum ServerAction {
     Remove {
         /// Server name
         name: String,
-        /// Remove even if apps are still assigned to it
+        /// Remove even if apps are still assigned to it. Their records,
+        /// the records of its databases and their backups are deleted
         #[arg(long)]
         force: bool,
+        /// With --force: do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -466,7 +470,7 @@ pub enum UserAction {
         #[arg(short, long)]
         username: String,
         /// Password. Prompted for when omitted.
-        #[arg(short, long)]
+        #[arg(short, long, env = "MERKEB_NEW_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         /// A server the account may deploy to. Repeat for several
         #[arg(short, long)]
@@ -478,7 +482,7 @@ pub enum UserAction {
     Password {
         username: String,
         /// The new password. Prompted for when omitted.
-        #[arg(short, long)]
+        #[arg(short, long, env = "MERKEB_NEW_PASSWORD", hide_env_values = true)]
         password: Option<String>,
     },
     /// Remove an account. Its apps and databases become yours

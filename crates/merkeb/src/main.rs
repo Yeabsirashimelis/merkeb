@@ -23,7 +23,26 @@ use crate::commands::{
 };
 use reqwest::StatusCode;
 
+/// A password typed as an option stays in the shell's history and shows
+/// in the list of running programs.
+fn warn_about_typed_password() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let takes_one = matches!(
+        args.first().map(String::as_str),
+        Some("login" | "register" | "setup" | "user")
+    );
+    let typed = args.iter().any(|arg| {
+        arg == "--password" || arg.starts_with("--password=") || (takes_one && arg == "-p")
+    });
+    if typed {
+        output::warn(
+            "A password given as an option stays in your shell's history. Leave it out to be asked for it, or put it in the environment (MERKEB_PASSWORD; MERKEB_NEW_PASSWORD for `merkeb user`).",
+        );
+    }
+}
+
 async fn run(command: Commands) -> anyhow::Result<()> {
+    warn_about_typed_password();
     match command {
         Commands::Setup(args) => install_cmd::setup(args).await,
         Commands::Version => upgrade_cmd::version().await,
@@ -136,7 +155,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             ServerAction::Backup { file, no_databases } => {
                 offsite_cmd::download(file, no_databases).await
             }
-            ServerAction::Remove { name, force } => server_cmd::remove(name, force).await,
+            ServerAction::Remove { name, force, yes } => server_cmd::remove(name, force, yes).await,
         },
         Commands::Offsite { action } => match action {
             OffsiteAction::Set(args) => offsite_cmd::set(args).await,

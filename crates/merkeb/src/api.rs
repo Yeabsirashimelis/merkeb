@@ -14,6 +14,41 @@ use tokio::io::AsyncWriteExt;
 pub struct ApiFailure {
     pub status: StatusCode,
     pub message: String,
+    /// The version the server said it is. `None` from a server that does
+    /// not say, which is one from before 1.2.
+    pub server_version: Option<String>,
+}
+
+impl ApiFailure {
+    /// What to do when this failure may come from the CLI and the server
+    /// being different versions: one of them asked for, or answered with,
+    /// something the other does not know.
+    pub fn version_advice(&self) -> Option<String> {
+        if !matches!(
+            self.status,
+            StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::BAD_REQUEST
+                | StatusCode::UNPROCESSABLE_ENTITY
+                | StatusCode::UPGRADE_REQUIRED
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return None;
+        }
+        let mine = crate::releases::VERSION;
+        match self.server_version.as_deref() {
+            None => Some(format!(
+                "The server is an older version than this CLI ({mine}), which may be why. Upgrade it with `merkeb server upgrade <user@host>`."
+            )),
+            Some(theirs) if crate::releases::minor_is_newer(mine, theirs) => Some(format!(
+                "The server runs merkeb {theirs}, older than this CLI ({mine}), which may be why. Upgrade it with `merkeb server upgrade <user@host>`."
+            )),
+            Some(theirs) if crate::releases::minor_is_newer(theirs, mine) => Some(format!(
+                "The server runs merkeb {theirs}, newer than this CLI ({mine}), which may be why. Upgrade the CLI with `merkeb upgrade`."
+            )),
+            Some(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for ApiFailure {
@@ -85,7 +120,8 @@ impl ApiClient {
         let mut builder = self
             .http
             .request(method, format!("{}{}", self.base, path))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            .header(shared::VERSION_HEADER, crate::releases::VERSION);
         for (name, value) in &self.headers {
             builder = builder.header(*name, value);
         }
@@ -138,11 +174,21 @@ impl ApiClient {
         }
 
         let status = response.status();
+        let server_version = response
+            .headers()
+            .get(shared::VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let message = match response.json::<ErrorBody>().await {
             Ok(body) => body.error,
             Err(_) => format!("The server answered {status}"),
         };
-        Err(ApiFailure { status, message }.into())
+        Err(ApiFailure {
+            status,
+            message,
+            server_version,
+        }
+        .into())
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -275,4 +321,40 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(status: StatusCode, server_version: Option<&str>) -> ApiFailure {
+        ApiFailure {
+            status,
+            message: String::new(),
+            server_version: server_version.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_failure_between_two_versions_says_which_to_upgrade() {
+        let mine = crate::releases::VERSION;
+        // A server from before it said its version.
+        let advice = failure(StatusCode::NOT_FOUND, None).version_advice();
+        assert!(advice.unwrap().contains("merkeb server upgrade"));
+        let advice = failure(StatusCode::NOT_FOUND, Some("0.9.0")).version_advice();
+        assert!(advice.unwrap().contains("merkeb server upgrade"));
+        let advice = failure(StatusCode::BAD_REQUEST, Some("99.0.0")).version_advice();
+        assert!(advice.unwrap().contains("`merkeb upgrade`"));
+        // The same version, or a failure that has nothing to do with it.
+        assert!(
+            failure(StatusCode::NOT_FOUND, Some(mine))
+                .version_advice()
+                .is_none()
+        );
+        assert!(
+            failure(StatusCode::FORBIDDEN, Some("0.9.0"))
+                .version_advice()
+                .is_none()
+        );
+    }
 }

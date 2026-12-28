@@ -165,6 +165,10 @@ pub struct UserInfo {
 }
 
 /// Header carrying the setup token when the first account is created.
+/// Carries the version of whoever sends it: the CLI on its requests, the
+/// control server on its answers. Each side uses the other's to explain a
+/// failure that comes from the two being different versions.
+pub const VERSION_HEADER: &str = "X-Merkeb-Version";
 pub const SETUP_TOKEN_HEADER: &str = "X-Merkeb-Setup-Token";
 /// What an access token starts with, to tell it from a login token.
 pub const ACCESS_TOKEN_PREFIX: &str = "merkeb_token_";

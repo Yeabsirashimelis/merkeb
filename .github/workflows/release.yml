@@ -1,44 +1,52 @@
 name: Release
 
-# Pushing a tag like v1.0.0 builds every platform and publishes a GitHub
-# release that the install scripts, `merkeb upgrade` and `merkeb setup` download.
+# Pushing a tag like v1.0.0 tests the code, builds every platform and then
+# publishes a GitHub release that the install scripts, `merkeb upgrade` and
+# `merkeb setup` download. Nothing is published unless all of it worked, so
+# "the latest release" is never one with programs missing.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  create:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check that the tag matches the crate version
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for crate in merkeb merkebd agent; do
+          for crate in merkeb merkebd agent shared; do
             crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "crates/$crate/Cargo.toml" | head -n 1)"
             if [ "$crate_version" != "$version" ]; then
               echo "::error::crates/$crate is version $crate_version but the tag is $GITHUB_REF_NAME"
               exit 1
             fi
           done
-          echo "$version" > version.txt
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check that the tag is on master
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
-            version.txt install.sh install.ps1
+          git fetch --quiet origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::$GITHUB_REF_NAME is not a commit of master"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   build:
-    needs: create
+    needs: check
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - name: linux-x86_64
@@ -68,21 +76,77 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p merkeb -p merkebd -p merkeb-agent
-      - name: Package and upload
+      - name: Package
         shell: bash
+        run: |
+          asset="merkeb-${{ matrix.name }}.tar.gz"
+          mkdir -p dist
+          cd "target/${{ matrix.target }}/release"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            tar -czf "$GITHUB_WORKSPACE/dist/$asset" merkeb.exe merkebd.exe merkeb-agent.exe
+          else
+            tar -czf "$GITHUB_WORKSPACE/dist/$asset" merkeb merkebd merkeb-agent
+          fi
+      # The program that was built has to at least run, where it can.
+      - name: Run what was built
+        if: matrix.name != 'macos-x86_64'
+        shell: bash
+        run: |
+          mkdir -p try && tar -xzf "dist/merkeb-${{ matrix.name }}.tar.gz" -C try
+          version="${GITHUB_REF_NAME#v}"
+          for program in merkeb merkebd merkeb-agent; do
+            printed="$("try/$program" --version)"
+            echo "$printed"
+            case "$printed" in
+              *"$version"*) ;;
+              *) echo "::error::$program does not report version $version"; exit 1 ;;
+            esac
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums
+        run: |
+          cd dist
+          ls -l
+          for asset in merkeb-linux-x86_64 merkeb-linux-aarch64 merkeb-macos-x86_64 merkeb-macos-aarch64 merkeb-windows-x86_64; do
+            [ -s "$asset.tar.gz" ] || { echo "::error::$asset.tar.gz is missing"; exit 1; }
+            sha256sum "$asset.tar.gz" > "$asset.tar.gz.sha256"
+          done
+          cp ../install.sh ../install.ps1 .
+          echo "${GITHUB_REF_NAME#v}" > version.txt
+          sha256sum *.tar.gz install.sh install.ps1 > SHA256SUMS
+          cat SHA256SUMS
+      # A signed record, kept by GitHub, that these files were built by this
+      # workflow from this commit: `gh attestation verify <file> --repo <repo>`.
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
+            dist/install.ps1
+      # Made as a draft with everything in it, then published in one step:
+      # it is the latest release only once it is whole.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          asset="merkeb-${{ matrix.name }}.tar.gz"
-          cd "target/${{ matrix.target }}/release"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            tar -czf "$asset" merkeb.exe merkebd.exe merkeb-agent.exe
-          else
-            tar -czf "$asset" merkeb merkebd merkeb-agent
-          fi
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$asset" > "$asset.sha256"
-          else
-            shasum -a 256 "$asset" > "$asset.sha256"
-          fi
-          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

@@ -110,8 +110,25 @@ pub async fn upgrade(force: bool) -> Result<()> {
         return Ok(());
     }
 
+    // That version by name, not "the latest" a second time: a release
+    // published in between would otherwise give a program and a checksum
+    // of two different versions.
     output::info(&format!("Downloading merkeb {latest}…"));
-    let archive = download(&http, &releases::latest_url(&asset)).await?;
+    let archive = download(&http, &releases::release_url(&latest, &asset)).await?;
+    let published = download(
+        &http,
+        &releases::release_url(&latest, &format!("{asset}.sha256")),
+    )
+    .await
+    .context("Could not download the checksum of the release")?;
+    let expected = releases::checksum_in(&String::from_utf8_lossy(&published))
+        .context("The release's checksum file is not a checksum")?;
+    let actual = releases::sha256_hex(&archive);
+    if expected != actual {
+        bail!(
+            "The download does not match its published checksum (expected {expected}, got {actual}). Nothing was changed. Try again."
+        );
+    }
     let program = extract(&archive, &format!("merkeb{}", std::env::consts::EXE_SUFFIX))?;
 
     let current = std::env::current_exe().context("Could not find where merkeb is installed")?;

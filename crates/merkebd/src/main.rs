@@ -203,6 +203,10 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(state.clone())
             .app_data(web::JsonConfig::default().limit(8 * 1024 * 1024))
+            .wrap(
+                actix_web::middleware::DefaultHeaders::new()
+                    .add((shared::VERSION_HEADER, env!("CARGO_PKG_VERSION"))),
+            )
             .configure(routes::configure)
     })
     // Agents hold spec requests open; do not cut them off on shutdown for long.

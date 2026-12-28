@@ -1631,6 +1631,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "sha2",
  "shared",
  "tar",
  "tokio",

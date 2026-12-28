@@ -5,7 +5,10 @@
 # Settings (environment variables):
 #   MERKEB_INSTALL_DIR   where to put the program
 #                      (default: %LOCALAPPDATA%\Programs\merkeb)
+#   MERKEB_VERSION       install this version (e.g. 1.2.0) instead of the newest
 #   MERKEB_RELEASES_URL  download from a mirror of the GitHub releases
+#
+# The download is checked against the SHA-256 published with the release.
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -28,12 +31,23 @@ try {
     Write-Host "Downloading $asset"
     $archive = Join-Path $tmp $asset
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/latest/download/$asset" -OutFile $archive
+    $from = if ($env:MERKEB_VERSION) { "$base/download/v" + $env:MERKEB_VERSION.TrimStart("v") } else { "$base/latest/download" }
+    Invoke-WebRequest -UseBasicParsing -Uri "$from/$asset" -OutFile $archive
+    Invoke-WebRequest -UseBasicParsing -Uri "$from/$asset.sha256" -OutFile "$archive.sha256"
+
+    # A download that was cut short or changed on the way is not installed.
+    $expected = ((Get-Content "$archive.sha256" -TotalCount 1) -split "\s+")[0]
+    $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash
+    if (-not $expected -or ($expected -ine $actual)) {
+        throw "The download does not match its published checksum (expected $expected, got $actual). Nothing was installed."
+    }
 
     tar -xzf $archive -C $tmp
     if ($LASTEXITCODE -ne 0) { throw "Could not unpack $asset." }
     $program = Join-Path $tmp "merkeb.exe"
     if (-not (Test-Path $program)) { throw "The downloaded archive does not contain merkeb.exe." }
+    & $program --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "The downloaded merkeb.exe does not run on this machine. Nothing was installed." }
 
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $target = Join-Path $dir "merkeb.exe"

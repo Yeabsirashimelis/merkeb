@@ -56,8 +56,18 @@ try {
         $old = Join-Path $dir "merkeb.old"
         Remove-Item $old -Force -ErrorAction SilentlyContinue
         Move-Item $target $old -Force
+        try {
+            Move-Item $program $target -Force
+        }
+        catch {
+            # Never leave the computer without the program it had.
+            Move-Item $old $target -Force
+            throw
+        }
     }
-    Move-Item $program $target -Force
+    else {
+        Move-Item $program $target -Force
+    }
 }
 finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -65,13 +75,26 @@ finally {
 
 Write-Host "Installed $(& $target --version) to $target"
 
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not $userPath) { $userPath = "" }
-$onPath = $userPath.Split(";") | Where-Object { $_.TrimEnd("\") -ieq $dir.TrimEnd("\") }
+# The PATH as it is written, not as it reads once %NAMES% in it are filled
+# in: writing the filled-in text back would freeze those for good.
+$environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+$userPath = [string]$environment.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$onPath = $userPath.Split(";") | Where-Object {
+    [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\") -ieq $dir.TrimEnd("\")
+}
 if (-not $onPath) {
-    [Environment]::SetEnvironmentVariable("Path", ($userPath.TrimEnd(";") + ";" + $dir).TrimStart(";"), "User")
+    $newPath = ($userPath.TrimEnd(";") + ";" + $dir).TrimStart(";")
+    # Kept as the kind of value it was; a new one may hold %NAMES%.
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($environment.GetValueNames() -contains "Path") { $kind = $environment.GetValueKind("Path") }
+    $environment.SetValue("Path", $newPath, $kind)
+    # Writing any variable through this call tells running programs that
+    # the environment changed, which the registry alone does not.
+    [Environment]::SetEnvironmentVariable("MERKEB_PATH_CHANGED", "1", "User")
+    [Environment]::SetEnvironmentVariable("MERKEB_PATH_CHANGED", $null, "User")
     Write-Host ""
     Write-Host "Added $dir to your PATH. Open a new terminal to use the merkeb command."
 }
+$environment.Close()
 Write-Host ""
 Write-Host "Next: merkeb setup root@your-server   (installs merkeb on your server)"

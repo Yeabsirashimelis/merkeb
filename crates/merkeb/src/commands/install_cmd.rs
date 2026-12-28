@@ -40,7 +40,7 @@ fn connect(remote: &Remote) -> Result<RemoteInfo> {
 
 /// Settings that tell the install script where its binaries come from:
 /// uploaded from `--from`, or downloaded from the release of this version.
-fn binary_source(
+async fn binary_source(
     remote: &Remote,
     info: &RemoteInfo,
     args: &InstallArgs,
@@ -48,7 +48,11 @@ fn binary_source(
 ) -> Result<Vec<(&'static str, String)>> {
     let Some(dir) = &args.from else {
         let asset = releases::asset_name(&info.os, &info.arch)?;
-        return Ok(vec![("DOWNLOAD_URL", releases::versioned_url(&asset))]);
+        let url = releases::versioned_url(&asset);
+        // The server checks what it downloads against the checksum this
+        // computer read, so a download damaged on its way there is caught.
+        let checksum = release_checksum(&url).await?;
+        return Ok(vec![("DOWNLOAD_URL", url), ("DOWNLOAD_SHA256", checksum)]);
     };
 
     let upload_dir = format!("/tmp/merkeb-{}", uuid::Uuid::new_v4().simple());
@@ -66,6 +70,30 @@ fn binary_source(
         remote.put(&local, &format!("{upload_dir}/{name}"))?;
     }
     Ok(vec![("BIN_DIR", upload_dir)])
+}
+
+/// The published SHA-256 of a release archive.
+async fn release_checksum(url: &str) -> Result<String> {
+    let checksum_url = format!("{url}.sha256");
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .user_agent(format!("merkeb/{}", releases::VERSION))
+        .build()?;
+    let response = http.get(&checksum_url).send().await.map_err(|_| {
+        anyhow::anyhow!("Could not reach {checksum_url}. Check your internet connection.")
+    })?;
+    if response.status() == StatusCode::NOT_FOUND {
+        bail!(
+            "merkeb {} has no published release to install from ({checksum_url} does not exist). Use a released version of the CLI, or pass builds of your own with --from.",
+            releases::VERSION
+        );
+    }
+    if !response.status().is_success() {
+        bail!("{checksum_url} answered {}", response.status());
+    }
+    releases::checksum_in(&response.text().await?)
+        .with_context(|| format!("{checksum_url} is not a checksum"))
 }
 
 /// Put the settings in front of the install script and run it.
@@ -197,7 +225,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
 
     // 1. The control server.
     output::info("Installing the control server…");
-    let mut settings = binary_source(&remote, &info, &args.install, &["merkebd"])?;
+    let mut settings = binary_source(&remote, &info, &args.install, &["merkebd"]).await?;
     settings.push(("ROLE", "control".to_string()));
     settings.push(("PUBLIC_HOST", address.clone()));
     settings.push(("API_PORT", args.api_port.to_string()));
@@ -265,7 +293,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     // 3. The agent on the same machine, talking to merkebd locally.
     output::info("Installing the agent…");
     let key = server_key(&client, &args.name, true).await?;
-    let mut settings = binary_source(&remote, &info, &args.install, &["merkeb-agent"])?;
+    let mut settings = binary_source(&remote, &info, &args.install, &["merkeb-agent"]).await?;
     settings.push(("ROLE", "agent".to_string()));
     settings.push(("SERVER_URL", format!("https://127.0.0.1:{}", args.api_port)));
     settings.push(("API_KEY", key.api_key));
@@ -338,7 +366,7 @@ pub async fn add_server(
     let key = server_key(&client, &name, reinstall).await?;
 
     output::info("Installing the agent…");
-    let mut settings = binary_source(&remote, &info, &args, &["merkeb-agent"])?;
+    let mut settings = binary_source(&remote, &info, &args, &["merkeb-agent"]).await?;
     settings.push(("ROLE", "agent".to_string()));
     settings.push(("SERVER_URL", server_url));
     settings.push(("API_KEY", key.api_key));
@@ -383,7 +411,7 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
         names.join(" and "),
         releases::VERSION
     ));
-    let mut settings = binary_source(&remote, &info, &args, &names)?;
+    let mut settings = binary_source(&remote, &info, &args, &names).await?;
     settings.push(("ROLE", "upgrade".to_string()));
     settings.push(("WITH_SWAP", swap_setting(&args)));
     run_install(&remote, &info, &settings)?;

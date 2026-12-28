@@ -162,6 +162,12 @@ async fn main() {
         {
             output::hint("Run `merkeb login` to log in again.");
         }
+        if let Some(advice) = e
+            .downcast_ref::<ApiFailure>()
+            .and_then(ApiFailure::version_advice)
+        {
+            output::hint(&advice);
+        }
         std::process::exit(1);
     }
 }

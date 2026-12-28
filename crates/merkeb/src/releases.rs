@@ -39,6 +39,53 @@ pub fn versioned_url(asset: &str) -> String {
     format!("{}/download/v{VERSION}/{asset}", base())
 }
 
+/// A file of the release of one version.
+pub fn release_url(version: &str, file: &str) -> String {
+    format!(
+        "{}/download/v{}/{file}",
+        base(),
+        version.trim_start_matches('v')
+    )
+}
+
+/// The checksum a `.sha256` file gives: its first word, when that is one.
+pub fn checksum_in(text: &str) -> Option<String> {
+    let word = text.split_whitespace().next()?.to_ascii_lowercase();
+    (word.len() == 64 && word.chars().all(|c| c.is_ascii_hexdigit())).then_some(word)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn numbers(version: &str) -> Vec<u64> {
+    version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Whether `candidate` is a newer major or minor version than `current`.
+/// Patch versions of one minor version work with each other.
+pub fn minor_is_newer(candidate: &str, current: &str) -> bool {
+    let (mut a, mut b) = (numbers(candidate), numbers(current));
+    a.truncate(2);
+    b.truncate(2);
+    a > b
+}
+
 /// A file of the newest release.
 pub fn latest_url(file: &str) -> String {
     format!("{}/latest/download/{file}", base())
@@ -46,21 +93,7 @@ pub fn latest_url(file: &str) -> String {
 
 /// Whether version `candidate` is newer than `current` ("1.2.3", optional "v").
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    fn parts(version: &str) -> Vec<u64> {
-        version
-            .trim()
-            .trim_start_matches('v')
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect()
-    }
-    parts(candidate) > parts(current)
+    numbers(candidate) > numbers(current)
 }
 
 #[cfg(test)]
@@ -92,6 +125,29 @@ mod tests {
         assert!(asset_name("freebsd", "x86_64").is_err());
         assert!(asset_name("linux", "riscv64").is_err());
         assert!(asset_name("windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn checksums_are_read_from_what_sha256sum_writes() {
+        let sum = "4BA1a08cfa6c20c46edae20cbd8ab0614ba1a08cfa6c20c46edae20cbd8ab061";
+        assert_eq!(
+            checksum_in(&format!("{sum}  merkeb-linux-x86_64.tar.gz\n")).unwrap(),
+            sum.to_ascii_lowercase()
+        );
+        assert!(checksum_in("<html>not found</html>").is_none());
+        assert!(checksum_in("").is_none());
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn patch_versions_are_not_a_difference_that_matters() {
+        assert!(minor_is_newer("1.2.0", "1.1.9"));
+        assert!(minor_is_newer("2.0.0", "1.9.0"));
+        assert!(!minor_is_newer("1.2.5", "1.2.0"));
+        assert!(!minor_is_newer("1.1.0", "1.2.0"));
     }
 
     #[test]

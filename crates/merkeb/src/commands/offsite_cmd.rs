@@ -130,11 +130,12 @@ pub async fn download(to: Option<PathBuf>, no_databases: bool) -> Result<()> {
     output::info("The server is putting the snapshot together…");
     let query = if no_databases { "?no_backups=true" } else { "" };
     let bytes = client.download(&format!("/snapshot{query}"), &path).await?;
-    output::success(&format!(
-        "Saved {} ({:.1} MB)",
-        path.display(),
-        bytes as f64 / (1024.0 * 1024.0)
-    ));
+    let size = if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    };
+    output::success(&format!("Saved {} ({size})", path.display()));
     if no_databases {
         output::hint("The databases' contents are not in it.");
     } else {

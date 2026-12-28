@@ -86,6 +86,15 @@ fn refusal(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// The object a release archive is copied to.
+pub fn release_key(app_id: Uuid, release_id: Uuid) -> String {
+    format!(
+        "releases/{}/{}.tar.gz",
+        app_id.simple(),
+        release_id.simple()
+    )
+}
+
 /// The object a database backup is copied to.
 pub fn backup_key(database_id: Uuid, backup_id: Uuid) -> String {
     format!(
@@ -460,8 +469,10 @@ use crate::state::AppState;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// How often the server's own data is copied.
+/// How often the server's own data is copied when nothing changed.
 const SNAPSHOT_EVERY: chrono::Duration = chrono::Duration::hours(24);
+/// How soon after the last copy a change is worth another.
+const SNAPSHOT_SETTLE: chrono::Duration = chrono::Duration::minutes(2);
 /// How long to wait before trying a failed copy of it again.
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(3600);
 
@@ -499,6 +510,73 @@ pub async fn local_backup(
     Ok(path)
 }
 
+/// The archive of a release on this server, fetched from its copy first
+/// when it is no longer here.
+pub async fn local_release(
+    state: &AppState,
+    app_id: Uuid,
+    release_id: Uuid,
+) -> Result<PathBuf, String> {
+    let path = state.artifact_path(app_id, release_id);
+    if path.is_file() {
+        return Ok(path);
+    }
+    if let Some(store) = configured(state).await {
+        store
+            .get_file(&release_key(app_id, release_id), &path)
+            .await
+            .map_err(|e| {
+                format!("The release is not on this server, and fetching its copy failed: {e}")
+            })?;
+    }
+    Ok(path)
+}
+
+/// Keep a copy of the release each app runs, and of no other.
+async fn copy_releases(state: &AppState, store: &Store) -> Result<(), String> {
+    use sqlx::Row;
+    let pairs = |rows: Vec<sqlx::sqlite::SqliteRow>, a: &str, b: &str| {
+        rows.iter()
+            .filter_map(|row| Some((row.try_get(a).ok()?, row.try_get(b).ok()?)))
+            .collect::<Vec<(Uuid, Uuid)>>()
+    };
+    let wanted =
+        sqlx::query("SELECT id, current_release_id FROM apps WHERE current_release_id IS NOT NULL")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
+    let wanted = pairs(wanted, "id", "current_release_id");
+    let stored = sqlx::query("SELECT app_id, release_id FROM offsite_releases")
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    let stored = pairs(stored, "app_id", "release_id");
+
+    for (app, release) in wanted.iter().filter(|pair| !stored.contains(pair)) {
+        let path = state.artifact_path(*app, *release);
+        if !path.is_file() {
+            continue;
+        }
+        store.put_file(&release_key(*app, *release), &path).await?;
+        sqlx::query("INSERT OR IGNORE INTO offsite_releases (app_id, release_id) VALUES ($1, $2)")
+            .bind(app)
+            .bind(release)
+            .execute(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    for (app, release) in stored.iter().filter(|pair| !wanted.contains(pair)) {
+        store.delete(&release_key(*app, *release)).await?;
+        sqlx::query("DELETE FROM offsite_releases WHERE app_id = $1 AND release_id = $2")
+            .bind(app)
+            .bind(release)
+            .execute(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// One round of copying: removals first, then every backup that has no
 /// copy yet, then the server's own data when that is due.
 async fn round(state: &AppState, store: &Store, snapshot_tried: &mut Option<Instant>) {
@@ -526,6 +604,9 @@ async fn round(state: &AppState, store: &Store, snapshot_tried: &mut Option<Inst
             Ok(()) => {
                 // Deleted while it was on its way: the copy goes too.
                 let _ = databases::mark_copied(&state.db, id).await;
+                state
+                    .changed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 if matches!(databases::backup_exists(&state.db, id).await, Ok(false)) {
                     let _ = store.delete(&backup_key(database_id, id)).await;
                 }
@@ -543,16 +624,32 @@ async fn round(state: &AppState, store: &Store, snapshot_tried: &mut Option<Inst
         }
     }
 
+    if let Err(e) = copy_releases(state, store).await {
+        eprintln!("Copying the running releases off the server failed: {e}");
+    }
+
     let last = settings::text(&state.db, settings::SNAPSHOT_AT)
         .await
         .ok()
         .flatten()
         .and_then(|text| chrono::DateTime::parse_from_rfc3339(&text).ok());
-    let due = last.is_none_or(|at| chrono::Utc::now() - at.to_utc() >= SNAPSHOT_EVERY);
+    // The copy has to know of every backup and deploy since, or a server
+    // brought back from it would not: one follows soon after a change.
+    let changed = &state.changed;
+    let age = last.map(|at| chrono::Utc::now() - at.to_utc());
+    let due = age.is_none_or(|age| {
+        age >= SNAPSHOT_EVERY
+            || (age >= SNAPSHOT_SETTLE && changed.load(std::sync::atomic::Ordering::Relaxed))
+    });
     let waited = snapshot_tried.is_none_or(|at| at.elapsed() >= SNAPSHOT_RETRY);
     if due && waited {
         *snapshot_tried = Some(Instant::now());
-        match crate::snapshot::copy_offsite(state, store).await {
+        let was_changed = changed.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let copied = crate::snapshot::copy_offsite(state, store).await;
+        if copied.is_err() && was_changed {
+            changed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        match copied {
             Ok(()) => {
                 let now = chrono::Utc::now().to_rfc3339();
                 let _ = settings::set(&state.db, settings::SNAPSHOT_AT, now.as_bytes()).await;

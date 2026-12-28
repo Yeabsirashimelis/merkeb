@@ -731,6 +731,9 @@ pub async fn forget_copies(db: &Db) -> Result<(), Error> {
     sqlx::query("DELETE FROM offsite_removals")
         .execute(db)
         .await?;
+    sqlx::query("DELETE FROM offsite_releases")
+        .execute(db)
+        .await?;
     Ok(())
 }
 

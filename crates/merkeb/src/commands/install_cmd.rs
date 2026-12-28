@@ -325,13 +325,15 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     let online = wait_online(&client, &args.name).await?;
     report_online(online, &args.name, &remote);
     if !args.install.no_proxy {
-        check_web_ports(&remote).await;
+        // The address people will use, which is not always the one SSH
+        // was given.
+        check_web_ports(&address).await;
     }
     println!();
     output::success(&format!("You are logged in to {server_url}."));
     if restoring {
         output::hint(
-            "The apps are being started from the releases they ran, and the databases filled from their newest backups. `merkeb list` and `merkeb db list` show how far that is.",
+            "The apps are being started from the releases they ran, and the databases filled from their newest backups. `merkeb apps` and `merkeb db list` show how far that is.",
         );
         output::hint(
             "Apps with a domain of your own need its DNS record pointed at this server. Other servers of the old installation reach this one after `merkeb server add <name> user@host --reinstall`.",
@@ -418,11 +420,10 @@ fn email_setting(args: &InstallArgs, settings: &mut Vec<(&str, String)>) -> Resu
 
 /// Say so when the web ports of a server that serves app addresses
 /// cannot be reached: nothing on the server can tell.
-async fn check_web_ports(remote: &Remote) {
-    let host = remote.address();
-    let closed = crate::reach::closed_web_ports(&host).await;
+async fn check_web_ports(host: &str) {
+    let closed = crate::reach::closed_web_ports(host).await;
     if !closed.is_empty() {
-        output::warn(&crate::reach::firewall_advice(&host, &closed));
+        output::warn(&crate::reach::firewall_advice(host, &closed));
     }
 }
 
@@ -497,7 +498,7 @@ pub async fn add_server(
     let online = wait_online(&client, &name).await?;
     report_online(online, &name, &remote);
     if !args.no_proxy {
-        check_web_ports(&remote).await;
+        check_web_ports(&remote.address()).await;
     }
     if online {
         output::hint(&format!(
@@ -538,7 +539,7 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     let said = run_install(&remote, &info, &settings)?;
     output::success(&format!("{} is upgraded.", remote.target));
     if said.contains("serves app domains") {
-        check_web_ports(&remote).await;
+        check_web_ports(&remote.address()).await;
     }
     Ok(())
 }

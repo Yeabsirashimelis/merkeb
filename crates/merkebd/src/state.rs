@@ -26,6 +26,9 @@ pub struct AppState {
     revision: watch::Sender<u64>,
     /// Bumped when there is something new to copy off the server.
     pub offsite_wake: watch::Sender<u64>,
+    /// Set when the server's records changed since they were last copied
+    /// off the server.
+    pub changed: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -52,11 +55,15 @@ impl AppState {
             changes: tokio::sync::Mutex::new(()),
             revision,
             offsite_wake: watch::channel(0).0,
+            // Whatever changed just before the last stop was never copied.
+            changed: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
     /// Tell waiting agents that the desired state changed.
     pub fn notify_agents(&self) {
+        self.changed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.revision.send_modify(|r| *r += 1);
     }
 

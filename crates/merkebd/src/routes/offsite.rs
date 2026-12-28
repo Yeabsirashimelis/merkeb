@@ -109,7 +109,7 @@ pub async fn download(
     _admin: AdminUser,
     query: web::Query<SnapshotQuery>,
 ) -> ApiResult<HttpResponse> {
-    let path = snapshot::build(&state, !query.no_backups)
+    let path = snapshot::build(&state, !query.no_backups, true)
         .await
         .map_err(ApiError::conflict)?;
     let scratch = Scratch(path);

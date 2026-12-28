@@ -1,8 +1,10 @@
 //! A copy of everything this server knows, in one sealed file.
 //!
-//! It holds the database of accounts, apps and settings, the keys that
-//! seal secrets and sign logins, and the release each app is running;
-//! with `backups`, also the newest backup of every database. Put back
+//! It holds the database of accounts, apps and settings and the keys that
+//! seal secrets and sign logins; when asked, also the release each app is
+//! running and the newest backup of every database. (The copies sent to
+//! the storage outside the server leave those out: they are stored there
+//! on their own.) Put back
 //! on a new machine by `merkebd restore`, it is the same installation.
 //!
 //! The file is encrypted under the recovery key, because it contains
@@ -28,8 +30,10 @@ const MAGIC: &[u8] = b"MERKEB-SNAPSHOT-1\n";
 const CHUNK: usize = 1024 * 1024;
 /// The object that names the newest copy in the storage.
 pub const LATEST: &str = "merkeb/latest";
-/// Copies of the server's own data kept in the storage.
-const KEEP: usize = 7;
+/// The newest copies of the server's own data that are always kept.
+const KEEP_NEWEST: usize = 5;
+/// Beyond those, the last copy of each of this many days.
+const KEEP_DAYS: usize = 7;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Manifest {
@@ -249,7 +253,11 @@ pub fn scratch_dir(data_dir: &Path) -> PathBuf {
 
 /// Write a snapshot of this server to a new file and return its path.
 /// The caller removes the file when done with it.
-pub async fn build(state: &AppState, with_backups: bool) -> Result<PathBuf, String> {
+pub async fn build(
+    state: &AppState,
+    with_backups: bool,
+    with_releases: bool,
+) -> Result<PathBuf, String> {
     let data_dir = state.config.data_dir.clone();
     let scratch = scratch_dir(&data_dir);
     tokio::fs::create_dir_all(&scratch)
@@ -289,17 +297,20 @@ pub async fn build(state: &AppState, with_backups: bool) -> Result<PathBuf, Stri
     }
     // The release each app runs: without it a restored server could not
     // start the app again.
-    let current =
+    let current = if with_releases {
         sqlx::query("SELECT id, current_release_id FROM apps WHERE current_release_id IS NOT NULL")
             .fetch_all(&state.db)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
     for row in current {
         let app: Uuid = row.try_get("id").map_err(|e| e.to_string())?;
         let release: Uuid = row
             .try_get("current_release_id")
             .map_err(|e| e.to_string())?;
-        let path = state.artifact_path(app, release);
+        let path = crate::offsite::local_release(state, app, release).await?;
         if path.is_file() {
             files.push((format!("releases/{app}/{release}.tar.gz"), path));
         }
@@ -370,7 +381,7 @@ pub async fn build(state: &AppState, with_backups: bool) -> Result<PathBuf, Stri
 /// Copy this server's own data to the storage, and drop the oldest copy
 /// beyond those kept.
 pub async fn copy_offsite(state: &AppState, store: &Store) -> Result<(), String> {
-    let file = Scratch(build(state, false).await?);
+    let file = Scratch(build(state, false, false).await?);
     let key = format!(
         "merkeb/snapshot-{}.mkb",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -384,18 +395,52 @@ pub async fn copy_offsite(state: &AppState, store: &Store) -> Result<(), String>
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     kept.push(key);
-    while kept.len() > KEEP {
-        let old = kept.remove(0);
+    let (mut kept, dropped) = thin(kept);
+    for old in dropped {
         // One that cannot be removed now is tried again with the next.
         if store.delete(&old).await.is_err() {
             kept.insert(0, old);
-            break;
         }
     }
     let list = serde_json::to_vec(&kept).map_err(|e| e.to_string())?;
     settings::set(&state.db, settings::SNAPSHOTS, &list)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Which copies to keep and which to drop: the newest few, and before
+/// those the last one of each day, so that a mistake made today can still
+/// be undone from a copy of last week.
+fn thin(mut all: Vec<String>) -> (Vec<String>, Vec<String>) {
+    // The names carry their time, so sorting them sorts by age.
+    all.sort();
+    all.dedup();
+    let newest = all.len().saturating_sub(KEEP_NEWEST);
+    let day = |key: &str| {
+        key.rsplit('/')
+            .next()
+            .unwrap_or(key)
+            .chars()
+            .take(17)
+            .collect::<String>()
+    };
+    let mut days: Vec<String> = Vec::new();
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for (index, key) in all.iter().enumerate().rev() {
+        if index >= newest {
+            kept.push(key.clone());
+            continue;
+        }
+        let day = day(key);
+        if !days.contains(&day) && days.len() < KEEP_DAYS {
+            days.push(day);
+            kept.push(key.clone());
+        } else {
+            dropped.push(key.clone());
+        }
+    }
+    kept.reverse();
+    (kept, dropped)
 }
 
 /// What may be inside a snapshot, and nothing else is written.
@@ -597,6 +642,40 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_copies_and_one_a_day_are_kept() {
+        let name = |day: u32, time: &str| format!("merkeb/snapshot-202612{day:02}-{time}.mkb");
+        let mut all = Vec::new();
+        for day in 1..=12 {
+            all.push(name(day, "030000"));
+            all.push(name(day, "150000"));
+        }
+        // Today, a busy one.
+        for time in ["160000", "160200", "160400", "160600"] {
+            all.push(name(12, time));
+        }
+        let (kept, dropped) = thin(all.clone());
+        assert_eq!(kept.len() + dropped.len(), all.len());
+        // The five newest.
+        assert_eq!(&kept[kept.len() - 5..], &all[all.len() - 5..]);
+        // Before them, the last copy of each of seven days.
+        let earlier: Vec<&String> = kept[..kept.len() - 5].iter().collect();
+        assert_eq!(
+            earlier,
+            [
+                &name(6, "150000"),
+                &name(7, "150000"),
+                &name(8, "150000"),
+                &name(9, "150000"),
+                &name(10, "150000"),
+                &name(11, "150000"),
+                &name(12, "030000"),
+            ]
+        );
+        // Nothing is dropped while there are few.
+        assert!(thin(all[..5].to_vec()).1.is_empty());
+    }
+
+    #[test]
     fn a_key_is_read_as_people_paste_it() {
         let plain = "0123456789abcdef".repeat(4);
         let spaced = format!(" {}\n", plain.replace("89ab", "89ab - "));
@@ -703,7 +782,7 @@ mod tests {
             .await
             .unwrap();
 
-        let file = build(&state, true).await.unwrap();
+        let file = build(&state, true, true).await.unwrap();
         let key = parse_key(&recovery_key(&state).await.unwrap()).unwrap();
         // Nothing is left behind beside the snapshot itself.
         let left: Vec<_> = std::fs::read_dir(scratch_dir(&state.config.data_dir))

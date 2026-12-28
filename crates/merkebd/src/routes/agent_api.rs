@@ -149,7 +149,10 @@ pub async fn download_artifact(
         .await?
         .ok_or_else(|| ApiError::not_found("Release not found"))?;
 
-    let file = tokio::fs::File::open(state.artifact_path(app_id, release_id))
+    let archive = crate::offsite::local_release(&state, app_id, release_id)
+        .await
+        .map_err(ApiError::conflict)?;
+    let file = tokio::fs::File::open(archive)
         .await
         .map_err(|_| ApiError::not_found("Release archive is no longer stored"))?;
     let size = file.metadata().await?.len();

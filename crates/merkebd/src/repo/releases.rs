@@ -48,6 +48,21 @@ pub async fn mark_ready(db: &Db, release_id: Uuid, size: i64) -> Result<(), Erro
     Ok(())
 }
 
+/// The version of the release the app runs, when it is a later one than
+/// `release_id`.
+pub async fn newer_is_live(db: &Db, app_id: Uuid, release_id: Uuid) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT live.version FROM apps a
+         JOIN releases live ON live.id = a.current_release_id
+         JOIN releases mine ON mine.id = $2
+         WHERE a.id = $1 AND live.version > mine.version",
+    )
+    .bind(app_id)
+    .bind(release_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Whether `release_id` exists, belongs to `app_id` and has not been uploaded yet.
 pub async fn is_pending(db: &Db, app_id: Uuid, release_id: Uuid) -> Result<bool, Error> {
     let row: (i64,) =

@@ -319,7 +319,8 @@ pub async fn upload_artifact(
     }
 
     let final_path = state.artifact_path(app_id, release_id);
-    let temp_path = final_path.with_extension("part");
+    // A name of its own: two uploads of one release never share a file.
+    let temp_path = final_path.with_extension(format!("{}.part", Uuid::new_v4().simple()));
     tokio::fs::create_dir_all(state.app_artifact_dir(app_id)).await?;
 
     let limit = state.config.max_upload_bytes;
@@ -353,8 +354,14 @@ pub async fn upload_artifact(
     if failure.is_none() && size == 0 {
         failure = Some(ApiError::bad_request("Archive is empty"));
     }
+    // On the disk, not only handed to it: a release that is called
+    // uploaded must survive the power going out a second later.
     if failure.is_none()
-        && let Err(e) = file.flush().await
+        && let Err(e) = async {
+            file.flush().await?;
+            file.sync_all().await
+        }
+        .await
     {
         failure = Some(e.into());
     }
@@ -365,11 +372,25 @@ pub async fn upload_artifact(
         return Err(err);
     }
 
-    tokio::fs::rename(&temp_path, &final_path).await?;
+    if let Err(e) = tokio::fs::rename(&temp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(e.into());
+    }
     // Not while a rollback is choosing its release: the pruning below
     // must see which release is the current one.
     let _changing = state.changes.lock().await;
+    // Uploaded twice at once: the first to get here made it ready.
+    if !releases::is_pending(&state.db, app_id, release_id).await? {
+        return Err(ApiError::conflict("This release was already uploaded"));
+    }
     releases::mark_ready(&state.db, release_id, size as i64).await?;
+    // Two deploys of one app at once: the later release wins whichever
+    // upload finishes last, and the earlier one is kept to roll back to.
+    if let Some(newer) = releases::newer_is_live(&state.db, app_id, release_id).await? {
+        return Err(ApiError::conflict(format!(
+            "Release v{newer} of this app was deployed while this one was uploading, and it is the one that runs. This release was stored and not started; `merkeb rollback` can switch to it."
+        )));
+    }
     apps::activate_release(&state.db, app_id, release_id).await?;
 
     for removed in releases::prune(&state.db, app_id, state.config.keep_releases).await? {

@@ -78,6 +78,8 @@ pub const MANUAL: &str = "manual";
 pub const AUTOMATIC: &str = "automatic";
 pub const UPLOADED: &str = "uploaded";
 pub const BEFORE_RESTORE: &str = "before-restore";
+/// Made before the release command of a new release ran.
+pub const BEFORE_RELEASE: &str = "before-release";
 
 /// Longest database name. PostgreSQL allows 63 bytes.
 pub const MAX_NAME: usize = 48;
@@ -168,6 +170,9 @@ pub struct BackupInfo {
     /// Whether a copy of it is kept outside the server.
     #[serde(default)]
     pub offsite: bool,
+    /// What it was made for, such as the release it was made before.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -225,6 +230,14 @@ pub struct DatabaseReport {
     /// Port the database server listens on.
     #[serde(default)]
     pub port: Option<i64>,
+}
+
+/// How far a backup is, as the agent is told when it asks.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct BackupState {
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// How a backup or restore ended.

@@ -184,6 +184,25 @@ impl ServerClient {
             .await
     }
 
+    /// How far a backup is, or `None` when the server no longer has it.
+    pub async fn backup_state(
+        &self,
+        backup_id: Uuid,
+    ) -> Result<Option<shared::database::BackupState>> {
+        let response = self
+            .request(
+                self.http
+                    .get(format!("{}/agent/backups/{backup_id}/state", self.base)),
+            )
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(Self::check(response).await?.json().await?))
+    }
+
     pub async fn backup_failed(&self, backup_id: Uuid, message: String) -> Result<()> {
         let result = JobResult {
             ok: false,

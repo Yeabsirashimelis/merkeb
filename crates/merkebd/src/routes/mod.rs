@@ -154,6 +154,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             web::get().to(databases::agent_download_backup),
         )
         .route(
+            "/agent/backups/{id}/state",
+            web::get().to(databases::agent_backup_state),
+        )
+        .route(
             "/agent/backups/{id}/failed",
             web::post().to(databases::agent_backup_failed),
         )

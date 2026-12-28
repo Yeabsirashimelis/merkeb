@@ -287,6 +287,21 @@ pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result
     .bind(report.port)
     .execute(db)
     .await?;
+    // The release that answers has run: built again some day, it must
+    // not run its release command a second time.
+    if result.rows_affected() > 0
+        && report.status == shared::AppStatus::RUNNING
+        && let Some(version) = report.serving
+    {
+        sqlx::query(
+            "UPDATE releases SET released = 1
+             WHERE app_id = $1 AND version = $2 AND released = 0",
+        )
+        .bind(report.app_id)
+        .bind(version)
+        .execute(db)
+        .await?;
+    }
     Ok(result.rows_affected())
 }
 
@@ -296,7 +311,10 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
         "SELECT a.id, a.name, a.generation, a.desired,
                 r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
                 r.health_path, r.stop_timeout, r.runtime, r.release_command, r.static_dir,
-                r.settings
+                r.settings, r.released,
+                CASE WHEN r.released = 0 THEN
+                    (SELECT b.id FROM backups b WHERE b.id = r.backup_id)
+                END AS backup_first
          FROM apps a
          JOIN releases r ON r.id = a.current_release_id
          WHERE a.agent_id = $1 AND r.ready = 1
@@ -334,6 +352,8 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 config,
                 domains: Vec::new(),
                 mounts: Vec::new(),
+                released: row.try_get("released")?,
+                backup_first: row.try_get("backup_first")?,
             })
         })
         .collect::<Result<_, Error>>()?;
@@ -795,5 +815,68 @@ mod tests {
 
         db.close().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_release_that_ran_does_not_run_its_release_command_again() {
+        use crate::repo::databases;
+        use shared::database;
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "abebe", "shop", 3000).await;
+        let config = ReleaseConfig {
+            command: "node server.js".into(),
+            port: 3000,
+            release_command: Some("npx prisma migrate deploy".into()),
+            ..ReleaseConfig::default()
+        };
+        let (release_id, version) = releases::create(&db, app_id, &config).await.unwrap();
+        releases::mark_ready(&db, release_id, 10).await.unwrap();
+        // It has a release command to run: a copy of the database first.
+        assert_eq!(
+            releases::about_to_run(&db, release_id).await.unwrap(),
+            Some((version, "shop".to_string()))
+        );
+        let database_id = databases::create(&db, user_id, agent_id, "shopdb", b"sealed")
+            .await
+            .unwrap();
+        let backup = databases::add_backup(
+            &db,
+            database_id,
+            database::BEFORE_RELEASE,
+            database::PENDING,
+            0,
+        )
+        .await
+        .unwrap();
+        releases::set_backup(&db, release_id, backup).await.unwrap();
+        activate_release(&db, app_id, release_id).await.unwrap();
+
+        let spec = specs_for_agent(&db, agent_id).await.unwrap().remove(0);
+        assert!(!spec.released);
+        assert_eq!(spec.backup_first, Some(backup));
+        assert_eq!(
+            databases::backup_progress(&db, agent_id, backup)
+                .await
+                .unwrap(),
+            Some((database::PENDING.to_string(), None))
+        );
+
+        // The agent reports the release answering.
+        let report = AppReport {
+            app_id,
+            generation: spec.generation,
+            status: AppStatus::RUNNING,
+            pid: Some(1),
+            restarts: 0,
+            health: None,
+            message: None,
+            serving: Some(version),
+            port: Some(3000),
+        };
+        assert_eq!(apply_report(&db, agent_id, &report).await.unwrap(), 1);
+        let spec = specs_for_agent(&db, agent_id).await.unwrap().remove(0);
+        assert!(spec.released);
+        assert_eq!(spec.backup_first, None);
+        assert_eq!(releases::about_to_run(&db, release_id).await.unwrap(), None);
     }
 }

@@ -14,6 +14,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Written into a release directory once it is unpacked and built.
+/// How long a release waits for the copy of its database.
+const BACKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const READY_MARKER: &str = ".merkeb-ready";
 /// Lists the installed runtimes a release needs, one folder a line, so
 /// that the ones no release needs can be told and removed.
@@ -349,13 +351,80 @@ impl Releases {
             .as_deref()
             .filter(|command| !command.trim().is_empty())
         {
-            self.run_step(spec, "Running", "release command", release, dir, user)
-                .await?;
+            if spec.released {
+                // Built a second time, after a rollback to a release that
+                // was cleaned up or on a server that was brought back.
+                self.logs.system(
+                    spec.app_id,
+                    format!(
+                        "Not running the release command again: v{} ran it when it was first deployed",
+                        spec.release_version
+                    ),
+                );
+            } else {
+                if let Some(backup) = spec.backup_first {
+                    self.wait_for_backup(spec.app_id, backup).await;
+                }
+                self.run_step(spec, "Running", "release command", release, dir, user)
+                    .await?;
+            }
         }
         let env = self.env(spec, spec.config.port).await?;
         self.note_runtimes(dir, &env).await;
         tokio::fs::write(dir.join(READY_MARKER), spec.release_version.to_string()).await?;
         Ok(())
+    }
+
+    /// Wait until the copy of the database that is made before a release
+    /// command is stored, so that what the command does can be undone.
+    async fn wait_for_backup(&self, app_id: Uuid, backup: Uuid) {
+        use shared::database;
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.logs.system(
+            app_id,
+            "Copying the database before the release command changes it",
+        );
+        let started = std::time::Instant::now();
+        let mut unreachable = 0;
+        let outcome = loop {
+            match client.backup_state(backup).await {
+                Ok(Some(state)) if state.status == database::READY => break Ok(()),
+                Ok(Some(state)) if state.status == database::PENDING => unreachable = 0,
+                Ok(Some(state)) => {
+                    break Err(state
+                        .message
+                        .unwrap_or_else(|| "the copy failed".to_string()));
+                }
+                Ok(None) => break Err("the copy was deleted".to_string()),
+                Err(e) => {
+                    unreachable += 1;
+                    if unreachable >= 10 {
+                        break Err(format!("the control server cannot be asked: {e:#}"));
+                    }
+                }
+            }
+            if started.elapsed() > BACKUP_WAIT {
+                break Err(format!(
+                    "it was not finished after {} minutes",
+                    BACKUP_WAIT.as_secs() / 60
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        match outcome {
+            Ok(()) => self.logs.system(
+                app_id,
+                "The database is copied. `merkeb db backups` lists the copy, and `merkeb db restore` puts it back",
+            ),
+            Err(why) => self.logs.system(
+                app_id,
+                format!(
+                    "WARNING: there is no copy of the database from before this release command, so what it changes cannot be put back: {why}"
+                ),
+            ),
+        }
     }
 
     /// Fetch the release archive. A dropped connection or a server that is

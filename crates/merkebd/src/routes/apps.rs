@@ -391,6 +391,8 @@ pub async fn upload_artifact(
             "Release v{newer} of this app was deployed while this one was uploading, and it is the one that runs. This release was stored and not started; `merkeb rollback` can switch to it."
         )));
     }
+    let agent_id = apps::agent_of(&state.db, app_id, user.id).await?;
+    backup_before_release(&state, app_id, release_id, agent_id).await?;
     apps::activate_release(&state.db, app_id, release_id).await?;
 
     for removed in releases::prune(&state.db, app_id, state.config.keep_releases).await? {
@@ -399,6 +401,54 @@ pub async fn upload_artifact(
 
     state.notify_agents();
     Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user).await?))
+}
+
+/// How many backups made before releases are kept for each database.
+const KEEP_BEFORE_RELEASE: i64 = 5;
+
+/// Ask for a copy of the app's database before a release runs a release
+/// command for the first time: what migrations do to a database cannot be
+/// undone by going back to an earlier release, only by a copy from before.
+async fn backup_before_release(
+    state: &AppState,
+    app_id: Uuid,
+    release_id: Uuid,
+    agent_id: Option<Uuid>,
+) -> ApiResult<()> {
+    use crate::repo::databases;
+    use shared::database;
+    let Some((version, app)) = releases::about_to_run(&state.db, release_id).await? else {
+        return Ok(());
+    };
+    let Some(stored) = databases::ready_for_app(&state.db, app_id).await? else {
+        return Ok(());
+    };
+    // The agent waits for the copy, and it makes the copies of the
+    // databases on its own server only.
+    if Some(stored.agent_id) != agent_id {
+        return Ok(());
+    }
+    let backup = databases::add_backup(
+        &state.db,
+        stored.id,
+        database::BEFORE_RELEASE,
+        database::PENDING,
+        0,
+    )
+    .await?;
+    databases::note_backup(&state.db, backup, &format!("before v{version} of {app}")).await?;
+    releases::set_backup(&state.db, release_id, backup).await?;
+    for old in databases::prune(
+        &state.db,
+        stored.id,
+        database::BEFORE_RELEASE,
+        KEEP_BEFORE_RELEASE,
+    )
+    .await?
+    {
+        let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
+    }
+    Ok(())
 }
 
 /// `GET /apps/{id}/releases`
@@ -431,7 +481,8 @@ pub async fn rollback(
             None => ApiError::bad_request("There is no earlier release to roll back to"),
         })?;
 
-    if let Some(agent_id) = apps::agent_of(&state.db, app_id, user.id).await? {
+    let agent_id = apps::agent_of(&state.db, app_id, user.id).await?;
+    if let Some(agent_id) = agent_id {
         let port = releases::port_of(&state.db, release_id).await?;
         if let Some(other) = apps::port_conflict(&state.db, agent_id, port, app_id).await? {
             return Err(ApiError::conflict(format!(
@@ -440,6 +491,8 @@ pub async fn rollback(
         }
     }
 
+    // A release that was stored and never ran.
+    backup_before_release(&state, app_id, release_id, agent_id).await?;
     apps::activate_release(&state.db, app_id, release_id).await?;
     state.notify_agents();
     Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user).await?))

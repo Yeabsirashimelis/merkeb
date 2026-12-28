@@ -161,6 +161,9 @@ pub async fn rollback(version: Option<i64>) -> Result<()> {
         output::hint(
             "merkeb.toml was not changed. The next `merkeb deploy` uploads this directory again.",
         );
+        output::hint(
+            "A database is as the newer releases left it: going back does not undo their migrations. A copy is made before each release command runs; `merkeb db backups` lists them and `merkeb db restore` puts one back.",
+        );
     }
     Ok(())
 }

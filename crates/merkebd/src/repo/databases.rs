@@ -238,10 +238,40 @@ fn backup(row: &sqlx::sqlite::SqliteRow) -> Result<BackupInfo, Error> {
         size: row.try_get("size")?,
         created_at: row.try_get("created_at")?,
         offsite: row.try_get("offsite")?,
+        note: row.try_get("note")?,
     })
 }
 
-const BACKUP: &str = "SELECT id, reason, status, message, size, created_at, offsite_at IS NOT NULL AS offsite FROM backups";
+const BACKUP: &str = "SELECT id, reason, status, message, size, created_at, offsite_at IS NOT NULL AS offsite, note FROM backups";
+
+/// Say what a backup was made for.
+pub async fn note_backup(db: &Db, id: Uuid, note: &str) -> Result<(), Error> {
+    sqlx::query("UPDATE backups SET note = $2 WHERE id = $1")
+        .bind(id)
+        .bind(note)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// How far a backup on one of an agent's databases is.
+pub async fn backup_progress(
+    db: &Db,
+    agent_id: Uuid,
+    id: Uuid,
+) -> Result<Option<(String, Option<String>)>, Error> {
+    let row = sqlx::query(
+        "SELECT b.status, b.message FROM backups b
+         JOIN databases d ON d.id = b.database_id
+         WHERE b.id = $1 AND d.agent_id = $2",
+    )
+    .bind(id)
+    .bind(agent_id)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| Ok((row.try_get("status")?, row.try_get("message")?)))
+        .transpose()
+}
 
 pub async fn add_backup(
     db: &Db,

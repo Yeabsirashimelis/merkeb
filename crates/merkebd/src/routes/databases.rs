@@ -679,6 +679,18 @@ pub async fn agent_upload_backup(
     Ok(HttpResponse::Ok().json(serde_json::json!({ "size": size })))
 }
 
+/// `GET /agent/backups/{id}/state` — how far a backup is.
+pub async fn agent_backup_state(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let (status, message) = databases::backup_progress(&state.db, agent.id, path.into_inner())
+        .await?
+        .ok_or_else(|| ApiError::not_found("Backup not found"))?;
+    Ok(HttpResponse::Ok().json(database::BackupState { status, message }))
+}
+
 /// `POST /agent/backups/{id}/failed`
 pub async fn agent_backup_failed(
     state: web::Data<AppState>,

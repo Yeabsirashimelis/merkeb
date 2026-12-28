@@ -460,6 +460,14 @@ pub struct AppSpec {
     /// Other apps served under a path of this app's domains.
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    /// This release has run before: its release command is not run again
+    /// when the release has to be built a second time.
+    #[serde(default)]
+    pub released: bool,
+    /// A backup of the app's database to wait for before the release
+    /// command runs.
+    #[serde(default)]
+    pub backup_first: Option<Uuid>,
 }
 
 /// Another app on the same server, reachable under `path` of the domains

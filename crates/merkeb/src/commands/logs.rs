@@ -1,4 +1,4 @@
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ApiFailure};
 use crate::config;
 use crate::output;
 use anyhow::Result;
@@ -42,6 +42,14 @@ pub async fn show_logs(follow: bool, lines: i64) -> Result<()> {
                     output::print_log(entry);
                     last = entry.id;
                 }
+            }
+            // Logged out, no longer allowed, or the app is gone: waiting
+            // does not change any of these.
+            Err(e)
+                if e.downcast_ref::<ApiFailure>()
+                    .is_some_and(|failure| matches!(failure.status.as_u16(), 401 | 403 | 404)) =>
+            {
+                return Err(e);
             }
             Err(e) => {
                 output::warn(&format!("{e:#} — retrying"));

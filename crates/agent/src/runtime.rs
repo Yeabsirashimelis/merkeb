@@ -395,6 +395,7 @@ impl Runtimes {
             .context("could not set up the download")?;
         let mut bytes: Vec<u8> = Vec::new();
         let mut said = Instant::now();
+        let mut said_at = usize::MAX;
         let mut failure = String::new();
         for attempt in 1..=DOWNLOAD_ATTEMPTS {
             if attempt > 1 {
@@ -449,9 +450,11 @@ impl Runtimes {
                         break;
                     }
                 }
-                if said.elapsed() >= DOWNLOAD_SAY_EVERY {
+                let so_far = bytes.len() / 1024 / 1024;
+                // Not the same figure twice: a slow line would fill the log.
+                if said.elapsed() >= DOWNLOAD_SAY_EVERY && so_far != said_at {
                     said = Instant::now();
-                    let so_far = bytes.len() / 1024 / 1024;
+                    said_at = so_far;
                     self.logs.system(
                         app_id,
                         match total {

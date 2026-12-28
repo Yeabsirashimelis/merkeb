@@ -30,7 +30,7 @@ const DATA_ENV: &str = "MERKEB_DATA_DIR";
 
 /// Directories dependencies are installed into. They are reused by the next
 /// release when nothing they were made from changed.
-const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv", "vendor"];
+const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv", "vendor", ".merkeb-tools"];
 /// Build caches. They only make a build faster, so they always carry over.
 const CACHE_DIRS: &[&str] = &[
     ".next/cache",
@@ -552,6 +552,62 @@ fn fingerprint(spec: &AppSpec, dir: &Path) -> String {
         .collect()
 }
 
+/// A Python virtual environment knows where it is: the programs in its
+/// `bin` start with the full path of its interpreter, and so do the files
+/// that say where an installed project lives. One copied from the release
+/// before would go on running out of that release, and stop working the
+/// day it is cleaned up. Point the copy at the place it is in now.
+fn move_environment(environment: &Path, old_release: &Path, new_release: &Path) {
+    if !environment.join("pyvenv.cfg").is_file() {
+        return;
+    }
+    let (Some(old), Some(new)) = (old_release.to_str(), new_release.to_str()) else {
+        return;
+    };
+    let rewrite = |path: &Path| {
+        // Programs and small text files only; never what a link points at.
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return;
+        }
+        let Ok(bytes) = fs::read(path) else { return };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return;
+        };
+        if text.contains(old) {
+            let _ = fs::write(path, text.replace(old, new));
+        }
+    };
+    let files_in = |dir: PathBuf| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    rewrite(&environment.join("pyvenv.cfg"));
+    for program in files_in(environment.join("bin")) {
+        rewrite(&program);
+    }
+    for python in files_in(environment.join("lib")) {
+        for entry in files_in(python.join("site-packages")) {
+            let name = entry
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.ends_with(".pth") || name.ends_with(".egg-link") {
+                rewrite(&entry);
+            }
+        }
+    }
+}
+
 /// What a fresh release directory takes over from the app's kept files and
 /// from the release before it.
 struct Layout {
@@ -577,7 +633,11 @@ impl Layout {
             }
             if self.reuse_dependencies {
                 for dependencies in DEPENDENCY_DIRS {
-                    reused |= copy_over(&old.join(dependencies), &self.release.join(dependencies));
+                    let copy = self.release.join(dependencies);
+                    if copy_over(&old.join(dependencies), &copy) {
+                        reused = true;
+                        move_environment(&copy, old, &self.release);
+                    }
                 }
             }
         }
@@ -963,6 +1023,70 @@ mod tests {
         assert!(!layout(&third, Some(second), false).apply().unwrap());
         assert!(!third.join("node_modules").exists());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_copied_python_environment_runs_from_its_new_place() {
+        let root = std::env::temp_dir().join(format!("merkeb-venv-{}", Uuid::new_v4()));
+        let old = root.join("releases").join("one");
+        let new = root.join("releases").join("two");
+        let venv = new.join(".venv");
+        let site = venv.join("lib").join("python3.13").join("site-packages");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::create_dir_all(&site).unwrap();
+        let was = old.to_str().unwrap();
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = /usr/bin\ncommand = python -m venv {was}/.venv\n"),
+        )
+        .unwrap();
+        fs::write(
+            venv.join("bin").join("gunicorn"),
+            format!("#!{was}/.venv/bin/python\nimport sys\n"),
+        )
+        .unwrap();
+        fs::write(venv.join("bin").join("binary"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(site.join("shop.pth"), format!("{was}/src\n")).unwrap();
+        fs::write(site.join("module.py"), format!("# {was}\n")).unwrap();
+
+        move_environment(&venv, &old, &new);
+
+        let now = new.to_str().unwrap();
+        assert_eq!(
+            fs::read_to_string(venv.join("bin").join("gunicorn")).unwrap(),
+            format!("#!{now}/.venv/bin/python\nimport sys\n")
+        );
+        assert!(
+            fs::read_to_string(venv.join("pyvenv.cfg"))
+                .unwrap()
+                .contains(now)
+        );
+        assert_eq!(
+            fs::read_to_string(site.join("shop.pth")).unwrap(),
+            format!("{now}/src\n")
+        );
+        // What is not a program's first line or a path file is left alone.
+        assert_eq!(
+            fs::read(venv.join("bin").join("binary")).unwrap(),
+            [0xff, 0xfe, 0x00]
+        );
+        assert!(
+            fs::read_to_string(site.join("module.py"))
+                .unwrap()
+                .contains(was)
+        );
+
+        // node_modules and the like are not environments: nothing is touched.
+        let modules = new.join("node_modules");
+        fs::create_dir_all(modules.join("bin")).unwrap();
+        fs::write(modules.join("bin").join("tool"), format!("#!{was}/x\n")).unwrap();
+        move_environment(&modules, &old, &new);
+        assert!(
+            fs::read_to_string(modules.join("bin").join("tool"))
+                .unwrap()
+                .contains(was)
+        );
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]

@@ -252,9 +252,19 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
 pub async fn create_release(
     state: web::Data<AppState>,
     user: AuthUser,
+    request: actix_web::HttpRequest,
     path: web::Path<Uuid>,
     body: web::Json<ReleaseConfig>,
 ) -> ApiResult<HttpResponse> {
+    // A CLI from before 1.2 does not say its version. It also does not know
+    // that the server chooses ports, and would move a running app to
+    // port 3000 without a word.
+    if !request.headers().contains_key(shared::VERSION_HEADER) {
+        return Err(ApiError::bad_request(format!(
+            "This server runs merkeb {}, and the merkeb on your computer is too old to deploy to it. Run `merkeb upgrade`, then deploy again.",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
     let app_id = path.into_inner();
     let app = owned_app(&state, app_id, &user).await?;
     let mut body = body.into_inner();

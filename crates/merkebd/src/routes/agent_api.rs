@@ -46,13 +46,18 @@ pub async fn spec(
     let mut apps = apps::specs_for_agent(&state.db, agent.id).await?;
     // Secrets join the environment here, and win over merkeb.toml on a clash.
     for app in &mut apps {
-        // The address of the app's database, unless a secret replaces it.
+        // Where the app's database is, under every name apps look for it,
+        // unless merkeb.toml or a secret says otherwise.
         if let Some(stored) = databases::ready_for_app(&state.db, app.app_id).await? {
-            match crate::routes::databases::url(&state, &stored) {
-                Ok(url) => {
-                    app.config
-                        .env
-                        .insert(shared::database::URL_ENV.to_string(), url);
+            match crate::routes::databases::variables(&state, &stored) {
+                Ok(variables) => {
+                    for (name, value) in variables {
+                        if name == shared::database::URL_ENV {
+                            app.config.env.insert(name.to_string(), value);
+                        } else {
+                            app.config.env.entry(name.to_string()).or_insert(value);
+                        }
+                    }
                 }
                 Err(e) => eprintln!("Database of app '{}' was skipped: {e}", app.name),
             }

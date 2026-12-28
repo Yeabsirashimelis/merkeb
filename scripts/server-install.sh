@@ -314,9 +314,10 @@ setup_proxy() {
     chmod 755 "$CADDY_DIR"
     chmod 644 "$CADDY_DIR"/*.caddy
 
-    local before admin_ok=yes
+    local before admin_ok=yes restart=no dropin=/etc/systemd/system/caddy.service.d/merkeb.conf
     before="$(mktemp)"
     cp -p "$CADDY_FILE" "$before"
+    [ -f "$dropin" ] || restart=yes
 
     # Keep whatever the server already serves and add our sites to it.
     local import_line="import $CADDY_DIR/*.caddy"
@@ -324,7 +325,7 @@ setup_proxy() {
         printf '\n# Sites of apps deployed with merkeb.\n%s\n' "$import_line" >> "$CADDY_FILE"
     fi
     secure_caddy_admin || admin_ok=no
-    cat > /etc/systemd/system/caddy.service.d/merkeb.conf <<EOF
+    cat > "$dropin" <<EOF
 # Written by the merkeb installer: a place for Caddy's command socket.
 [Service]
 RuntimeDirectory=caddy
@@ -335,17 +336,21 @@ EOF
         local problem
         problem="$(caddy validate --config "$CADDY_FILE" --adapter caddyfile 2>&1 | tail -n 3)"
         cat "$before" > "$CADDY_FILE"
-        rm -f "$before" /etc/systemd/system/caddy.service.d/merkeb.conf
+        rm -f "$before" "$dropin"
         warn "Caddy does not accept its configuration with merkeb's sites added, so $CADDY_FILE was left as it was:"
         warn "$problem"
         warn "merkeb will not serve app domains on this server until that is fixed and the server is set up again."
         return 1
     fi
+    cmp -s "$before" "$CADDY_FILE" || restart=yes
     rm -f "$before"
 
     systemctl daemon-reload
     systemctl enable --quiet caddy 2>/dev/null || true
-    if ! systemctl restart caddy; then
+    systemctl is-active --quiet caddy || restart=yes
+    # Restarting drops every connection to every site: only when something
+    # changed, which on an upgrade is the exception.
+    if [ "$restart" = "yes" ] && ! systemctl restart caddy; then
         journalctl -u caddy -n 10 --no-pager >&2 || true
         warn "Caddy did not start. Apps will run, but their domains will not be served."
         return 1
@@ -505,6 +510,9 @@ INSTALLER
 # gives each app's own files to the app's user when it starts it.
 secure_agent_data() {
     mkdir -p "$DATA/agent/apps"
+    # Download caches from when every app's build shared one home
+    # directory. Each app has its own now.
+    rm -rf "$DATA/.cache" "$DATA/.npm"
     chown root:root "$DATA/agent" "$DATA/agent/apps"
     chmod 711 "$DATA/agent" "$DATA/agent/apps"
     local entry

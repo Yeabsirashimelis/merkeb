@@ -198,6 +198,7 @@ async fn run(config: AgentConfig) -> Result<()> {
         routes: routes.clone(),
         health_interval: supervisor::HEALTH_INTERVAL,
         claim_ports: true,
+        drain: Duration::from_secs(3),
     });
 
     tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
@@ -230,6 +231,7 @@ async fn run(config: AgentConfig) -> Result<()> {
                 failures = 0;
                 revision = Some(spec.revision);
                 specs = spec.apps.clone();
+                routes.note(&specs);
                 databases.apply(spec.databases);
                 reconcile(spec.apps, &mut apps, &mut leaving, &ctx);
             }

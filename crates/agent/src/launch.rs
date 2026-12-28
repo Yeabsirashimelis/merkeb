@@ -186,6 +186,12 @@ impl Launcher {
         for property in self.properties(job, &env_file) {
             cmd.arg("-p").arg(property);
         }
+        if job.memory_mb.is_some_and(|megabytes| megabytes > 0) {
+            // The limit is on memory, not on memory and then the disk: an
+            // app over it is stopped at once instead of first filling the
+            // swap space every other app and every build shares.
+            cmd.arg("-p").arg("MemorySwapMax=0");
+        }
         cmd.arg("--").arg("/bin/sh").arg(&script);
         let output = cmd
             .stdin(Stdio::null())

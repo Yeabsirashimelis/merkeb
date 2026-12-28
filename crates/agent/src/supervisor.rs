@@ -10,7 +10,7 @@ use crate::launch::Running;
 use crate::logs::LogSink;
 use crate::release::{Releases, Saved};
 use shared::{AppReport, AppSpec, AppStatus, DesiredState};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +92,8 @@ pub struct Routes {
     /// Whether anything applies the routes. Without a proxy nobody does,
     /// and nobody is waited for.
     proxied: bool,
+    /// The apps people reach through the proxy and not on their port.
+    behind_proxy: Mutex<HashSet<Uuid>>,
 }
 
 impl Routes {
@@ -101,7 +103,29 @@ impl Routes {
             wanted: watch::channel(0).0,
             applied: watch::channel(0).0,
             proxied,
+            behind_proxy: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Note which apps are reached through the proxy: those with a domain
+    /// and those another app's site serves under a path.
+    pub fn note(&self, specs: &[AppSpec]) {
+        let mounted: HashSet<&str> = specs
+            .iter()
+            .flat_map(|spec| spec.mounts.iter().map(|mount| mount.app.as_str()))
+            .collect();
+        *self.behind_proxy.lock().unwrap() = specs
+            .iter()
+            .filter(|spec| !spec.domains.is_empty() || mounted.contains(spec.name.as_str()))
+            .map(|spec| spec.app_id)
+            .collect();
+    }
+
+    /// Whether the port an app listens on may change from one release to
+    /// the next. It may when the proxy is how the app is reached; an app
+    /// people reach at `server:port` has to stay where it is.
+    pub fn may_move(&self, app_id: Uuid) -> bool {
+        self.proxied && self.behind_proxy.lock().unwrap().contains(&app_id)
     }
 
     pub fn snapshot(&self) -> HashMap<Uuid, i64> {
@@ -162,6 +186,9 @@ pub struct Context {
     /// Whether a port must be free before a release is started on it.
     /// Tests stand in for the app with a listener of their own.
     pub claim_ports: bool,
+    /// How long a release that was taken out of the proxy keeps running, so
+    /// that the requests the proxy had already handed it are answered.
+    pub drain: Duration,
 }
 
 /// `GET path` on the app's port. Healthy means an answer that is not an
@@ -403,6 +430,9 @@ impl Run {
         let port = self.port;
         let mut restarts: u32 = 0;
         let mut failures: u32 = 0;
+        // Whether this release ever answered. One that never did is given
+        // up on after a few tries by whoever deployed it.
+        let mut served = adopted.is_some();
 
         loop {
             let was_adopted = adopted.is_some();
@@ -467,6 +497,7 @@ impl Run {
                             };
                             if passing {
                                 ready_since = Some(Instant::now());
+                                served = true;
                                 last_check = Instant::now();
                                 if !was_adopted {
                                     self.log(match (config.worker, health_path) {
@@ -542,10 +573,14 @@ impl Run {
             }
             restarts += 1;
             let delay = backoff(failures);
-            self.log(format!(
-                "v{version}: {reason}. Starting it again in {}s",
-                delay.as_secs()
-            ));
+            if served || failures < START_TRIES {
+                self.log(format!(
+                    "v{version}: {reason}. Starting it again in {}s",
+                    delay.as_secs()
+                ));
+            } else {
+                self.log(format!("v{version}: {reason}"));
+            }
             self.set(RunState::Down { reason, failures }, restarts);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
@@ -729,7 +764,8 @@ async fn deploy(
         .then(|| crate::launch::unit_name(app_id));
     let spec = Arc::new(spec.clone());
     // A worker has no port to share, so two of it can run for a moment.
-    let beside = live.is_some() && (spec.config.worker || spec.config.flexible_port);
+    let beside = live.is_some()
+        && (spec.config.worker || (spec.config.flexible_port && ctx.routes.may_move(app_id)));
 
     // Where the old release goes back to when the new one does not come up
     // and had to be stopped to free the port.
@@ -764,7 +800,7 @@ async fn deploy(
             waited += 1;
         }
         if ctx.claim_ports && port_open(port).await {
-            if spec.config.flexible_port {
+            if spec.config.flexible_port && ctx.routes.may_move(app_id) {
                 match spare_port(port).await {
                     Some(port) => port,
                     None => return Outcome::Done(Some("no free port to start on".to_string())),
@@ -816,6 +852,11 @@ async fn deploy(
                 old.spec.release_version
             ),
         );
+        // The proxy has the new address, but requests it accepted a moment
+        // before are still on their way to the old one.
+        if !spec.config.worker {
+            tokio::time::sleep(ctx.drain).await;
+        }
         old.stop().await;
     } else if let Some((old, _)) = &fallback {
         keep.push(old.release_id);
@@ -884,6 +925,7 @@ fn report_pending(ctx: &Context, spec: &AppSpec, live: Option<&Runner>, message:
         serving: live
             .filter(|runner| runner.serving())
             .map(|runner| runner.spec.release_version),
+        port: live_port(live),
     });
 }
 
@@ -941,7 +983,14 @@ fn report(
         health: health.map(str::to_string),
         message,
         serving,
+        port: live_port(live),
     });
+}
+
+/// The port the running release listens on. A worker listens on none.
+fn live_port(live: Option<&Runner>) -> Option<i64> {
+    live.filter(|runner| !runner.spec.config.worker)
+        .map(|runner| runner.port)
 }
 
 #[cfg(test)]
@@ -995,6 +1044,7 @@ mod tests {
             routes: Arc::new(Routes::new(false)),
             health_interval: Duration::from_millis(200),
             claim_ports: false,
+            drain: Duration::ZERO,
         });
         (ctx, rx)
     }

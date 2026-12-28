@@ -266,6 +266,21 @@ pub async fn wait_until_running(
 
         let app: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
 
+        // The state can get here before the lines that explain it: wait for
+        // them, so that what went wrong is on the screen above the verdict.
+        if matches!(app.status, AppStatus::FAILED | AppStatus::CRASHED) {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Ok(lines) = client
+                .get::<Vec<LogEntry>>(&format!("/apps/{app_id}/logs?after={after}&limit=500"))
+                .await
+            {
+                for line in &lines {
+                    output::print_log(line);
+                    after = line.id;
+                }
+            }
+        }
+
         if !app.server_online {
             // Not a success: nothing was started, and a script that deploys
             // must not go on as if it had been.
@@ -325,7 +340,10 @@ pub fn print_running(app: &AppInfo) {
         app.name,
         app.release.unwrap_or(0)
     ));
-    if let Some(port) = app.port {
+    // An app with an address is reached there; its port is the proxy's business.
+    if let Some(port) = app.port
+        && app.domains.is_empty()
+    {
         output::hint(&format!(
             "Listening on port {port} on server '{}'",
             app.server.as_deref().unwrap_or("?")

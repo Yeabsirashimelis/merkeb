@@ -10,7 +10,7 @@ const APP_QUERY: &str =
     "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health, a.serving,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
             ag.name AS server_name, ag.status AS server_status,
-            r.version AS release_version, r.port AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
+            r.version AS release_version, COALESCE(a.live_port, r.port) AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
                  ELSE r.command END AS release_command
      FROM apps a
      LEFT JOIN agents ag ON ag.id = a.agent_id
@@ -250,7 +250,7 @@ pub async fn restart_if_running(db: &Db, app_id: Uuid) -> Result<u64, Error> {
 pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result<u64, Error> {
     let result = sqlx::query(
         "UPDATE apps SET status = $3, pid = $4, restarts = $5, health = $6, message = $7,
-                reported_generation = $8, updated_at = $9, serving = $10
+                reported_generation = $8, updated_at = $9, serving = $10, live_port = $11
          WHERE id = $1 AND agent_id = $2 AND generation = $8",
     )
     .bind(report.app_id)
@@ -263,6 +263,7 @@ pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result
     .bind(report.generation)
     .bind(Utc::now())
     .bind(report.serving)
+    .bind(report.port)
     .execute(db)
     .await?;
     Ok(result.rows_affected())
@@ -367,6 +368,7 @@ mod tests {
             health: None,
             message: None,
             serving: None,
+            port: None,
         }
     }
 

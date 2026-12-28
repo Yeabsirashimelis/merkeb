@@ -38,6 +38,9 @@ pub fn http_client(creds: &Credentials) -> Result<Client> {
     builder.build().context("Failed to build HTTP client")
 }
 
+/// How often a connection that could not be made is tried again.
+const CONNECT_ATTEMPTS: u64 = 4;
+
 /// Client for the merkebd API.
 pub struct ApiClient {
     http: Client,
@@ -80,8 +83,23 @@ impl ApiClient {
         }
     }
 
-    async fn send(&self, builder: RequestBuilder) -> Result<Response> {
-        let response = builder.send().await.map_err(|e| {
+    async fn send(&self, mut builder: RequestBuilder) -> Result<Response> {
+        // A connection that could not be made sent nothing, so whatever the
+        // request was, it is safe to make it again. On a poor line this is
+        // the difference between a deploy that works and one that does not.
+        let mut attempt: u64 = 1;
+        let sent = loop {
+            let again = builder.try_clone();
+            match (builder.send().await, again) {
+                (Err(e), Some(again)) if e.is_connect() && attempt < CONNECT_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_secs(attempt)).await;
+                    attempt += 1;
+                    builder = again;
+                }
+                (result, _) => break result,
+            }
+        };
+        let response = sent.map_err(|e| {
             let detail = error_chain(&e);
             if detail.contains("certificate") {
                 anyhow!(
@@ -94,7 +112,10 @@ impl ApiClient {
                     self.base
                 )
             } else if e.is_connect() || e.is_timeout() {
-                anyhow!("Cannot reach the server at {}. Is it running?", self.base)
+                anyhow!(
+                    "Cannot reach the server at {}. Check your connection and that the server is running.",
+                    self.base
+                )
             } else {
                 anyhow!("Request to {} failed: {e}", self.base)
             }

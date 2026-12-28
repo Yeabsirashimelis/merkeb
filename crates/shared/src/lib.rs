@@ -444,6 +444,10 @@ pub struct AppReport {
     /// differs from the deployed one while a deploy is under way or failed.
     #[serde(default)]
     pub serving: Option<i64>,
+    /// The port it answers on. An app reached through the proxy may be on
+    /// another port than its release asked for.
+    #[serde(default)]
+    pub port: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]

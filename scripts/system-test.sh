@@ -254,7 +254,7 @@ remote '
     [ -z "$(systemctl list-units --all --plain --no-legend "merkeb*" | grep -v "not-found")" ] || left="$left units"
     ! grep -qs merkeb /etc/caddy/Caddyfile || left="$left Caddyfile"
     if command -v psql >/dev/null 2>&1; then
-        stamped="$(su postgres -s /bin/sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
+        stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
         [ "$stamped" = "0" ] || left="$left databases"
     fi
     [ -z "$left" ] || { echo "still there:$left"; exit 1; }

@@ -237,10 +237,11 @@ fn backup(row: &sqlx::sqlite::SqliteRow) -> Result<BackupInfo, Error> {
         message: row.try_get("message")?,
         size: row.try_get("size")?,
         created_at: row.try_get("created_at")?,
+        offsite: row.try_get("offsite")?,
     })
 }
 
-const BACKUP: &str = "SELECT id, reason, status, message, size, created_at FROM backups";
+const BACKUP: &str = "SELECT id, reason, status, message, size, created_at, offsite_at IS NOT NULL AS offsite FROM backups";
 
 pub async fn add_backup(
     db: &Db,
@@ -644,6 +645,124 @@ pub async fn sweep(db: &Db, stale: Duration, kept: Duration) -> Result<Vec<(Uuid
     Ok(removed)
 }
 
+// ── Copies outside the server ──────────────────────────────────────────────
+
+/// The oldest finished backup that has no copy outside the server yet.
+pub async fn next_uncopied(db: &Db, skip: &[Uuid]) -> Result<Option<(Uuid, Uuid)>, Error> {
+    let rows = sqlx::query(
+        "SELECT database_id, id FROM backups
+         WHERE status = $1 AND offsite_at IS NULL ORDER BY created_at",
+    )
+    .bind(database::READY)
+    .fetch_all(db)
+    .await?;
+    for row in rows {
+        let id: Uuid = row.try_get("id")?;
+        if !skip.contains(&id) {
+            return Ok(Some((row.try_get("database_id")?, id)));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn mark_copied(db: &Db, id: Uuid) -> Result<(), Error> {
+    sqlx::query("UPDATE backups SET offsite_at = $1, offsite_error = NULL WHERE id = $2")
+        .bind(Utc::now())
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn copy_failed(db: &Db, id: Uuid, error: &str) -> Result<(), Error> {
+    sqlx::query("UPDATE backups SET offsite_error = $1 WHERE id = $2")
+        .bind(error)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn backup_exists(db: &Db, id: Uuid) -> Result<bool, Error> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM backups WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Whether a backup has a copy outside the server.
+pub async fn is_copied(db: &Db, id: Uuid) -> Result<bool, Error> {
+    let at: Option<Option<chrono::DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT offsite_at FROM backups WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(at.flatten().is_some())
+}
+
+/// Finished backups with a copy, finished backups without, and the last
+/// reason a copy failed.
+pub async fn copy_counts(db: &Db) -> Result<(i64, i64, Option<String>), Error> {
+    let row = sqlx::query(
+        "SELECT COALESCE(SUM(offsite_at IS NOT NULL), 0) AS copied,
+                COALESCE(SUM(offsite_at IS NULL), 0) AS waiting
+         FROM backups WHERE status = $1",
+    )
+    .bind(database::READY)
+    .fetch_one(db)
+    .await?;
+    let error: Option<String> = sqlx::query_scalar(
+        "SELECT offsite_error FROM backups
+         WHERE status = $1 AND offsite_at IS NULL AND offsite_error IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(database::READY)
+    .fetch_optional(db)
+    .await?;
+    Ok((row.try_get("copied")?, row.try_get("waiting")?, error))
+}
+
+/// Forget every copy: the storage they were in is no longer the one in use.
+pub async fn forget_copies(db: &Db) -> Result<(), Error> {
+    sqlx::query("UPDATE backups SET offsite_at = NULL, offsite_error = NULL")
+        .execute(db)
+        .await?;
+    sqlx::query("DELETE FROM offsite_removals")
+        .execute(db)
+        .await?;
+    sqlx::query("DELETE FROM offsite_releases")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn removals(db: &Db) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar("SELECT key FROM offsite_removals LIMIT 200")
+        .fetch_all(db)
+        .await
+}
+
+pub async fn removal_done(db: &Db, key: &str) -> Result<(), Error> {
+    sqlx::query("DELETE FROM offsite_removals WHERE key = $1")
+        .bind(key)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The newest finished backup of a database.
+pub async fn newest_ready(db: &Db, database_id: Uuid) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM backups WHERE database_id = $1 AND status = $2
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(database_id)
+    .bind(database::READY)
+    .fetch_optional(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,5 +990,54 @@ mod tests {
             .unwrap();
         add_restore(&db, id, made[2], safety).await.unwrap();
         assert!(prune(&db, id, database::AUTOMATIC, 0).await.unwrap() == [made[3]]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_noted_for_removal_however_its_backup_goes() {
+        let db = connect_in_memory().await;
+        let (_, _, id) = setup(&db).await;
+        let kept = add_backup(&db, id, database::MANUAL, database::READY, 1)
+            .await
+            .unwrap();
+        let copied = add_backup(&db, id, database::MANUAL, database::READY, 1)
+            .await
+            .unwrap();
+        let uncopied = add_backup(&db, id, database::MANUAL, database::READY, 1)
+            .await
+            .unwrap();
+        assert_eq!(next_uncopied(&db, &[]).await.unwrap(), Some((id, kept)));
+        assert_eq!(
+            next_uncopied(&db, &[kept]).await.unwrap(),
+            Some((id, copied))
+        );
+        mark_copied(&db, kept).await.unwrap();
+        mark_copied(&db, copied).await.unwrap();
+        copy_failed(&db, uncopied, "refused").await.unwrap();
+        assert_eq!(
+            copy_counts(&db).await.unwrap(),
+            (2, 1, Some("refused".to_string()))
+        );
+        assert!(backup_of(&db, id, copied).await.unwrap().unwrap().offsite);
+        assert!(!backup_of(&db, id, uncopied).await.unwrap().unwrap().offsite);
+
+        // Deleted by hand: only a backup that had a copy leaves a note.
+        delete_backup(&db, copied).await.unwrap();
+        delete_backup(&db, uncopied).await.unwrap();
+        assert_eq!(
+            removals(&db).await.unwrap(),
+            [crate::offsite::backup_key(id, copied)]
+        );
+        // Gone with its database.
+        delete(&db, id).await.unwrap();
+        let mut noted = removals(&db).await.unwrap();
+        noted.sort();
+        let mut expected = vec![
+            crate::offsite::backup_key(id, copied),
+            crate::offsite::backup_key(id, kept),
+        ];
+        expected.sort();
+        assert_eq!(noted, expected);
+        removal_done(&db, &noted[0]).await.unwrap();
+        assert_eq!(removals(&db).await.unwrap().len(), 1);
     }
 }

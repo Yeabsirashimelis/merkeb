@@ -205,10 +205,18 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     let info = connect(&remote)?;
     let address = args.address.clone().unwrap_or_else(|| remote.address());
 
+    let restoring = args.restore.is_some() || args.restore_offsite;
+    if let Some(file) = &args.restore
+        && !file.is_file()
+    {
+        bail!("{} not found.", file.display());
+    }
+
     // Asked before anything is installed: a password the server would
     // refuse is found out now, not after minutes of installing.
     let username = match args.username.clone() {
         Some(username) => username,
+        None if restoring => prompt("Administrator username on the server being brought back: ")?,
         None => prompt("Choose an administrator username: ")?,
     };
     let username = username.trim().to_string();
@@ -220,12 +228,17 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     {
         bail!("A username is 1 to 64 letters, digits, '-', '_' and '.'.");
     }
-    let password =
-        auth::read_new_password(args.password.clone(), "Choose a password (8+ characters): ")?;
+    let password = if restoring {
+        auth::read_password(args.password.clone(), "Its password: ")?
+    } else {
+        auth::read_new_password(args.password.clone(), "Choose a password (8+ characters): ")?
+    };
+    let restore = restore_settings(&remote, &args)?;
 
     // 1. The control server.
     output::info("Installing the control server…");
     let mut settings = binary_source(&remote, &info, &args.install, &["merkebd"]).await?;
+    settings.extend(restore);
     settings.push(("ROLE", "control".to_string()));
     settings.push(("PUBLIC_HOST", address.clone()));
     settings.push(("API_PORT", args.api_port.to_string()));
@@ -275,6 +288,12 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
         {
             match client.post("/auth/login", &login).await {
                 Ok(account) => account,
+                Err(login_error) if restoring => bail!(
+                    "The server was brought back, but '{}' could not log in to it: {login_error:#}. Log in with `merkeb login --server {server_url}` as an administrator it had, then finish with `merkeb server add {} {} --reinstall`.",
+                    login.username,
+                    args.name,
+                    remote.target
+                ),
                 Err(login_error) => bail!(
                     "This server was set up before and '{}' could not log in: {login_error:#}. Log in with the account it has, or reset its password with `merkeb server reset-password {} <username>`.",
                     login.username,
@@ -306,12 +325,77 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
     let online = wait_online(&client, &args.name).await?;
     report_online(online, &args.name, &remote);
     if !args.install.no_proxy {
-        check_web_ports(&remote).await;
+        // The address people will use, which is not always the one SSH
+        // was given.
+        check_web_ports(&address).await;
     }
     println!();
     output::success(&format!("You are logged in to {server_url}."));
-    output::hint("Next: run `merkeb init` and `merkeb deploy` in a project directory.");
+    if restoring {
+        output::hint(
+            "The apps are being started from the releases they ran, and the databases filled from their newest backups. `merkeb apps` and `merkeb db list` show how far that is.",
+        );
+        output::hint(
+            "Apps with a domain of your own need its DNS record pointed at this server. Other servers of the old installation reach this one after `merkeb server add <name> user@host --reinstall`.",
+        );
+    } else {
+        output::hint("Next: run `merkeb init` and `merkeb deploy` in a project directory.");
+    }
     Ok(())
+}
+
+/// What the installer needs to put a snapshot back: the recovery key, and
+/// either the uploaded file or where to fetch the newest copy from.
+fn restore_settings(remote: &Remote, args: &SetupArgs) -> Result<Vec<(&'static str, String)>> {
+    if args.restore.is_none() && !args.restore_offsite {
+        return Ok(Vec::new());
+    }
+    let given = std::env::var("MERKEB_RECOVERY_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty());
+    let key: String = auth::read_password(given, "Recovery key: ")?
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("The recovery key is 64 characters, digits and the letters a to f.");
+    }
+    let mut settings = vec![
+        ("MERKEB_RECOVERY_KEY", key),
+        ("RESTORE_SERVER", args.name.clone()),
+    ];
+    if let Some(file) = &args.restore {
+        let upload_dir = format!("/tmp/merkeb-{}", uuid::Uuid::new_v4().simple());
+        remote.run(&format!("mkdir -p {upload_dir} && chmod 700 {upload_dir}"))?;
+        output::info("Uploading the snapshot…");
+        remote.put(file, &format!("{upload_dir}/snapshot.mkb"))?;
+        settings.push(("RESTORE_FILE", format!("{upload_dir}/snapshot.mkb")));
+    } else {
+        let secret = crate::commands::offsite_cmd::secret_key()?;
+        settings.push(("RESTORE_OFFSITE", "yes".to_string()));
+        settings.push((
+            "MERKEB_OFFSITE_ENDPOINT",
+            args.endpoint.clone().unwrap_or_default(),
+        ));
+        settings.push((
+            "MERKEB_OFFSITE_BUCKET",
+            args.bucket.clone().unwrap_or_default(),
+        ));
+        settings.push((
+            "MERKEB_OFFSITE_REGION",
+            args.region.clone().unwrap_or_default(),
+        ));
+        settings.push((
+            "MERKEB_OFFSITE_PREFIX",
+            args.prefix.clone().unwrap_or_default(),
+        ));
+        settings.push((
+            "MERKEB_OFFSITE_ACCESS_KEY",
+            args.access_key.clone().unwrap_or_default(),
+        ));
+        settings.push(("MERKEB_OFFSITE_SECRET_KEY", secret));
+    }
+    Ok(settings)
 }
 
 /// The address for the certificate authorities, when one was given.
@@ -336,11 +420,10 @@ fn email_setting(args: &InstallArgs, settings: &mut Vec<(&str, String)>) -> Resu
 
 /// Say so when the web ports of a server that serves app addresses
 /// cannot be reached: nothing on the server can tell.
-async fn check_web_ports(remote: &Remote) {
-    let host = remote.address();
-    let closed = crate::reach::closed_web_ports(&host).await;
+async fn check_web_ports(host: &str) {
+    let closed = crate::reach::closed_web_ports(host).await;
     if !closed.is_empty() {
-        output::warn(&crate::reach::firewall_advice(&host, &closed));
+        output::warn(&crate::reach::firewall_advice(host, &closed));
     }
 }
 
@@ -415,7 +498,7 @@ pub async fn add_server(
     let online = wait_online(&client, &name).await?;
     report_online(online, &name, &remote);
     if !args.no_proxy {
-        check_web_ports(&remote).await;
+        check_web_ports(&remote.address()).await;
     }
     if online {
         output::hint(&format!(
@@ -456,7 +539,7 @@ pub async fn upgrade_server(args: InstallArgs) -> Result<()> {
     let said = run_install(&remote, &info, &settings)?;
     output::success(&format!("{} is upgraded.", remote.target));
     if said.contains("serves app domains") {
-        check_web_ports(&remote).await;
+        check_web_ports(&remote.address()).await;
     }
     Ok(())
 }

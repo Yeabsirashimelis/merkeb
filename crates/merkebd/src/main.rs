@@ -3,8 +3,10 @@ mod auth;
 mod config;
 mod db;
 mod error;
+mod offsite;
 mod repo;
 mod routes;
+mod snapshot;
 mod state;
 mod throttle;
 mod tls;
@@ -25,10 +27,19 @@ merkebd, the merkeb control server
 
 Usage: merkebd [--version] [--help]
        merkebd reset-password <username>
+       merkebd restore <file> [--server <name>]
+       merkebd restore --offsite [--server <name>]
 
 `reset-password` gives an account a new, random password and prints it: the
 way back in for an administrator who lost theirs. It has to be run on the
 server, as the user merkebd runs as, with the same settings.
+
+`restore` puts a snapshot of a merkeb server back into an empty data
+directory: one downloaded with `merkeb server backup`, or with --offsite the
+newest one in the storage named by MERKEB_OFFSITE_ENDPOINT, _REGION, _BUCKET,
+_PREFIX, _ACCESS_KEY and _SECRET_KEY. The recovery key is read from
+MERKEB_RECOVERY_KEY, or asked for. --server names the server this machine
+takes the place of: its databases are made again from their newest backups.
 
 merkebd takes its settings from environment variables (or a .env file in the
 working directory):
@@ -54,6 +65,11 @@ working directory):
 enum Task {
     Serve,
     ResetPassword(String),
+    Restore {
+        /// The snapshot file, or none to fetch the newest from the storage.
+        file: Option<std::path::PathBuf>,
+        server: Option<String>,
+    },
 }
 
 /// merkebd has no options beyond these; anything else is a mistake worth
@@ -69,6 +85,27 @@ fn handle_arguments() -> Task {
                 std::process::exit(2);
             }
         },
+        Some("restore") => {
+            let usage = || -> ! {
+                eprintln!(
+                    "error: usage: merkebd restore <file> [--server <name>], or merkebd restore --offsite [--server <name>]"
+                );
+                std::process::exit(2);
+            };
+            let (mut file, mut offsite, mut server) = (None, false, None);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--offsite" => offsite = true,
+                    "--server" => server = Some(args.next().unwrap_or_else(|| usage())),
+                    other if other.starts_with('-') || file.is_some() => usage(),
+                    other => file = Some(std::path::PathBuf::from(other)),
+                }
+            }
+            if offsite == file.is_some() {
+                usage();
+            }
+            Task::Restore { file, server }
+        }
         Some("--version" | "-V") => {
             println!("merkebd {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
@@ -82,6 +119,113 @@ fn handle_arguments() -> Task {
             std::process::exit(2);
         }
     }
+}
+
+/// Put a snapshot back into the data directory, which must be empty of a
+/// server's data, and bring its records in line with a fresh machine.
+async fn restore(
+    config: &Config,
+    file: Option<&std::path::Path>,
+    server: Option<&str>,
+) -> Result<(), String> {
+    let key = match std::env::var("MERKEB_RECOVERY_KEY") {
+        Ok(key) if !key.trim().is_empty() => key,
+        _ => {
+            eprintln!("Recovery key:");
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            line
+        }
+    };
+    let key = snapshot::parse_key(&key)?;
+
+    let mut fetched = None;
+    let file = match file {
+        Some(file) => file.to_path_buf(),
+        None => {
+            let setting = |name: &str| std::env::var(name).unwrap_or_default();
+            let store = offsite::Store {
+                endpoint: setting("MERKEB_OFFSITE_ENDPOINT"),
+                region: setting("MERKEB_OFFSITE_REGION"),
+                bucket: setting("MERKEB_OFFSITE_BUCKET"),
+                prefix: setting("MERKEB_OFFSITE_PREFIX"),
+                access_key: setting("MERKEB_OFFSITE_ACCESS_KEY"),
+                secret_key: setting("MERKEB_OFFSITE_SECRET_KEY"),
+            }
+            .checked()?;
+            let newest = store.get_bytes(snapshot::LATEST).await.map_err(|e| {
+                format!("No snapshot of a merkeb server was found in that storage: {e}")
+            })?;
+            let newest = String::from_utf8_lossy(&newest).trim().to_string();
+            println!("Fetching {newest}…");
+            let path = snapshot::scratch_dir(&config.data_dir).join("restore.mkb");
+            store.get_file(&newest, &path).await?;
+            fetched = Some(snapshot::Scratch(path.clone()));
+            path
+        }
+    };
+
+    let data_dir = config.data_dir.clone();
+    let manifest = tokio::task::spawn_blocking(move || snapshot::unpack(&file, &key, &data_dir))
+        .await
+        .map_err(|e| e.to_string())??;
+    drop(fetched);
+    let _ = std::fs::remove_dir(snapshot::scratch_dir(&config.data_dir));
+
+    let db = db::connect(&config.database_path())
+        .await
+        .map_err(|e| format!("The database in the snapshot could not be opened: {e}"))?;
+    let restored = snapshot::settle(&db, server)
+        .await
+        .map_err(|e| e.to_string())?;
+    db.close().await;
+
+    println!(
+        "Put back a snapshot taken {} by merkeb {}: {} app(s).",
+        manifest.created_at.format("%Y-%m-%d %H:%M UTC"),
+        manifest.version,
+        restored.apps
+    );
+    if !restored.refilled.is_empty() {
+        println!(
+            "Made again from their newest backup once the server is connected: {}.",
+            restored.refilled.join(", ")
+        );
+    }
+    if !restored.empty.is_empty() {
+        println!(
+            "Made again EMPTY, because no backup of them exists: {}.",
+            restored.empty.join(", ")
+        );
+    }
+    if manifest.master_key_outside {
+        println!(
+            "The key that seals secrets was not in the snapshot: this server had it in MERKEB_MASTER_KEY. Set it to the same value here."
+        );
+    }
+    Ok(())
+}
+
+/// Remove what an upload or a snapshot that was cut off left behind.
+fn sweep_leftovers(data_dir: &std::path::Path) {
+    fn sweep(dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sweep(&path);
+            } else if path.extension().is_some_and(|ext| ext == "part") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(snapshot::scratch_dir(data_dir));
+    sweep(&data_dir.join("releases"));
+    sweep(&data_dir.join("backups"));
 }
 
 /// Give an account a new random password, and end its logins.
@@ -108,6 +252,14 @@ async fn main() -> std::io::Result<()> {
     let config = Config::from_env().expect("Failed to load configuration");
     auth::init_jwt_secret(config.jwt_secret.clone());
 
+    if let Task::Restore { file, server } = &task {
+        if let Err(e) = restore(&config, file.as_deref(), server.as_deref()).await {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let db = db::connect(&config.database_path())
         .await
         .expect("Failed to open the database");
@@ -125,6 +277,7 @@ async fn main() -> std::io::Result<()> {
         }
     }
     println!("Data directory: {}", config.data_dir.display());
+    sweep_leftovers(&config.data_dir);
 
     // Nothing has been heard from any agent yet in this process.
     if let Err(e) = repo::agents::mark_stale_offline(&db, AGENT_TIMEOUT_SECS).await {
@@ -199,6 +352,9 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
+    // Copies of backups, and of this server's own data, outside it.
+    tokio::spawn(offsite::run(state.clone()));
+
     let server = HttpServer::new(move || {
         App::new()
             .app_data(state.clone())
@@ -222,6 +378,14 @@ async fn main() -> std::io::Result<()> {
         }
         None => {
             println!("merkebd is listening on http://{bind}");
+            let local = bind.starts_with("127.")
+                || bind.starts_with("localhost")
+                || bind.starts_with("[::1]");
+            if !local {
+                eprintln!(
+                    "warning: TLS is off and {bind} can be reached from other machines: passwords, tokens and app secrets cross the network unencrypted. Set MERKEB_TLS=auto (and MERKEB_TLS_HOSTS), or MERKEB_TLS=on with a certificate, unless something in front of merkebd does the encrypting."
+                );
+            }
             server.bind(bind.as_str())?.run().await
         }
     }

@@ -29,7 +29,7 @@ pub fn firewall_advice(host: &str, closed: &[u16]) -> String {
         .collect::<Vec<_>>()
         .join(" and ");
     format!(
-        "Port {ports} of {host} cannot be reached from this computer, so app addresses will not open and no certificate can be issued. The firewall on the server itself was opened; what is left is your hosting provider's: allow incoming TCP 80 and 443 there (AWS: the security group; Azure: the network security group; Google Cloud: a firewall rule; Oracle Cloud: the security list; Hetzner, DigitalOcean: the cloud firewall, when one is attached)."
+        "Port {ports} of {host} cannot be reached from this computer, so app addresses will not open and no certificate can be issued. A firewall running on the server itself was opened if there is one, so what is in the way is outside the server, at your hosting provider: allow incoming TCP 80 and 443 there (AWS: the security group; Azure: the network security group; Google Cloud: a firewall rule; Oracle Cloud: the security list; Hetzner, DigitalOcean: the cloud firewall, when one is attached)."
     )
 }
 

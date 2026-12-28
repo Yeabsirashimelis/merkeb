@@ -84,9 +84,22 @@ fn replace_executable(current: &Path, new_program: &[u8]) -> Result<()> {
         let old = current.with_extension("old");
         let _ = std::fs::remove_file(&old);
         std::fs::rename(current, &old).with_context(hint)?;
+        if let Err(e) = std::fs::rename(&staged, current) {
+            // Never leave the computer without the program.
+            let _ = std::fs::rename(&old, current);
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(hint);
+        }
+        Ok(())
     }
-    std::fs::rename(&staged, current).with_context(hint)?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&staged, current) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(hint);
+        }
+        Ok(())
+    }
 }
 
 pub async fn upgrade(force: bool) -> Result<()> {

@@ -29,8 +29,27 @@ pub async fn list() -> Result<()> {
     Ok(())
 }
 
-pub async fn remove(name: String, force: bool) -> Result<()> {
+pub async fn remove(name: String, force: bool, yes: bool) -> Result<()> {
     let client = ApiClient::from_login()?;
+    if force && !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!(
+                "Removing a server with --force deletes the records of its apps and databases, and their backups. Pass --yes to go ahead."
+            );
+        }
+        output::warn(&format!(
+            "This forgets every app and database on '{name}' and deletes the backups of those databases. What runs on the machine itself is not touched."
+        ));
+        print!("  Type the server's name to go ahead: ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != name {
+            output::info("Nothing was removed.");
+            return Ok(());
+        }
+    }
     let path = if force {
         format!("/servers/{name}?force=true")
     } else {

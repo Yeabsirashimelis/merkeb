@@ -31,6 +31,10 @@ CA_CERT="${CA_CERT:-}"            # agent: certificate of merkebd, when self-sig
 WITH_PROXY="${WITH_PROXY:-yes}"   # agent: install Caddy so apps can have domains
 WITH_SWAP="${WITH_SWAP:-yes}"     # agent: add swap space when memory is short
 ACME_EMAIL="${ACME_EMAIL:-}"      # agent: address given to the certificate authorities
+RESTORE_FILE="${RESTORE_FILE:-}"  # control: a snapshot to put back before the first start
+RESTORE_OFFSITE="${RESTORE_OFFSITE:-}" # control: yes to fetch the newest snapshot from the
+                                  # storage named by the MERKEB_OFFSITE_* settings
+RESTORE_SERVER="${RESTORE_SERVER:-}" # control: the server this machine takes the place of
 
 PREFIX=/usr/local/bin
 LIB=/usr/local/lib/merkeb
@@ -261,7 +265,46 @@ bind_address() {
     fi
 }
 
+# Put a snapshot of a merkeb server back, before merkebd starts for the
+# first time on this machine.
+restore_snapshot() {
+    [ -n "$RESTORE_FILE" ] || [ "$RESTORE_OFFSITE" = "yes" ] || return 0
+    local data="$DATA/server" file="" status=0
+    local arguments=()
+    if [ -f "$data/merkeb.db" ]; then
+        fail "this server already holds a merkeb installation ($data). A snapshot is only put back on a server that has none."
+    fi
+    [ -n "${MERKEB_RECOVERY_KEY:-}" ] || fail "the recovery key is needed to open the snapshot"
+    systemctl stop merkebd 2>/dev/null || true
+    install -d -m 700 -o "$RUN_USER" -g "$RUN_USER" "$data"
+    if [ -n "$RESTORE_FILE" ]; then
+        [ -f "$RESTORE_FILE" ] || fail "$RESTORE_FILE not found"
+        # Where the user merkebd runs as can read it.
+        file="$data/restore-upload.mkb"
+        mv -f "$RESTORE_FILE" "$file"
+        chown "$RUN_USER:$RUN_USER" "$file"
+        arguments+=("$file")
+    else
+        arguments+=(--offsite)
+    fi
+    [ -z "$RESTORE_SERVER" ] || arguments+=(--server "$RESTORE_SERVER")
+    say "Putting the snapshot back"
+    # The keys travel in the environment, never on a command line that
+    # other users of the server could read.
+    MERKEB_DATA_DIR="$data" runuser -u "$RUN_USER" --preserve-environment -- \
+        "$PREFIX/merkebd" restore "${arguments[@]}" || status=$?
+    rm -f "$file"
+    if [ "$status" -ne 0 ]; then
+        # Nothing half put back is left for the server to start from.
+        rm -rf "$data"
+        fail "the snapshot could not be put back"
+    fi
+    chown -R "$RUN_USER:$RUN_USER" "$data"
+    chmod -R go-rwx "$data"
+}
+
 install_control() {
+
     [ -n "$PUBLIC_HOST" ] || fail "PUBLIC_HOST is required for the control server"
     local taken
     taken="$(listener_on "$API_PORT")"
@@ -299,6 +342,7 @@ install_control() {
     chmod 640 "$file.new"
     mv -f "$file.new" "$file"
 
+    restore_snapshot
     write_control_unit
     systemctl daemon-reload
     systemctl enable --quiet merkebd

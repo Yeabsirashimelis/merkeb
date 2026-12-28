@@ -90,7 +90,20 @@ pub async fn report(
 
     let peer = request.peer_addr().map(|address| address.ip());
     let address = crate::address::agent_address(peer, state.config.public_host.as_deref()).await;
+    // A machine that came back at another address (a new machine from a
+    // snapshot, or a cloud server that was given a new one): the addresses
+    // of its apps that were made from the old one go with it.
+    let (_, known) = agents::reach(&state.db, agent.id).await?;
     agents::set_address(&state.db, agent.id, address.as_deref()).await?;
+    if let (Some(old), Some(new)) = (known.as_deref(), address.as_deref())
+        && old != new
+    {
+        let moved = crate::repo::domains::follow_address(&state.db, agent.id, old, new).await?;
+        if moved > 0 {
+            println!("Server address changed from {old} to {new}: {moved} app address(es) follow");
+            state.notify_agents();
+        }
+    }
 
     let mut applied = 0;
     for app in &body.apps {
@@ -136,7 +149,10 @@ pub async fn download_artifact(
         .await?
         .ok_or_else(|| ApiError::not_found("Release not found"))?;
 
-    let file = tokio::fs::File::open(state.artifact_path(app_id, release_id))
+    let archive = crate::offsite::local_release(&state, app_id, release_id)
+        .await
+        .map_err(ApiError::conflict)?;
+    let file = tokio::fs::File::open(archive)
         .await
         .map_err(|_| ApiError::not_found("Release archive is no longer stored"))?;
     let size = file.metadata().await?.len();

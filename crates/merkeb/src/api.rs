@@ -68,7 +68,11 @@ pub fn http_client(creds: &Credentials) -> Result<Client> {
     if let Some(pem) = &creds.ca_cert {
         let cert = reqwest::Certificate::from_pem(pem.as_bytes())
             .context("The stored server certificate is invalid. Log in again.")?;
-        builder = builder.add_root_certificate(cert);
+        // That certificate and no other: one a public authority issued
+        // for the same name is not what was pinned.
+        builder = builder
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(cert);
     }
     builder.build().context("Failed to build HTTP client")
 }

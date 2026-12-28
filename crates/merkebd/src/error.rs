@@ -12,8 +12,12 @@ pub enum ApiError {
     NotFound(String),
     Conflict(String),
     TooManyRequests(String),
+    /// The server's disk has no room left.
+    DiskFull,
     Internal(String),
 }
+
+const DISK_FULL: &str = "The server's disk is full, so this could not be stored. Free space on the server (old backups, unused apps) or give it a larger disk, then try again.";
 
 impl ApiError {
     pub fn bad_request(msg: impl Into<String>) -> Self {
@@ -49,6 +53,7 @@ impl fmt::Display for ApiError {
             | ApiError::Conflict(m)
             | ApiError::TooManyRequests(m)
             | ApiError::Internal(m) => f.write_str(m),
+            ApiError::DiskFull => f.write_str(DISK_FULL),
         }
     }
 }
@@ -62,6 +67,7 @@ impl ResponseError for ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::DiskFull => StatusCode::INSUFFICIENT_STORAGE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -83,6 +89,14 @@ impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
         match err {
             sqlx::Error::RowNotFound => ApiError::not_found("Not found"),
+            // SQLite's "database or disk is full".
+            sqlx::Error::Database(ref database)
+                if database.code().as_deref() == Some("13")
+                    || database.message().contains("disk is full") =>
+            {
+                eprintln!("the disk is full: {database}");
+                ApiError::DiskFull
+            }
             other => ApiError::internal(other),
         }
     }
@@ -90,6 +104,10 @@ impl From<sqlx::Error> for ApiError {
 
 impl From<std::io::Error> for ApiError {
     fn from(err: std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::StorageFull {
+            eprintln!("the disk is full: {err}");
+            return ApiError::DiskFull;
+        }
         ApiError::internal(err)
     }
 }

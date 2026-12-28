@@ -183,12 +183,12 @@ fn offer_from(
 
     // A project's services often share one `.env` in the project's root.
     // Of that one, a service gets what its own code reads.
-    if let Some(root) = dir.parent()
-        && matches!(project::load(root), Ok(Some(_)))
+    if let Some((root, _, name)) = project::find(dir)
+        && name != project::ROOT
     {
-        let (shared, shared_files) = dotenv::load(root);
+        let (shared, shared_files) = dotenv::load(&root);
         if !shared.is_empty() {
-            let source = project::source_text(dir);
+            let source = project::source_text(dir, &[]);
             let mut used = false;
             for (name, value) in shared {
                 if !variables.contains_key(&name) && source.contains(&name) {
@@ -197,7 +197,8 @@ fn offer_from(
                 }
             }
             if used {
-                files.extend(shared_files.iter().map(|file| format!("../{file}")));
+                let up = "../".repeat(name.split('/').count());
+                files.extend(shared_files.iter().map(|file| format!("{up}{file}")));
             }
         }
     }
@@ -568,7 +569,7 @@ async fn prepare(
 }
 
 /// The other services of the project that `config` mounts or refers to,
-/// looked up through the project file in the parent directory.
+/// looked up through the project this app is a service of.
 async fn sibling_apps(
     client: &ApiClient,
     config: &MerkebConfig,
@@ -577,7 +578,7 @@ async fn sibling_apps(
         .mounts
         .iter()
         .flatten()
-        .map(|(_, s)| s.clone())
+        .map(|(_, to)| to.service().to_string())
         .collect();
     for value in config.env.iter().flatten().map(|(_, value)| value) {
         names.extend(project::referenced_services(value));
@@ -588,20 +589,17 @@ async fn sibling_apps(
     }
 
     let here = std::env::current_dir()?;
-    let root = here
-        .parent()
-        .context("This app refers to other services, but it has no parent directory")?;
-    let project = project::load(root)?.with_context(|| {
+    let (root, project, _) = project::find(&here).with_context(|| {
         format!(
-            "merkeb.toml refers to the service(s) {}, but the parent directory is not a merkeb project",
+            "merkeb.toml refers to the service(s) {}, but this directory is not part of a merkeb project: the directory above has no merkeb.toml that lists it under `services`",
             names.iter().cloned().collect::<Vec<_>>().join(", ")
         )
     })?;
     for name in names {
-        if !project.services.contains(&name) {
+        if !project.has(&name) {
             bail!(
                 "merkeb.toml refers to the service '{name}', which the project does not have (it has {})",
-                project.services.join(", ")
+                project.names().join(", ")
             );
         }
         let not_deployed = || {
@@ -609,7 +607,7 @@ async fn sibling_apps(
                 "The service '{name}' has not been deployed yet. Run `merkeb deploy` in the project root to deploy them together."
             )
         };
-        let id = config::load_config_in(&root.join(&name))
+        let id = config::load_config_in(&project.dir(&root, &name))
             .ok()
             .and_then(|sibling| sibling.id)
             .with_context(not_deployed)?;
@@ -636,9 +634,10 @@ async fn release(
         let request = MountsRequest {
             mounts: mounts
                 .iter()
-                .map(|(path, service)| MountTarget {
+                .map(|(path, to)| MountTarget {
                     path: path.clone(),
-                    app: siblings[service].id,
+                    app: siblings[to.service()].id,
+                    strip: to.strip(),
                 })
                 .collect(),
         };
@@ -668,7 +667,15 @@ async fn release(
 
     output::info(&format!("Packing {}…", config.name));
     let dir = std::env::current_dir()?;
-    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir))
+    // The other services of a project that lie inside this app's directory
+    // are apps of their own: they are not part of this one.
+    let apart: Vec<std::path::PathBuf> = config
+        .services
+        .iter()
+        .flatten()
+        .filter_map(|service| service.split('/').next().map(|top| dir.join(top)))
+        .collect();
+    let archive = tokio::task::spawn_blocking(move || pack::pack_project(&dir, &apart))
         .await
         .context("packing failed")??;
     let size_kb = archive.bytes.len() / 1024;
@@ -711,36 +718,54 @@ async fn release(
 
 /// Write the project file and a `merkeb.toml` for each service that has
 /// none, wired to the others, and say what was found.
-fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Result<Project> {
+pub fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Result<Project> {
     let folder = root
         .file_name()
         .context("Could not read the directory name")?
         .to_string_lossy();
     let name = init::app_name_from(&folder);
     let wiring = project::wire(root, &services);
+    let below: Vec<String> = services
+        .iter()
+        .map(|(service, _)| service.clone())
+        .filter(|service| service != project::ROOT)
+        .collect();
+    let root_app = below.len() < services.len();
+
+    // Nothing is written when one of them cannot be deployed as it is.
+    for (service, detected) in &services {
+        if let Some(problem) = &detected.problem {
+            bail!(
+                "{service} ({}) cannot be deployed as it is.\n  {problem}",
+                detected.kind
+            );
+        }
+    }
 
     output::success(&format!("Found {} services in {name}", services.len()));
     let mut notes = Vec::new();
-    for (service, detected) in services
-        .iter()
-        .map(|(service, detected)| (service.clone(), detected.clone()))
-    {
-        let dir = root.join(&service);
+    for (service, detected) in services {
+        let dir = project::service_dir(root, &service);
         println!();
-        output::info(&format!("{service}: {}", detected.kind));
+        if service == project::ROOT {
+            output::info(&format!("{service} (this directory): {}", detected.kind));
+        } else {
+            output::info(&format!("{service}: {}", detected.kind));
+        }
         if dir.join(config::CONFIG_FILE).exists() {
             output::hint("has a merkeb.toml already, which is kept");
             continue;
         }
-        if let Some(problem) = &detected.problem {
-            bail!(
-                "{service} is a {} project, but it cannot be deployed as it is.\n  {problem}",
-                detected.kind
-            );
-        }
         let found_out = detected.clone();
         let mut config = init::config_from(&dir, detected)?;
-        config.name = init::app_name_from(&format!("{name}-{service}"));
+        config.name = if service == project::ROOT {
+            name.clone()
+        } else {
+            init::app_name_from(&format!("{name}-{service}"))
+        };
+        if service == project::ROOT {
+            config.services = Some(below.clone());
+        }
         if let Some(found) = wiring.get(&service) {
             project::apply_wiring(&mut config, found);
             notes.extend(found.notes.iter().cloned());
@@ -755,9 +780,12 @@ fn create_project(root: &Path, services: Vec<(String, detect::Detected)>) -> Res
 
     let project = Project {
         name,
-        services: services.into_iter().map(|(service, _)| service).collect(),
+        services: below,
+        root_app,
     };
-    project::save(root, &project)?;
+    if !root_app {
+        project::save(root, &project)?;
+    }
     println!();
     Ok(project)
 }
@@ -773,8 +801,8 @@ async fn deploy_services(
 ) -> Result<()> {
     let mut prepared = Vec::new();
     let mut shared = Shared::default();
-    for service in &project.services {
-        std::env::set_current_dir(root.join(service))
+    for service in &project.names() {
+        std::env::set_current_dir(project.dir(root, service))
             .with_context(|| format!("Could not enter the service directory '{service}'"))?;
         let (config, app_id) = prepare(client, &options, &mut shared).await?;
         prepared.push((service.clone(), config, app_id));
@@ -782,7 +810,13 @@ async fn deploy_services(
 
     let mut needed = BTreeSet::new();
     for (_, config, _) in &prepared {
-        needed.extend(config.mounts.iter().flatten().map(|(_, s)| s.clone()));
+        needed.extend(
+            config
+                .mounts
+                .iter()
+                .flatten()
+                .map(|(_, to)| to.service().to_string()),
+        );
         for value in config.env.iter().flatten().map(|(_, value)| value) {
             needed.extend(project::referenced_services(value));
         }
@@ -793,7 +827,7 @@ async fn deploy_services(
     for (service, config, app_id) in &prepared {
         println!();
         output::info(&format!("Deploying {service}…"));
-        std::env::set_current_dir(root.join(service))?;
+        std::env::set_current_dir(project.dir(root, service))?;
         if let Some(app) = release(client, config, *app_id, options.no_wait).await? {
             running.push((service.clone(), app));
         }

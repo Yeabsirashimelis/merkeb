@@ -538,6 +538,10 @@ fn detect_node(dir: &Path) -> Detected {
     let builds = package.script("build").is_some();
     if builds {
         steps.push(manager.run("build"));
+    } else if package.script("heroku-postbuild").is_some() {
+        // What the project builds with on another host: often the front
+        // end in a directory below, which the server then serves.
+        steps.push(manager.run("heroku-postbuild"));
     }
     let install = Some(manager.install().to_string());
 
@@ -1362,6 +1366,22 @@ fn port_after(line: &str, marker: &str) -> Option<i64> {
         .filter(|port| ends && (1024..=65535).contains(port))
 }
 
+const LISTENS: &[&str] = &[
+    ".listen(",
+    "ListenAndServe(",
+    ".Run(",
+    ".bind(",
+    "TcpListener::bind(",
+    "port=",
+    "port = ",
+    "port: ",
+];
+
+/// The port a line of code listens on, when it names one.
+pub fn listen_port(line: &str) -> Option<i64> {
+    LISTENS.iter().find_map(|marker| port_after(line, marker))
+}
+
 /// When the code never reads `PORT` and listens on a number written into
 /// it, that number is the port: merkeb cannot move such an app.
 fn fixed_port(dir: &Path, detected: &mut Detected) {
@@ -1385,23 +1405,13 @@ fn fixed_port(dir: &Path, detected: &mut Detected) {
     if files.iter().any(|file| file.contains("PORT")) {
         return;
     }
-    const MARKERS: &[&str] = &[
-        ".listen(",
-        "ListenAndServe(",
-        ".Run(",
-        ".bind(",
-        "TcpListener::bind(",
-        "port=",
-        "port = ",
-        "port: ",
-    ];
     let found = files.iter().find_map(|file| {
         file.lines()
             .filter(|line| {
                 let line = line.trim_start();
                 !(line.starts_with("//") || line.starts_with(['#', '*']))
             })
-            .find_map(|line| MARKERS.iter().find_map(|marker| port_after(line, marker)))
+            .find_map(listen_port)
     });
     if let Some(port) = found {
         detected.port = Some(port);

@@ -64,6 +64,10 @@ pub struct MerkebConfig {
     /// Set by the first deploy. Ties this directory to an app on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
+    /// The other services of the project, when this app is in the root of
+    /// one: the directories below it that are apps of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<String>>,
     /// `postgres` gives the app a PostgreSQL database on its server, created
     /// by the first deploy, with its address in `DATABASE_URL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,11 +75,48 @@ pub struct MerkebConfig {
     /// Paths of this app's address that another service of the project
     /// answers: `"/api" = "backend"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mounts: Option<BTreeMap<String, String>>,
+    pub mounts: Option<BTreeMap<String, MountTo>>,
     /// Environment variables. `${url}` stands for this app's address and
     /// `${service.url}` for that of another service of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
+}
+
+/// What answers a path of an app's address: `"/api" = "backend"`, or
+/// `"/api" = { service = "backend", strip = true }` to pass `/api/users`
+/// on as `/users`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum MountTo {
+    Service(String),
+    Detailed {
+        service: String,
+        #[serde(default)]
+        strip: bool,
+    },
+}
+
+impl MountTo {
+    pub fn new(service: &str, strip: bool) -> Self {
+        if strip {
+            MountTo::Detailed {
+                service: service.to_string(),
+                strip,
+            }
+        } else {
+            MountTo::Service(service.to_string())
+        }
+    }
+
+    pub fn service(&self) -> &str {
+        match self {
+            MountTo::Service(service) | MountTo::Detailed { service, .. } => service,
+        }
+    }
+
+    pub fn strip(&self) -> bool {
+        matches!(self, MountTo::Detailed { strip: true, .. })
+    }
 }
 
 impl MerkebConfig {
@@ -126,7 +167,9 @@ pub fn load_config_in(dir: &Path) -> Result<MerkebConfig> {
     let path = dir.join(CONFIG_FILE);
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    if let Ok(Some(project)) = crate::project::load(dir) {
+    if let Ok(Some(project)) = crate::project::load(dir)
+        && !project.root_app
+    {
         bail!(
             "This is a project with several services ({}). Run this command inside the directory of one of them; only `merkeb deploy` works on all of them at once.",
             project.services.join(", ")
@@ -153,6 +196,7 @@ const SETTINGS: &[&str] = &[
     "worker",
     "persist",
     "id",
+    "services",
     "database",
     "mounts",
     "env",
@@ -404,8 +448,12 @@ A_KEY = "one"
             worker: true,
             persist: vec!["uploads".to_string()],
             id: Some(Uuid::new_v4()),
+            services: Some(vec!["web".to_string()]),
             database: Some("postgres".to_string()),
-            mounts: Some(BTreeMap::from([("/api".to_string(), "api".to_string())])),
+            mounts: Some(BTreeMap::from([
+                ("/api".to_string(), MountTo::new("api", false)),
+                ("/files".to_string(), MountTo::new("files", true)),
+            ])),
             env: Some(BTreeMap::from([("A".to_string(), "b".to_string())])),
         };
         let written: toml::Table = toml::to_string_pretty(&full).unwrap().parse().unwrap();

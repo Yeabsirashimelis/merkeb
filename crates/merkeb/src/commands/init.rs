@@ -2,7 +2,6 @@ use crate::config::{self, CONFIG_FILE, MerkebConfig};
 use crate::detect::{self, Detected};
 use crate::output;
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Turn a directory name into a valid app name: lowercase letters, digits,
@@ -26,11 +25,6 @@ pub fn app_name_from(dir_name: &str) -> String {
     } else {
         name
     }
-}
-
-/// Read `KEY=VALUE` lines from a `.env` file.
-pub fn parse_dotenv(content: &str) -> BTreeMap<String, String> {
-    crate::dotenv::parse(content)
 }
 
 /// The configuration for what was detected in `dir`, named after the
@@ -57,6 +51,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         health_path: None,
         stop_timeout: None,
         id: None,
+        services: None,
         database: detect::database(dir).map(str::to_string),
         mounts: None,
         env: (!detected.env.is_empty()).then_some(detected.env),
@@ -94,7 +89,7 @@ pub fn create_config() -> Result<MerkebConfig> {
     // Nothing is written for a project that could only be run on a guess.
     if let Some(problem) = &detected.problem {
         bail!(
-            "This is a {} project, but it cannot be deployed as it is.\n  {problem}",
+            "This {} project cannot be deployed as it is.\n  {problem}",
             detected.kind
         );
     }
@@ -146,8 +141,16 @@ pub fn describe(config: &MerkebConfig) {
     if config.database.is_some() {
         output::hint("database PostgreSQL (created on the server for you, backed up daily)");
     }
-    for (path, service) in config.mounts.iter().flatten() {
-        output::hint(&format!("serves   {service} under {path}"));
+    for (path, to) in config.mounts.iter().flatten() {
+        output::hint(&format!(
+            "serves   {} under {path}{}",
+            to.service(),
+            if to.strip() {
+                " (passed on without it)"
+            } else {
+                ""
+            }
+        ));
     }
     for (name, value) in config.env.iter().flatten() {
         output::hint(&format!("env      {name} = {value}"));
@@ -158,10 +161,24 @@ pub fn init_project() -> Result<()> {
     if config::config_exists() {
         bail!("{CONFIG_FILE} already exists. Edit it, or delete it to start over.");
     }
+    // A project of several services gets a merkeb.toml for each.
+    let dir = std::env::current_dir()?;
+    let services = crate::project::detect_services(&dir);
+    if !services.is_empty() {
+        crate::commands::deploy::create_project(&dir, services)?;
+        output::hint(
+            "Change anything that is wrong in the merkeb.toml files, then run `merkeb deploy` here to deploy them together.",
+        );
+        return Ok(());
+    }
     let config = create_config()?;
 
     println!();
-    if config.r#static.is_none() && config.port.is_none() && !config.worker {
+    if config.r#static.is_none()
+        && config.port.is_none()
+        && !config.worker
+        && !config.command.contains("$PORT")
+    {
         output::info("Your app must listen on the port in the PORT environment variable.");
         output::hint(
             "If it always listens on a fixed port instead, add `port = <number>` to merkeb.toml.",

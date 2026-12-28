@@ -60,10 +60,14 @@ impl LogSink {
     }
 
     fn send_at(&self, app_id: Uuid, stream: &str, message: impl Into<String>, at: DateTime<Utc>) {
+        let message = message.into();
+        if stream != "system" && is_file_server_chatter(&message) {
+            return;
+        }
         let line = LogLine {
             app_id,
             stream: stream.to_string(),
-            message: shorten(message.into()),
+            message: shorten(message),
             at: Some(at),
         };
         if self.tx.try_send(line).is_err() {
@@ -171,6 +175,25 @@ impl LogSink {
 }
 
 /// Cut a line down to [`MAX_LINE`], on a character boundary.
+/// What the file server of a static site says each time it starts and
+/// stops, which is nothing its owner has to read: Caddy's own notes that
+/// it found its configuration and that the parts merkeb turns off are
+/// off. They are written before its configured log level applies.
+fn is_file_server_chatter(line: &str) -> bool {
+    line.starts_with("{\"level\":")
+        && [
+            "\"msg\":\"using provided configuration\"",
+            "\"msg\":\"admin endpoint disabled\"",
+            "\"msg\":\"automatic HTTPS is completely disabled for server\"",
+            "\"msg\":\"shutting down apps, then terminating\"",
+            "\"msg\":\"exiting; byeee!! ",
+            "\"msg\":\"shutdown complete\"",
+            "\"msg\":\"stopped background certificate maintenance\"",
+        ]
+        .iter()
+        .any(|note| line.contains(note))
+}
+
 fn shorten(mut message: String) -> String {
     if message.len() > MAX_LINE {
         let mut end = MAX_LINE;
@@ -326,6 +349,27 @@ mod tests {
         assert_eq!((first.app_id, first.message.as_str()), (app, "hello"));
         assert_eq!(first.at.unwrap().timestamp(), 1_798_380_000);
         assert!(rx.recv().await.unwrap().message.starts_with("hi"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_file_servers_own_notes_are_not_an_apps_log() {
+        let (logs, mut rx) = LogSink::capture();
+        let app = Uuid::new_v4();
+        for line in [
+            r#"{"level":"info","ts":1798467321.99,"msg":"using provided configuration","config_file":".merkeb-static.caddy","config_adapter":"caddyfile"}"#,
+            r#"{"level":"warn","ts":1798467322.0,"logger":"admin","msg":"admin endpoint disabled"}"#,
+            r#"{"level":"warn","ts":1798467321.9,"msg":"exiting; byeee!! 👋","signal":"SIGTERM"}"#,
+            // Something really went wrong: kept.
+            r#"{"level":"error","ts":1798467322.1,"msg":"listen tcp :10000: bind: address already in use"}"#,
+            // An app that happens to say the same in its own words: kept.
+            "shutdown complete",
+        ] {
+            logs.send(app, "out", line);
+        }
+        let first = rx.recv().await.unwrap();
+        assert!(first.message.contains("address already in use"));
+        assert_eq!(rx.recv().await.unwrap().message, "shutdown complete");
         assert!(rx.try_recv().is_err());
     }
 }

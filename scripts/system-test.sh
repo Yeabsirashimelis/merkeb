@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Uses merkeb the way a person does, against a real Linux machine over SSH:
 # sets it up, deploys a project of several services with a database, backs
-# up, rolls back, reads the audit trail, and uninstalls again.
+# up, rolls back, deploys the way a push to GitHub does, reads the audit
+# trail, and uninstalls again.
 #
 # It installs and removes software on the machine it is pointed at. Run it
 # against a CI runner or a virtual machine made for the purpose, never
@@ -209,6 +210,41 @@ expect "going back does not undo their migrations"
 [ "$(answer 18081 /)" = "version=1 notes=2 greeting=hello" ] \
     || die "after the rollback the API answers: $(answer 18081 /)"
 
+# ── Deploying on a push ────────────────────────────────────────────────────
+step "A push deploys: a runner with only the workflow and its token"
+git -C "$PROJECT" init -q
+git -C "$PROJECT" remote add origin https://github.com/st-nobody/stshop.git
+inside "$PROJECT/api" m github || die "\`merkeb github\` failed"
+expect "Wrote .github/workflows/merkeb.yml"
+# Nothing here is logged in to GitHub, so the token is shown.
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token was not shown"
+workflow="$PROJECT/.github/workflows/merkeb.yml"
+grep -q 'working-directory: "api"' "$workflow" || die "the workflow does not deploy from api"
+# What a runner has: the files, what the workflow says, the secret, no login.
+runner="$WORK/runner"
+mkdir -p "$runner/home"
+cp -R "$PROJECT" "$runner/checkout"
+sed -n '/SERVER_CERTIFICATE: |/,/END CERTIFICATE/p' "$workflow" | sed '1d; s/^ *//' > "$runner/server.pem"
+[ -s "$runner/server.pem" ] || die "the workflow does not hold the server's certificate"
+server="$(sed -n 's/^ *MERKEB_SERVER: "\(.*\)"$/\1/p' "$workflow")"
+[ -n "$server" ] || die "the workflow does not name the server"
+sed -i.bak 's/version=2/version=3/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+pushed() {
+    local status=0
+    said="$(cd "$runner/checkout/api" && MERKEB_HOME="$runner/home" MERKEB_SERVER="$server" \
+        MERKEB_TOKEN="$token" MERKEB_CA_CERT="$runner/server.pem" "$MERKEB" deploy 2>&1 </dev/null)" || status=$?
+    printf '%s\n' "$said" | sed 's/^/    /'
+    return "$status"
+}
+pushed || die "the deploy of the runner failed"
+[ "$(answer 18081 /)" = "version=3 notes=3 greeting=hello" ] \
+    || die "after the push the API answers: $(answer 18081 /)"
+inside "$PROJECT/api" m github --remove || die "\`merkeb github --remove\` failed"
+expect "Removed the access token"
+[ ! -e "$workflow" ] || die "the workflow is still there"
+if pushed; then die "the token still deploys after it was removed"; fi
+
 # ── After a restart, without the control server ────────────────────────────
 step "The apps come back after a restart while the control server is down"
 remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/dev/null; systemctl start merkeb-agent"
@@ -262,4 +298,4 @@ remote '
 [ "$(status_of 18081 /)" != "200" ] || die "an app still answers after uninstall"
 
 rm -rf "$WORK"
-printf '\nPASSED: set up, deployed, backed up, rolled back, restarted, audited, uninstalled.\n'
+printf '\nPASSED: set up, deployed, backed up, rolled back, deployed on a push, restarted, audited, uninstalled.\n'

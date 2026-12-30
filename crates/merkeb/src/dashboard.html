@@ -9,11 +9,13 @@
   --bg: #f6f7f9; --panel: #ffffff; --line: #dfe3e8; --text: #1b1f24; --dim: #5d6672;
   --accent: #1f6feb; --good: #1a7f37; --warn: #9a6700; --bad: #cf222e; --idle: #6e7781;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --series: #257de0;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0f1216; --panel: #171b21; --line: #2b323b; --text: #e6e9ee; --dim: #9aa4b1;
     --accent: #58a6ff; --good: #3fb950; --warn: #d29922; --bad: #f85149; --idle: #8b949e;
+    --series: #338ced;
   }
 }
 * { box-sizing: border-box; }
@@ -66,6 +68,27 @@ form.row input { flex: 1; }
 .logs .sys { color: var(--accent); } .logs .err { color: var(--bad); }
 .logbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--dim); font-size: 13px; }
 .note { color: var(--dim); font-size: 13px; margin: 8px 2px; }
+.ranges { display: flex; gap: 6px; margin-bottom: 12px; }
+.ranges button[aria-pressed="true"] { border-color: var(--text); font-weight: 600; }
+.chart { padding: 14px 16px 10px; margin-bottom: 14px; }
+.chart h2 { margin: 0; }
+.chart .note { margin: 2px 0 0; }
+.stats { display: flex; gap: 32px; margin: 10px 0 8px; flex-wrap: wrap; }
+.stat .k { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--dim); }
+.stat .v { font-size: 20px; font-weight: 600; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; touch-action: pan-y; }
+.plot text { fill: var(--dim); font-size: 11px; }
+.plot .grid { stroke: var(--line); stroke-width: 1; }
+.plot .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.plot .wash { fill: var(--series); opacity: .1; }
+.plot .point { fill: var(--series); }
+.plot .dot { fill: var(--series); stroke: var(--panel); stroke-width: 2; }
+.plot .cross { stroke: var(--dim); stroke-width: 1; }
+.tip { position: absolute; top: -6px; transform: translateX(-50%); pointer-events: none; white-space: nowrap; font-size: 12px; color: var(--dim); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; box-shadow: 0 2px 8px rgba(0,0,0,.14); }
+.tip b { color: var(--text); font-size: 13px; margin-right: 7px; }
+.astable summary { cursor: pointer; color: var(--dim); font-size: 13px; margin: 4px 2px 8px; }
+.scroll { max-height: 300px; overflow: auto; }
 #trouble { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--bad); color: var(--bad); border-radius: 8px; background: var(--panel); white-space: pre-wrap; }
 #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 5; max-width: 420px; }
 .toast { cursor: pointer; padding: 10px 14px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--good); box-shadow: 0 4px 16px rgba(0,0,0,.18); white-space: pre-wrap; }
@@ -329,7 +352,7 @@ function appView(main, id, tab) {
   const buttons = el("div", { class: "actions", hidden: true }, restart, power, remove);
 
   const section = el("section");
-  const tabs = el("div", { class: "tabs" }, ["logs", "releases", "domains", "secrets"].map((name) =>
+  const tabs = el("div", { class: "tabs" }, ["logs", "metrics", "releases", "domains", "secrets"].map((name) =>
     el("a", { href: `#/apps/${id}/${name}`, class: name === tab ? "here" : null, "data-tab": name },
       name[0].toUpperCase() + name.slice(1))));
   main.append(el("a", { class: "back", href: "#/apps" }, "← Apps"),
@@ -356,7 +379,7 @@ function appView(main, id, tab) {
     // What is under a tab speaks of the app by name, so it is put there
     // once the app is known.
     if (!section.hasChildNodes()) {
-      ({ logs: logsTab, releases: releasesTab, domains: domainsTab, secrets: secretsTab })[tab](section, id, () => app);
+      ({ logs: logsTab, metrics: metricsTab, releases: releasesTab, domains: domainsTab, secrets: secretsTab })[tab](section, id, () => app);
     }
   });
 }
@@ -384,6 +407,210 @@ function logsTab(section, id) {
     count.textContent = `${shown} line${shown === 1 ? "" : "s"}`;
     if (follow.checked) lines.scrollTop = lines.scrollHeight;
   });
+}
+
+// ── What an app uses ────────────────────────────────────────────────────────
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, props, ...kids) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [name, value] of Object.entries(props || {})) {
+    if (value === false || value === null || value === undefined) continue;
+    node.setAttribute(name, value);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+// A round number at or above `value`, for the top of a chart.
+function round(value) {
+  if (!(value > 0)) return 1;
+  const power = Math.pow(10, Math.floor(Math.log10(value)));
+  for (const step of [1, 1.5, 2, 3, 4, 5, 6, 8, 10]) if (step * power >= value) return step * power;
+  return 10 * power;
+}
+function roundBytes(value) {
+  const unit = value >= 2 ** 30 ? 2 ** 30 : value >= 2 ** 20 ? 2 ** 20 : 1024;
+  return round(value / unit) * unit;
+}
+const percent = (value) => `${value.toFixed(1)}%`;
+// On an axis, without the digits that say nothing there.
+const plain = (text) => text.replace(/\.0(?=\D|$)/, "");
+const RANGES = [[1, "Hour"], [6, "6 hours"], [24, "Day"], [168, "Week"]];
+let metricsHours = 1;
+
+// The readings in as many steps as there is room to draw, each the highest
+// of its time. A step is never shorter than the minute a reading covers.
+function steps(points, from, to, room) {
+  const length = Math.max(60000, (to - from) / Math.max(1, room));
+  const found = new Map();
+  for (const point of points) {
+    const at = new Date(point.at).getTime();
+    if (at < from || at > to) continue;
+    const step = Math.floor((at - from) / length);
+    const old = found.get(step) || { at: from + step * length, memory: null, cpu: null };
+    old.memory = Math.max(old.memory ?? 0, point.memory);
+    if (point.cpu !== null && point.cpu !== undefined) old.cpu = Math.max(old.cpu ?? 0, point.cpu);
+    found.set(step, old);
+  }
+  return { length, rows: [...found.values()].sort((a, b) => a.at - b.at) };
+}
+
+// One measure over time: a line, with what it was at the pointer.
+function drawChart(plot, { rows, pick, write, top, from, to, length, name, days }) {
+  const width = Math.max(320, plot.clientWidth), height = 180;
+  const left = 62, right = 12, above = 10, below = 24;
+  const x = (at) => left + (at - from) / (to - from) * (width - left - right);
+  const y = (value) => above + (1 - value / top) * (height - above - below);
+  const marks = rows.filter((row) => pick(row) !== null).map((row) => ({ at: row.at, value: pick(row), x: x(row.at), y: y(pick(row)) }));
+  const clock = (at) => new Date(at).toLocaleString([], days
+    ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }
+    : { hour: "2-digit", minute: "2-digit" });
+
+  // The drawing stays the same one when the readings are read again, so
+  // that the pointer and the keyboard keep their place in it.
+  const fresh = !plot.firstChild;
+  const drawing = fresh ? svg("svg", { height, role: "img", tabindex: "0",
+    "aria-label": `${name} over time. The arrow keys read it out.`, "data-test": `chart-${name.toLowerCase()}` }) : plot.firstChild;
+  const tip = fresh ? el("div", { class: "tip", hidden: true, "data-test": "tip" }) : plot.lastChild;
+  if (fresh) plot.append(drawing, tip);
+  const held = plot.held || (plot.held = { marks: [], at: -1 });
+  const pointed = held.marks[held.at];
+  drawing.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  drawing.replaceChildren();
+  for (const share of [0, 0.5, 1]) {
+    drawing.append(
+      svg("line", { class: "grid", x1: left, x2: width - right, y1: y(top * share), y2: y(top * share) }),
+      svg("text", { x: left - 8, y: y(top * share) + 4, "text-anchor": "end" }, plain(write(top * share))));
+  }
+  drawing.append(
+    svg("text", { x: left, y: height - 6, "text-anchor": "start" }, clock(from)),
+    svg("text", { x: (left + width - right) / 2, y: height - 6, "text-anchor": "middle" }, clock((from + to) / 2)),
+    svg("text", { x: width - right, y: height - 6, "text-anchor": "end" }, clock(to)));
+
+  // A stretch without readings (the app was not running) is left open.
+  const apart = Math.max(180000, length * 2.5);
+  const runs = [];
+  for (const mark of marks) {
+    const run = runs[runs.length - 1];
+    if (run && mark.at - run[run.length - 1].at <= apart) run.push(mark); else runs.push([mark]);
+  }
+  const floor = y(0);
+  for (const run of runs) {
+    if (run.length === 1) { drawing.append(svg("circle", { class: "point", cx: run[0].x, cy: run[0].y, r: 2 })); continue; }
+    const path = run.map((mark, index) => `${index ? "L" : "M"}${mark.x.toFixed(1)} ${mark.y.toFixed(1)}`).join(" ");
+    drawing.append(
+      svg("path", { class: "wash", d: `${path} L${run[run.length - 1].x.toFixed(1)} ${floor} L${run[0].x.toFixed(1)} ${floor} Z` }),
+      svg("path", { class: "line", d: path }));
+  }
+
+  const cross = svg("line", { class: "cross", y1: above, y2: floor, hidden: true });
+  const dot = svg("circle", { class: "dot", r: 4, hidden: true });
+  drawing.append(cross, dot);
+  held.marks = marks;
+  held.point = (index) => {
+    held.at = index;
+    const mark = held.marks[index];
+    if (!mark) { cross.setAttribute("hidden", ""); dot.setAttribute("hidden", ""); tip.hidden = true; return; }
+    cross.removeAttribute("hidden"); dot.removeAttribute("hidden");
+    cross.setAttribute("x1", mark.x); cross.setAttribute("x2", mark.x);
+    dot.setAttribute("cx", mark.x); dot.setAttribute("cy", mark.y);
+    tip.replaceChildren(el("b", null, write(mark.value)), new Date(mark.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
+    tip.hidden = false;
+    const scale = plot.clientWidth / width;
+    tip.style.left = `${Math.min(Math.max(mark.x * scale, 70), plot.clientWidth - 70)}px`;
+  };
+  held.width = width;
+  // What was pointed at stays pointed at, by its time.
+  let same = -1;
+  if (pointed) marks.forEach((mark, index) => { if (same < 0 || Math.abs(mark.at - pointed.at) < Math.abs(marks[same].at - pointed.at)) same = index; });
+  held.point(same);
+  if (!fresh) return;
+  const nearest = (event) => {
+    const box = drawing.getBoundingClientRect();
+    const where = (event.clientX - box.left) * held.width / box.width;
+    let best = -1;
+    held.marks.forEach((mark, index) => { if (best < 0 || Math.abs(mark.x - where) < Math.abs(held.marks[best].x - where)) best = index; });
+    held.point(best);
+  };
+  drawing.addEventListener("pointermove", nearest);
+  drawing.addEventListener("pointerdown", nearest);
+  drawing.addEventListener("pointerleave", () => { if (document.activeElement !== drawing) held.point(-1); });
+  drawing.addEventListener("focus", () => { if (held.at < 0) held.point(held.marks.length - 1); });
+  drawing.addEventListener("blur", () => held.point(-1));
+  drawing.addEventListener("keydown", (event) => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (!move || !held.marks.length) return;
+    event.preventDefault();
+    held.point(Math.min(held.marks.length - 1, Math.max(0, (held.at < 0 ? held.marks.length - 1 : held.at) + move)));
+  });
+}
+
+function metricsTab(section, id) {
+  const memory = measure("Memory", "What the app holds in memory.");
+  const cpu = measure("CPU", "The share of one processor the app keeps busy: 200% is two of them.");
+  const none = el("div", { class: "panel empty", "data-test": "no-metrics", hidden: true });
+  const rows = el("tbody");
+  const asTable = el("details", { class: "astable", "data-test": "metrics-table" },
+    el("summary", null, "Show the readings as a table"),
+    el("div", { class: "panel scroll" }, el("table", null,
+      el("thead", null, el("tr", null, el("th", null, "When"), el("th", { class: "right" }, "Memory"), el("th", { class: "right" }, "CPU"))), rows)));
+  let draw = () => {};
+  const ranges = el("div", { class: "ranges", role: "group", "aria-label": "Time shown" }, RANGES.map(([hours, name]) =>
+    el("button", { class: "small", "data-range": hours, "aria-pressed": String(hours === metricsHours), onclick: () => {
+      metricsHours = hours;
+      for (const button of ranges.children) button.setAttribute("aria-pressed", String(Number(button.dataset.range) === hours));
+      load().catch((error) => say(error.message, true));
+    } }, name)));
+  section.append(ranges, none, memory.panel, cpu.panel, asTable,
+    el("p", { class: "note" }, "Read every 20 seconds or so while the app runs, and kept for a week. Each point is the highest reading of its time."));
+
+  function measure(name, about) {
+    const figures = {};
+    const stats = el("div", { class: "stats" }, ["latest", "average", "highest"].map((word) => {
+      figures[word] = el("div", { class: "v", "data-test": `${name.toLowerCase()}-${word}` }, "–");
+      return el("div", { class: "stat" }, el("div", { class: "k" }, word), figures[word]);
+    }));
+    const plot = el("div", { class: "plot" });
+    return { name, figures, plot, panel: el("div", { class: "panel chart" }, el("h2", null, name), el("p", { class: "note" }, about), stats, plot) };
+  }
+  function fill(part, values, write) {
+    const has = values.length > 0;
+    part.figures.latest.textContent = has ? write(values[values.length - 1]) : "–";
+    part.figures.average.textContent = has ? write(values.reduce((sum, value) => sum + value, 0) / values.length) : "–";
+    part.figures.highest.textContent = has ? write(Math.max(...values)) : "–";
+  }
+  async function load() {
+    const hours = metricsHours;
+    const points = await get(`/apps/${id}/metrics?hours=${hours}`);
+    if (hours !== metricsHours) return;
+    const to = Date.now(), from = to - hours * 3600000;
+    const word = RANGES.find(([length]) => length === hours)[1].toLowerCase();
+    none.hidden = points.length > 0;
+    none.textContent = `No readings in the last ${word}. They are taken while the app runs on a Linux server set up by merkeb; a static site has none.`;
+    for (const part of [memory.panel, cpu.panel, asTable]) part.hidden = points.length === 0;
+    if (!points.length) return;
+    fill(memory, points.map((point) => point.memory), bytes);
+    fill(cpu, points.filter((point) => point.cpu !== null).map((point) => point.cpu), percent);
+    draw = () => {
+      const { length, rows: found } = steps(points, from, to, (memory.plot.clientWidth - 74) / 3);
+      const shared = { rows: found, from, to, length, days: hours > 24 };
+      drawChart(memory.plot, { ...shared, name: "Memory", pick: (row) => row.memory, write: bytes,
+        top: roundBytes(Math.max(...found.map((row) => row.memory ?? 0))) });
+      drawChart(cpu.plot, { ...shared, name: "CPU", pick: (row) => row.cpu, write: percent,
+        top: round(Math.max(0, ...found.map((row) => row.cpu ?? 0))) });
+      rows.replaceChildren(...found.slice().reverse().map((row) => el("tr", null,
+        el("td", null, new Date(row.at).toLocaleString()),
+        el("td", { class: "right" }, row.memory === null ? "–" : bytes(row.memory)),
+        el("td", { class: "right" }, row.cpu === null ? "–" : percent(row.cpu)))));
+    };
+    draw();
+  }
+  const mine = showing;
+  const again = () => { if (mine === showing) draw(); else window.removeEventListener("resize", again); };
+  window.addEventListener("resize", again);
+  every(20000, load);
 }
 
 function releasesTab(section, id, app) {
@@ -617,7 +844,7 @@ function activityView(main) {
 // ── Getting around ──────────────────────────────────────────────────────────
 const ROUTES = [
   [/^#\/apps$/, appsView, "apps"],
-  [/^#\/apps\/([0-9a-f-]{36})(?:\/(logs|releases|domains|secrets))?$/, appView, "apps"],
+  [/^#\/apps\/([0-9a-f-]{36})(?:\/(logs|metrics|releases|domains|secrets))?$/, appView, "apps"],
   [/^#\/databases$/, databasesView, "databases"],
   [/^#\/databases\/([a-z0-9_-]+)$/, databaseView, "databases"],
   [/^#\/servers$/, serversView, "servers"],

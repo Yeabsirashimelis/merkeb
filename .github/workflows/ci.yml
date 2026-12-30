@@ -15,8 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both kinds of Mac: Apple silicon (macos-latest) and Intel.
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        # Both kinds of Mac: Apple silicon (macos-15) and Intel. Not
+        # macos-latest: GitHub is short of those runners and a job can wait
+        # for one until it is cancelled.
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

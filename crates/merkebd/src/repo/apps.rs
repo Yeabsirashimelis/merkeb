@@ -759,8 +759,9 @@ mod tests {
         row.0
     }
 
-    /// Deploys and agents write at the same time. With a database on disk
-    /// (several connections), none of them may fail because of the others.
+    /// Deploys and agents write at the same time, many of them. With the
+    /// database on disk, as the server has it, none of them may fail
+    /// because of the others, however slow the disk is.
     #[tokio::test]
     async fn releases_and_logs_can_be_written_concurrently() {
         use crate::repo::logs;
@@ -772,15 +773,15 @@ mod tests {
         let (_, agent_id, app_id) = deployed(&db, "alice", "web", 3000).await;
 
         let mut tasks = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..24 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
-                for _ in 0..15 {
+                for _ in 0..5 {
                     releases::create(&db, app_id, &config(3000)).await.unwrap();
                 }
             }));
         }
-        for _ in 0..8 {
+        for _ in 0..24 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
                 // A line for an unknown app first: it stores nothing, which
@@ -799,7 +800,7 @@ mod tests {
                         at: None,
                     },
                 ];
-                for _ in 0..15 {
+                for _ in 0..5 {
                     assert_eq!(logs::insert_batch(&db, agent_id, &lines).await.unwrap(), 1);
                     apply_report(&db, agent_id, &report(app_id, 1, AppStatus::RUNNING))
                         .await
@@ -811,7 +812,7 @@ mod tests {
             task.await.unwrap();
         }
 
-        // 1 from setup plus 8 x 15, each with its own version number.
+        // 1 from setup plus 24 x 5, each with its own version number.
         let versions: Vec<i64> = releases::list(&db, app_id)
             .await
             .unwrap()

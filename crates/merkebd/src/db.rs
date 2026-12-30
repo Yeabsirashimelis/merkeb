@@ -14,8 +14,15 @@ pub async fn connect(path: &Path) -> Result<Db, sqlx::Error> {
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(10));
 
+    // One connection, which everything takes its turn at. SQLite lets one
+    // writer in at a time and makes the others try again and again with no
+    // queue between them, so with several connections a burst of writes on
+    // a slow disk left one of them waiting until it gave up: "database is
+    // locked", and a deploy failed. Here the turns are taken in the order
+    // they were asked for, and nothing in the server waits on itself.
     let pool = SqlitePoolOptions::new()
-        .max_connections(8)
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(120))
         .connect_with(options)
         .await?;
 

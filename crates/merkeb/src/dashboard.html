@@ -127,6 +127,15 @@ if (opened) {
   sessionStorage.setItem(KEY_NAME, key);
   history.replaceState(null, "", location.pathname + "#/apps");
 }
+// The address of a later run of the command, opened in a tab that still
+// shows an earlier one: the page is not loaded again for it by itself.
+window.addEventListener("hashchange", () => {
+  const again = /^#key=([0-9a-f]+)$/.exec(location.hash);
+  if (!again) return;
+  sessionStorage.setItem(KEY_NAME, again[1]);
+  history.replaceState(null, "", location.pathname + "#/apps");
+  location.reload();
+});
 
 // ── Building the page ───────────────────────────────────────────────────────
 // Everything from the server is put on the page as text.

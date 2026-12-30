@@ -71,16 +71,34 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 /// Send a request as written. Returns the status and the body, or None
 /// when nothing answers.
 fn http_request(port: u16, request: &str) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    try_http_request(port, request).ok()
+}
+
+/// The same, saying what went wrong when nothing usable came back.
+fn try_http_request(port: u16, request: &str) -> Result<(u16, String), String> {
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connecting: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .ok()?;
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let (head, body) = response.split_once("\r\n\r\n")?;
-    let status = head.split_whitespace().nth(1)?.parse().ok()?;
-    Some((status, body.to_string()))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("sending: {e}"))?;
+    let mut response = Vec::new();
+    let read = stream.read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response).to_string();
+    if let Err(e) = read {
+        return Err(format!("reading: {e}, after {response:?}"));
+    }
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("no end of the headers in {response:?}"))?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .ok_or_else(|| format!("no status in {head:?}"))?;
+    Ok((status, body.to_string()))
 }
 
 fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
@@ -422,6 +440,45 @@ fn deploy_lifecycle_through_the_cli() {
         Some("goodbye from the app")
     );
 
+    // ── What the app uses ───────────────────────────────────────────────────
+    // An agent started by hand, as this one is, has nothing to read it from.
+    let out = platform.ok(&app_dir, &["metrics"]);
+    assert!(out.contains("No readings of web in the last hour"), "{out}");
+    let out = platform.merkeb(&app_dir, &["metrics", "--hours", "200"]);
+    assert!(!out.status.success(), "a week is all that is kept");
+    // What an agent on a server set up by merkeb sends with its report.
+    let app_id = fs::read_to_string(app_dir.join("merkeb.toml"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("id = \""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("the app has an id")
+        .to_string();
+    let send_usage = |key: &str, app: &str| {
+        let body = format!(
+            "{{\"proxy\":false,\"apps\":[],\"usage\":[{{\"app_id\":\"{app}\",\"cpu\":12.5,\"memory\":52428800}}]}}"
+        );
+        http_request(
+            platform.api_port,
+            &format!(
+                "POST /agent/report HTTP/1.0\r\nHost: 127.0.0.1\r\nX-Agent-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .expect("the server did not answer")
+    };
+    // Not without the key of the server the app is on.
+    assert_eq!(send_usage("not-the-key", &app_id).0, 401);
+    let out = platform.ok(&app_dir, &["metrics"]);
+    assert!(out.contains("No readings"), "{out}");
+    let (status, answer) = send_usage(&api_key, &app_id);
+    assert_eq!(status, 200, "{answer}");
+    let out = platform.ok(&app_dir, &["metrics"]);
+    assert!(out.contains("web, the last hour: 1 reading"), "{out}");
+    assert!(out.contains("Memory  latest 50 MB"), "{out}");
+    assert!(out.contains("CPU     latest 12.5%"), "{out}");
+    assert!(out.contains('█'), "{out}");
+
     // ── Another app cannot take the same port on the same server ────────────
     let clash_dir = platform.project("clash", app_port);
     let out = platform.merkeb(&clash_dir, &["deploy"]);
@@ -446,7 +503,13 @@ fn deploy_lifecycle_through_the_cli() {
     assert!(out.status.success());
     let out = platform.merkeb_as("bob", &root, &["apps"]);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("web"));
-    for command in [&["status"][..], &["stop"], &["logs"], &["delete", "--yes"]] {
+    for command in [
+        &["status"][..],
+        &["stop"],
+        &["logs"],
+        &["metrics"],
+        &["delete", "--yes"],
+    ] {
         let out = platform.merkeb_as("bob", &app_dir, command);
         assert!(
             !out.status.success(),
@@ -474,27 +537,31 @@ fn deploy_lifecycle_through_the_cli() {
         .stderr(Stdio::null())
         .spawn()
         .expect("start the dashboard");
-    // It prints the address to open it with, which holds the key.
+    // It prints the address to open it with, which holds the key. What it
+    // prints is read for as long as it runs: a program whose output nobody
+    // takes any more is ended by its next line, like any other.
     let key = {
         use std::io::BufRead;
         let printed = std::io::BufReader::new(dashboard.stdout.take().unwrap());
-        printed
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| {
-                line.split_once("#key=")
-                    .map(|(_, key)| key.trim().to_string())
-            })
+        let (found, key) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in printed.lines().map_while(Result::ok) {
+                if let Some((_, key)) = line.split_once("#key=") {
+                    let _ = found.send(key.trim().to_string());
+                }
+            }
+        });
+        key.recv_timeout(Duration::from_secs(60))
             .expect("the dashboard printed no address")
     };
     let here = format!("127.0.0.1:{dashboard_port}");
     let ask = |method: &str, path: &str, host: &str, key: Option<&str>| {
         let key = key.map_or(String::new(), |key| format!("X-Merkeb-Key: {key}\r\n"));
-        http_request(
+        try_http_request(
             dashboard_port,
             &format!("{method} {path} HTTP/1.0\r\nHost: {host}\r\n{key}Content-Length: 0\r\n\r\n"),
         )
-        .expect("the dashboard did not answer")
+        .unwrap_or_else(|why| panic!("the dashboard did not answer {method} {path}: {why}"))
     };
     let (status, page) = ask("GET", "/", &here, None);
     assert_eq!(status, 200);
@@ -533,6 +600,18 @@ fn deploy_lifecycle_through_the_cli() {
         "the dashboard's start to reach the app",
         Duration::from_secs(60),
         || http_get(app_port, "/"),
+    );
+    // What the app uses, as the page asks for it.
+    let (status, used) = ask(
+        "GET",
+        &format!("/api/apps/{id}/metrics?hours=1"),
+        &here,
+        Some(&key),
+    );
+    assert_eq!(status, 200, "{used}");
+    assert!(
+        used.contains("\"cpu\":12.5") && used.contains("\"memory\":52428800"),
+        "{used}"
     );
     // A refusal of the server arrives as the server gave it.
     let (status, missing) = ask(

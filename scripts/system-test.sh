@@ -249,6 +249,31 @@ expect "Removed the access token"
 [ ! -e "$workflow" ] || die "the workflow is still there"
 if pushed; then die "the token still deploys after it was removed"; fi
 
+# ── What the apps use ──────────────────────────────────────────────────────
+step "What an app uses is read from the machine"
+# Memory with the first reading, the processor with the second: it is the
+# share of the time between two.
+measured=""
+for _ in $(seq 1 40); do
+    inside "$PROJECT/api" m metrics >/dev/null || die "\`merkeb metrics\` failed"
+    case "$said" in *"CPU     latest"*) measured=yes; break ;; esac
+    sleep 5
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ -n "$measured" ] || die "no reading of the processor arrived"
+printf '%s\n' "$said" | grep -Eq 'Memory  latest [1-9][0-9.]* (MB|GB)' \
+    || die "the memory of a running Python server is not a few megabytes"
+printf '%s\n' "$said" | grep -Eq 'CPU     latest [0-9]+\.[0-9]%' \
+    || die "the processor use is not a share"
+# What is counted is what the kernel counts for the app's own unit.
+counted="$(remote 'cat /sys/fs/cgroup/merkeb.slice/merkeb-apps.slice/merkeb-app-*/memory.current | wc -l')"
+[ "${counted:-0}" -ge 1 ] || die "the kernel keeps no count for the app units"
+# A site is served by the proxy: it has no process of its own to measure.
+inside "$PROJECT/web" m metrics || die "\`merkeb metrics\` failed for the site"
+expect "No readings of stshop-web"
+inside "$PROJECT/api" refused metrics --hours 500
+expect "kept for a week"
+
 # ── The dashboard ──────────────────────────────────────────────────────────
 # Where a browser and scripts/dashboard-test.mjs can be run (DASHBOARD_TEST).
 if [ "${DASHBOARD_TEST:-}" = "yes" ]; then

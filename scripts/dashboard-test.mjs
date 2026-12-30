@@ -99,6 +99,16 @@ await step("without the key, or with another, it shows nothing", async () => {
   }
 });
 
+await step("the address of a later run opens in a tab that still shows an earlier one", async () => {
+  await page.evaluate(() => sessionStorage.setItem("merkeb-key", "0".repeat(64)));
+  await page.reload();
+  await page.locator('[data-test="stopped"]').waitFor();
+  await page.goto(url);
+  await page.locator('table[data-test="apps"]').waitFor({ state: "attached" });
+  await page.waitForURL(/#\/apps$/);
+  assert.equal(await page.locator('[data-test="stopped"]').count(), 0);
+});
+
 if (role === "user") {
   await step("somebody who is not an administrator is not shown the activity", async () => {
     await page.locator("#nav a", { hasText: "Servers" }).waitFor();
@@ -130,6 +140,41 @@ if (role === "user") {
     assert.equal(await logs().locator("img").count(), 0, "output became part of the page");
     assert.equal(await page.evaluate(() => window.hacked), undefined, "output ran as a script");
     await logs().getByText("secret is not set").first().waitFor();
+  });
+
+  await step("what the app uses is drawn, and read out at the pointer and by the keyboard", async () => {
+    await tab("metrics");
+    const figure = (name, pattern) => page.waitForFunction(
+      ([test, source]) => new RegExp(source).test(document.querySelector(`[data-test="${test}"]`)?.textContent || ""),
+      [name, pattern], { timeout: LONG });
+    await figure("memory-latest", "^[1-9][0-9.]* (KB|MB|GB)$");
+    await figure("memory-highest", "^[1-9][0-9.]* (KB|MB|GB)$");
+    // The processor's share needs two readings.
+    await figure("cpu-latest", "^[0-9]+\\.[0-9]%$");
+    for (const name of ["memory", "cpu"]) {
+      const chart = page.locator(`[data-test="chart-${name}"]`);
+      const tip = page.locator(".plot", { has: chart }).locator('[data-test="tip"]');
+      await chart.locator(".line, .point").first().waitFor({ state: "attached" });
+      await chart.hover();
+      await tip.waitFor();
+      assert.match(await tip.innerText(), name === "cpu" ? /[0-9]%/ : /(KB|MB|GB)/);
+      await page.mouse.move(0, 0);
+      await tip.waitFor({ state: "hidden" });
+      await chart.focus();
+      await page.keyboard.press("ArrowLeft");
+      await tip.waitFor();
+      await chart.blur();
+      await tip.waitFor({ state: "hidden" });
+    }
+    await page.locator('[data-test="metrics-table"] summary').click();
+    await page.locator('[data-test="metrics-table"] tbody tr').first().waitFor();
+    // A longer time holds the same readings, and no fewer.
+    await page.locator('[data-range="168"]').click();
+    await page.locator('[data-range="168"][aria-pressed="true"]').waitFor();
+    await figure("memory-latest", "^[1-9][0-9.]* (KB|MB|GB)$");
+    await page.locator('[data-test="chart-memory"] .line, [data-test="chart-memory"] .point').first().waitFor({ state: "attached" });
+    assert.equal(await page.locator('[data-test="no-metrics"]').isVisible(), false);
+    assert.equal(await page.locator("#trouble").count(), 0, "the page reports a problem");
   });
 
   await step("a secret is saved, reaches the app, and is never shown", async () => {

@@ -1,8 +1,8 @@
 //! How much processor time and memory each app uses, read from the
 //! accounting Linux keeps for the app's systemd units.
 //!
-//! An app without a unit has none to read: one that is not running, a
-//! static site the proxy serves, or any app of an agent started by hand.
+//! An app without a unit has none to read: one that is not running, or
+//! any app of an agent started by hand.
 
 use crate::launch::{APPS_SLICE, unit_prefix};
 use shared::AppUsage;

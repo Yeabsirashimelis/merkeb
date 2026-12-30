@@ -137,7 +137,7 @@ pub async fn show(hours: i64) -> Result<()> {
             period(hours)
         ));
         output::hint(
-            "They are taken every 20 seconds or so while the app runs, on a Linux server set up by merkeb. A static site has none: the proxy serves it.",
+            "They are taken every 20 seconds or so while the app runs, on a Linux server set up by merkeb.",
         );
         return Ok(());
     }

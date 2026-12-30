@@ -341,8 +341,7 @@ so from the count the Linux kernel keeps for it, and keeps the highest
 reading of each minute for a week. `--hours 24` shows a day, `--hours 168`
 the week. CPU is the share of one processor: 200% is two kept busy. Where
 the app was not running the chart is empty. The dashboard draws the same
-readings. A static site has none, because the proxy serves it, and neither
-has an app on a server whose agent was started by hand.
+readings. An app on a server whose agent was started by hand has none.
 
 ### The dashboard
 

@@ -597,7 +597,7 @@ function metricsTab(section, id) {
     const to = Date.now(), from = to - hours * 3600000;
     const word = RANGES.find(([length]) => length === hours)[1].toLowerCase();
     none.hidden = points.length > 0;
-    none.textContent = `No readings in the last ${word}. They are taken while the app runs on a Linux server set up by merkeb; a static site has none.`;
+    none.textContent = `No readings in the last ${word}. They are taken while the app runs, on a Linux server set up by merkeb.`;
     for (const part of [memory.panel, cpu.panel, asTable]) part.hidden = points.length === 0;
     if (!points.length) return;
     fill(memory, points.map((point) => point.memory), bytes);

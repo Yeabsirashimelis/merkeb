@@ -93,6 +93,8 @@ to use the features listed as done.
 - [x] Each user sees and controls only their own apps and databases, on
       the servers they were let onto (`merkeb server grant`)
 - [x] Access tokens for scripts and CI (`merkeb token`)
+- [x] Deploying on every push to GitHub, set up by one command
+      (`merkeb github`)
 - [x] Password changes, resets, and a limit on wrong guesses
 - [x] An audit record of every change (`merkeb audit`)
 - [x] The stored login encrypted on Windows
@@ -123,4 +125,3 @@ to use the features listed as done.
 - [ ] Scheduled jobs
 - [ ] Several instances of one app, across servers
 - [ ] Log retention settings and log search
-- [ ] Deploying from a Git push

@@ -120,6 +120,41 @@ impl ApiClient {
         &self.base
     }
 
+    /// Pass a request on and give back the server's answer as it is, a
+    /// refusal included. The dashboard's page talks to the server this way.
+    pub async fn forward(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut builder = self.request(method, path);
+        if let Some(body) = body {
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        match self.send(builder).await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let body = response
+                    .bytes()
+                    .await
+                    .context("The server's answer broke off")?;
+                Ok((status, body.to_vec()))
+            }
+            Err(e) => match e.downcast_ref::<ApiFailure>() {
+                Some(refused) => Ok((
+                    refused.status.as_u16(),
+                    serde_json::to_vec(&ErrorBody {
+                        error: refused.message.clone(),
+                    })?,
+                )),
+                None => Err(e),
+            },
+        }
+    }
+
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let mut builder = self
             .http

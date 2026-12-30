@@ -19,6 +19,9 @@
 #   ADDRESS    address this computer reaches the machine's API at
 #              (default: the host in TARGET)
 #   MERKEB     the merkeb program to test (default: merkeb)
+#   DASHBOARD_TEST  `yes` to click through the dashboard in a browser as
+#              well; needs Node.js with the `playwright` package and its
+#              Chromium
 #
 # shellcheck disable=SC2016  # what runs on the machine is quoted to expand there
 set -euo pipefail
@@ -29,6 +32,7 @@ set -euo pipefail
 }
 : "${TARGET:?TARGET is not set (user@host)}"
 MERKEB="${MERKEB:-merkeb}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 HOST="${TARGET#*@}"
 ADDRESS="${ADDRESS:-$HOST}"
 
@@ -244,6 +248,85 @@ inside "$PROJECT/api" m github --remove || die "\`merkeb github --remove\` faile
 expect "Removed the access token"
 [ ! -e "$workflow" ] || die "the workflow is still there"
 if pushed; then die "the token still deploys after it was removed"; fi
+
+# ── The dashboard ──────────────────────────────────────────────────────────
+# Where a browser and scripts/dashboard-test.mjs can be run (DASHBOARD_TEST).
+if [ "${DASHBOARD_TEST:-}" = "yes" ]; then
+    step "The dashboard: an app to use up, with two releases and a database"
+    DASH="$WORK/stdash"
+    mkdir -p "$DASH"
+    cat > "$DASH/server.py" <<'EOF'
+import http.server, os
+
+# The dashboard has to show this as the text it is.
+print('<img src=x onerror="window.hacked=1">', flush=True)
+print("secret is set" if os.environ.get("DASH_SECRET") else "secret is not set", flush=True)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"dash 1")
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+    cat > "$DASH/merkeb.toml" <<'EOF'
+name = "st-dash"
+runtime = "system"
+command = "python3 server.py"
+database = "postgres"
+EOF
+    inside "$DASH" m deploy || die "deploying the dashboard's app failed"
+    sed -i.bak 's/dash 1/dash 2/' "$DASH/server.py" && rm -f "$DASH/server.py.bak"
+    inside "$DASH" m deploy || die "the second deploy of the dashboard's app failed"
+
+    # Start the dashboard of the login in $1 on port $2: its address is then
+    # in $dashboard_url and its process in $dashboard_pid.
+    dashboard_url=""
+    dashboard_pid=""
+    open_dashboard() {
+        MERKEB_HOME="$1" "$MERKEB" dashboard --no-open --port "$2" > "$WORK/dashboard-$2.out" 2>&1 &
+        dashboard_pid=$!
+        for _ in $(seq 1 30); do
+            dashboard_url="$(grep -o "http://127.0.0.1:$2/#key=[0-9a-f]*" "$WORK/dashboard-$2.out" | head -n 1 || true)"
+            [ -z "$dashboard_url" ] || return 0
+            sleep 1
+        done
+        sed 's/^/    /' "$WORK/dashboard-$2.out"
+        die "the dashboard did not start"
+    }
+    close_dashboard() {
+        kill "$dashboard_pid" 2>/dev/null || true
+        wait "$dashboard_pid" 2>/dev/null || true
+        if curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$1/"; then
+            die "the dashboard still answers after it was stopped"
+        fi
+    }
+
+    step "The dashboard, clicked through in a browser"
+    open_dashboard "$MERKEB_HOME" 4790
+    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash node "$HERE/dashboard-test.mjs"; then
+        close_dashboard 4790
+        die "the dashboard does not work"
+    fi
+    close_dashboard 4790
+    m apps || die "could not list apps"
+    case "$said" in *st-dash*) die "the app deleted in the dashboard is still there" ;; esac
+
+    step "The dashboard of somebody who is not an administrator"
+    MERKEB_NEW_PASSWORD="$MERKEB_PASSWORD" m user add -u st-user || die "could not add a user"
+    MERKEB_HOME="$WORK/user-home" m login -u st-user --server "$server" --ca-cert "$runner/server.pem" \
+        || die "the user could not log in"
+    open_dashboard "$WORK/user-home" 4791
+    if ! DASHBOARD_URL="$dashboard_url" ROLE=user node "$HERE/dashboard-test.mjs"; then
+        close_dashboard 4791
+        die "the dashboard of a user does not work"
+    fi
+    close_dashboard 4791
+fi
 
 # ── After a restart, without the control server ────────────────────────────
 step "The apps come back after a restart while the control server is down"

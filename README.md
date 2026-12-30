@@ -184,6 +184,7 @@ have 100 domains.
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
 | `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait` |
 | `merkeb github [--branch name]` / `--remove` | [Deploy on every push](#deploying-on-every-push) to GitHub |
+| `merkeb dashboard [--port n] [--no-open]` | [The dashboard](#the-dashboard): everything in your browser |
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
@@ -318,6 +319,47 @@ encrypted secrets:
 `--import-env` stores them without asking, `--no-import-env` leaves the
 files alone, and without a terminal (in CI) nothing is stored unless
 `--import-env` is given.
+
+### The dashboard
+
+`merkeb dashboard` opens your apps, databases and servers in the browser:
+
+```console
+$ merkeb dashboard
+✔ The dashboard of https://203.0.113.10:8443 is at http://127.0.0.1:4770
+→ It is open in your browser. To open it again:
+  http://127.0.0.1:4770/#key=…
+  It answers only this computer, and stops when you press Ctrl+C.
+```
+
+- **Apps**: status, release, address and server of each; its output as it
+  is written; restart, stop, start and delete; its releases, and going
+  back to one; its domains and secrets.
+- **Databases**: status, the apps that use each, its backups; back up now,
+  put a backup back, delete.
+- **Servers**: which are online, what they run, when they were last heard.
+- **Activity** (administrators): who did what.
+
+What cannot be undone asks for the name to be typed first. Deploying stays
+with `merkeb deploy` and with [pushes](#deploying-on-every-push): it
+uploads a directory, which a page cannot do.
+
+The page is served by the `merkeb` program on your own computer, for as
+long as the command runs, and talks to the server through it with the
+login the CLI has. So there is nothing to log in to, and the server gets
+no web page and no new port:
+
+- it answers only requests from this computer (`127.0.0.1`);
+- the address it prints holds a key, made anew on every run, without
+  which it shows nothing. The browser keeps the key for that tab only and
+  takes it out of the address;
+- a page of another site open in the same browser cannot use it: requests
+  without the key, from another site, or under another name for this
+  computer are refused;
+- secret values and database addresses are never sent to the page.
+
+`--port` picks the port (4770 unless taken) and `--no-open` prints the
+address without opening a browser.
 
 ### Deploying on every push
 

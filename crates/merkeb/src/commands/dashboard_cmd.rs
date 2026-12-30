@@ -150,9 +150,9 @@ impl Door {
         // The part after /api is the server's own path.
         let target = &asked.url["/api".len()..];
         let target_path = &path["/api".len()..];
-        // What agents say to the server is not for a browser, and a path
-        // that walks upwards could end there.
-        if target_path.starts_with("/agent")
+        // Only what the page asks for is passed on, and a path that walks
+        // upwards could end somewhere else.
+        if !allowed(&method, target_path)
             || target_path
                 .split('/')
                 .any(|part| part == ".." || part == ".")
@@ -171,6 +171,35 @@ impl Door {
             Err(e) => refusal(502, &format!("{e:#}")),
         }
     }
+}
+
+/// Whether this is a request the page makes. What it never asks for is
+/// passed on for nobody: the addresses of databases, access tokens, keys,
+/// other people's accounts, and what agents say to the server.
+fn allowed(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        (method.as_str(), parts.as_slice()),
+        ("GET", ["apps" | "databases" | "servers" | "audit"])
+            | ("GET" | "DELETE", ["apps" | "databases", _])
+            | (
+                "GET",
+                ["apps", _, "logs" | "releases" | "domains" | "secrets"]
+            )
+            | (
+                "POST",
+                [
+                    "apps",
+                    _,
+                    "start" | "stop" | "restart" | "rollback" | "domains"
+                ]
+            )
+            | ("PUT" | "DELETE", ["apps", _, "secrets", _])
+            | ("DELETE", ["apps", _, "domains", _])
+            | ("GET" | "POST", ["databases", _, "backups"])
+            | ("GET", ["databases", _, "backups" | "restores", _])
+            | ("POST", ["databases", _, "restores"])
+    )
 }
 
 /// Open an address in the browser the person uses.
@@ -495,6 +524,75 @@ mod tests {
                 door().answer(asked("GET", url), &untouched).status,
                 403,
                 "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_page_never_asks_for_is_passed_on_for_nobody() {
+        for (method, url) in [
+            // The address of a database, with its password.
+            ("GET", "/api/databases/shop/url"),
+            // A new access token, a new server's key, the key to backups.
+            ("POST", "/api/auth/tokens"),
+            ("POST", "/api/servers"),
+            ("GET", "/api/offsite/key"),
+            ("GET", "/api/snapshot"),
+            ("GET", "/api/databases/shop/backups/1/file"),
+            // Other people's accounts.
+            ("GET", "/api/users"),
+            ("PUT", "/api/users/ada/password"),
+            ("POST", "/api/auth/password"),
+            ("DELETE", "/api/servers/main"),
+            ("POST", "/api/apps"),
+            ("POST", "/api/apps/1/releases"),
+        ] {
+            assert_eq!(
+                door().answer(asked(method, url), &untouched).status,
+                403,
+                "{method} {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_request_of_the_page_is_one_it_may_make() {
+        // Each call the page makes: api("POST", `/apps/${id}/stop`) and
+        // get(`/apps/${id}`), with what is filled in replaced by a word.
+        let call = |text: &str, start: &str, method: &str| -> Vec<(String, String)> {
+            text.split(start)
+                .skip(1)
+                .filter_map(|rest| {
+                    let (method, rest) = match method {
+                        "" => {
+                            let (method, rest) = rest.split_once("\", ")?;
+                            (method.to_string(), rest)
+                        }
+                        method => (method.to_string(), rest),
+                    };
+                    let quote = rest.chars().next()?;
+                    let path = rest[1..].split(quote).next()?;
+                    let path = path.split('?').next()?;
+                    let mut plain = String::new();
+                    let mut rest = path;
+                    while let Some((before, after)) = rest.split_once("${") {
+                        plain.push_str(before);
+                        plain.push('x');
+                        rest = after.split_once('}')?.1;
+                    }
+                    plain.push_str(rest);
+                    Some((method, plain))
+                })
+                .collect()
+        };
+        let mut calls = call(PAGE, "api(\"", "");
+        calls.extend(call(PAGE, "get(", "GET"));
+        calls.retain(|(_, path)| path.starts_with('/') && !path.starts_with("/local/"));
+        assert!(calls.len() >= 20, "{calls:?}");
+        for (method, path) in calls {
+            assert!(
+                allowed(&method.parse().unwrap(), &path),
+                "the page asks for {method} {path}, which is not passed on"
             );
         }
     }

@@ -59,12 +59,25 @@ jobs:
           cat ~/.ssh/system-test.pub >> ~/.ssh/authorized_keys
           chmod 600 ~/.ssh/authorized_keys
           ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
+      # The dashboard is clicked through in a real browser.
+      - name: Install a browser for the dashboard's test
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
+          DASHBOARD_TEST: "yes"
         run: |
           TARGET="$USER@127.0.0.1" IDENTITY="$HOME/.ssh/system-test" BIN=target/release \
             MERKEB="$PWD/target/release/merkeb" bash scripts/system-test.sh
+      - name: Keep what the dashboard looked like when its test failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-${{ matrix.os }}
+          path: dashboard-test-failure.png
+          if-no-files-found: ignore
 
   # The same on the other distributions the installer has code for, each
   # booted with systemd in a container.

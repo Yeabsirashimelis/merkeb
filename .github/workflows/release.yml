@@ -4,9 +4,13 @@ name: Release
 # publishes a GitHub release that the install scripts, `merkeb upgrade` and
 # `merkeb setup` download. Nothing is published unless all of it worked, so
 # "the latest release" is never one with programs missing.
+#
+# Run by hand from the Actions page it is a rehearsal: everything is built,
+# packed, run and checksummed as for a release, and nothing is published.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check that the tag matches the crate version
+        if: github.ref_type == 'tag'
         run: |
           version="${GITHUB_REF_NAME#v}"
           for crate in merkeb merkebd agent shared; do
@@ -30,6 +35,7 @@ jobs:
             fi
           done
       - name: Check that the tag is on master
+        if: github.ref_type == 'tag'
         run: |
           git fetch --quiet origin master
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
@@ -59,7 +65,7 @@ jobs:
             os: macos-15-intel
             target: x86_64-apple-darwin
           - name: macos-aarch64
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
           - name: windows-x86_64
             os: windows-latest
@@ -80,19 +86,22 @@ jobs:
         shell: bash
         run: |
           asset="merkeb-${{ matrix.name }}.tar.gz"
+          # A path from bash itself: tar reads the "D:" of a Windows path
+          # as the name of another machine.
           mkdir -p dist
+          dist="$PWD/dist"
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            tar -czf "$GITHUB_WORKSPACE/dist/$asset" merkeb.exe merkebd.exe merkeb-agent.exe
+            tar -czf "$dist/$asset" merkeb.exe merkebd.exe merkeb-agent.exe
           else
-            tar -czf "$GITHUB_WORKSPACE/dist/$asset" merkeb merkebd merkeb-agent
+            tar -czf "$dist/$asset" merkeb merkebd merkeb-agent
           fi
       # The program that was built has to at least run.
       - name: Run what was built
         shell: bash
         run: |
           mkdir -p try && tar -xzf "dist/merkeb-${{ matrix.name }}.tar.gz" -C try
-          version="${GITHUB_REF_NAME#v}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/merkeb/Cargo.toml | head -n 1)"
           for program in merkeb merkebd merkeb-agent; do
             printed="$("try/$program" --version)"
             echo "$printed"
@@ -136,6 +145,7 @@ jobs:
       # A signed record, kept by GitHub, that these files were built by this
       # workflow from this commit: `gh attestation verify <file> --repo <repo>`.
       - uses: actions/attest-build-provenance@v2
+        if: github.ref_type == 'tag'
         with:
           subject-path: |
             dist/*.tar.gz
@@ -144,6 +154,7 @@ jobs:
       # Made as a draft with everything in it, then published in one step:
       # it is the latest release only once it is whole.
       - name: Publish the release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

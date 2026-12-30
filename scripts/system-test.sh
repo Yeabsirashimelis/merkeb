@@ -268,9 +268,6 @@ for service in api web; do
     printf '%s\n' "$said" | grep -Eq 'CPU     latest [0-9]+\.[0-9]%' \
         || die "the processor use of $service is not a share"
 done
-# What is counted is what the kernel counts for the app's own unit.
-counted="$(remote 'cat /sys/fs/cgroup/merkeb.slice/merkeb-apps.slice/merkeb-app-*/memory.current | wc -l')"
-[ "${counted:-0}" -ge 1 ] || die "the kernel keeps no count for the app units"
 inside "$PROJECT/api" refused metrics --hours 500
 expect "kept for a week"
 

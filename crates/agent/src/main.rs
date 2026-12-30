@@ -48,13 +48,13 @@ struct Supervised {
 /// Send the state of this machine and its apps whenever it changes.
 async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
-    let mut sampler = metrics::Sampler::new(metrics::apps_accounting());
+    let mut sampler = metrics::Sampler::new();
     loop {
         let apps = reports.snapshot();
         let now = Instant::now();
         let usage = apps
             .iter()
-            .filter_map(|app| sampler.sample(app.app_id, now))
+            .filter_map(|app| sampler.sample(app.app_id, app.pid, now))
             .collect();
         let report = AgentReport {
             hostname: Some(hostname.clone()),

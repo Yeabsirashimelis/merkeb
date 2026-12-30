@@ -82,7 +82,9 @@ await step("it opens, and the key leaves the address", async () => {
   await page.goto(url);
   await page.waitForURL(/#\/apps$/);
   assert.ok(!page.url().includes("key="), "the key is still in the address");
-  await page.locator('table[data-test="apps"]').waitFor();
+  // The list of apps, which for a new account is empty.
+  await page.locator('table[data-test="apps"]').waitFor({ state: "attached" });
+  await page.locator("#who", { hasText: " on http" }).waitFor();
 });
 
 await step("without the key, or with another, it shows nothing", async () => {

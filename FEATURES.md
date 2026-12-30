@@ -95,6 +95,9 @@ to use the features listed as done.
 - [x] Access tokens for scripts and CI (`merkeb token`)
 - [x] Deploying on every push to GitHub, set up by one command
       (`merkeb github`)
+- [x] A dashboard in the browser, served from your own computer with the
+      CLI's login, so the server gets no web page to guard
+      (`merkeb dashboard`)
 - [x] Password changes, resets, and a limit on wrong guesses
 - [x] An audit record of every change (`merkeb audit`)
 - [x] The stored login encrypted on Windows
@@ -118,7 +121,6 @@ to use the features listed as done.
 - [ ] Databases other than PostgreSQL
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
-- [ ] Web dashboard
 - [ ] CPU and memory metrics per app
 - [ ] Teams and roles beyond administrator and user
 - [ ] Docker images as an alternative to running processes directly

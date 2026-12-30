@@ -247,6 +247,12 @@ pub enum Commands {
     Stop,
     /// Restart the app without uploading new code
     Restart,
+    /// Show how much memory and processor the app uses
+    Metrics {
+        /// How many hours back to show, up to the week that is kept
+        #[arg(long, default_value_t = 1)]
+        hours: i64,
+    },
     /// List the releases kept on the server
     Releases,
     /// Go back to an earlier release without uploading anything

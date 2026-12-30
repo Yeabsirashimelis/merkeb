@@ -109,6 +109,10 @@ pub async fn report(
     for app in &body.apps {
         applied += apps::apply_report(&state.db, agent.id, app).await?;
     }
+    let now = chrono::Utc::now();
+    for usage in &body.usage {
+        crate::repo::metrics::record(&state.db, agent.id, usage, now).await?;
+    }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "applied": applied })))
 }
 

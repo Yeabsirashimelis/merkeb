@@ -550,6 +550,26 @@ pub struct AppReport {
     pub port: Option<i64>,
 }
 
+/// What an app uses, as an agent read it.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct AppUsage {
+    pub app_id: Uuid,
+    /// The share of one processor it kept busy since the reading before:
+    /// 100 is one processor, 200 two. `None` when there is no reading
+    /// before to measure from.
+    pub cpu: Option<f64>,
+    /// Its memory, in bytes.
+    pub memory: i64,
+}
+
+/// What an app used in one minute: the highest of that minute's readings.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct MetricPoint {
+    pub at: DateTime<Utc>,
+    pub cpu: Option<f64>,
+    pub memory: i64,
+}
+
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub struct AgentReport {
     pub hostname: Option<String>,
@@ -560,6 +580,9 @@ pub struct AgentReport {
     #[serde(default)]
     pub proxy: bool,
     pub apps: Vec<AppReport>,
+    /// What the apps use, of those it can be read for.
+    #[serde(default)]
+    pub usage: Vec<AppUsage>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

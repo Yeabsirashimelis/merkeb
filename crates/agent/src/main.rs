@@ -4,6 +4,7 @@ mod config;
 mod database;
 mod launch;
 mod logs;
+mod metrics;
 mod process;
 mod proxy;
 mod release;
@@ -47,14 +48,22 @@ struct Supervised {
 /// Send the state of this machine and its apps whenever it changes.
 async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
+    let mut sampler = metrics::Sampler::new(metrics::apps_accounting());
     loop {
+        let apps = reports.snapshot();
+        let now = Instant::now();
+        let usage = apps
+            .iter()
+            .filter_map(|app| sampler.sample(app.app_id, now))
+            .collect();
         let report = AgentReport {
             hostname: Some(hostname.clone()),
             os: Some(std::env::consts::OS.to_string()),
             arch: Some(std::env::consts::ARCH.to_string()),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             proxy,
-            apps: reports.snapshot(),
+            apps,
+            usage,
         };
         if let Err(e) = client.report(&report).await {
             eprintln!("Could not send status report: {e:#}");

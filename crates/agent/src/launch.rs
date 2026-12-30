@@ -115,6 +115,10 @@ impl Launcher {
             format!("EnvironmentFile={}", env_file.display()),
             "NoNewPrivileges=yes".to_string(),
             "PrivateTmp=yes".to_string(),
+            // What it uses is counted, whatever this machine counts by
+            // default: `merkeb metrics` reads it.
+            "MemoryAccounting=yes".to_string(),
+            "CPUAccounting=yes".to_string(),
             format!("LimitNOFILE={OPEN_FILES}"),
             // Each app's own output must not be dropped for being chatty;
             // the agent limits what it forwards.

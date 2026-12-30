@@ -56,7 +56,7 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
           - name: macos-x86_64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
           - name: macos-aarch64
             os: macos-latest
@@ -87,9 +87,8 @@ jobs:
           else
             tar -czf "$GITHUB_WORKSPACE/dist/$asset" merkeb merkebd merkeb-agent
           fi
-      # The program that was built has to at least run, where it can.
+      # The program that was built has to at least run.
       - name: Run what was built
-        if: matrix.name != 'macos-x86_64'
         shell: bash
         run: |
           mkdir -p try && tar -xzf "dist/merkeb-${{ matrix.name }}.tar.gz" -C try

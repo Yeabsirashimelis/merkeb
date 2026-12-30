@@ -208,6 +208,16 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Deploy on every push to GitHub: writes a workflow for GitHub Actions
+    /// and gives it an access token
+    Github {
+        /// Deploy pushes to this branch, not the repository's main one
+        #[arg(long)]
+        branch: Option<String>,
+        /// Stop deploying on push: remove the workflow, its token and its secret
+        #[arg(long, conflicts_with = "branch")]
+        remove: bool,
+    },
     /// Show the app's status
     Status,
     /// List all your apps

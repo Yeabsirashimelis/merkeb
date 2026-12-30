@@ -1,5 +1,6 @@
 pub mod app_cmd;
 pub mod auth_cmd;
+pub mod dashboard_cmd;
 pub mod db_cmd;
 pub mod deploy;
 pub mod domain_cmd;

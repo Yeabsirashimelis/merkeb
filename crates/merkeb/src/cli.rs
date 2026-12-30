@@ -218,6 +218,16 @@ pub enum Commands {
         #[arg(long, conflicts_with = "branch")]
         remove: bool,
     },
+    /// Open the dashboard: your apps, databases and servers in a browser,
+    /// served from this computer for as long as the command runs
+    Dashboard {
+        /// Port on this computer to serve it on
+        #[arg(long)]
+        port: Option<u16>,
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Show the app's status
     Status,
     /// List all your apps

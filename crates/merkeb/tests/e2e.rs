@@ -68,6 +68,21 @@ fn http_get(port: u16, path: &str) -> Option<String> {
         .map(|(_, body)| body.to_string())
 }
 
+/// Send a request as written. Returns the status and the body, or None
+/// when nothing answers.
+fn http_request(port: u16, request: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
 fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + timeout;
     loop {
@@ -444,6 +459,91 @@ fn deploy_lifecycle_through_the_cli() {
         http_get(app_port, "/").as_deref(),
         Some("goodbye from the app")
     );
+
+    // ── The dashboard ───────────────────────────────────────────────────────
+    let dashboard_port = free_port();
+    let mut dashboard = Command::new(exe("merkeb"))
+        .args(["dashboard", "--no-open", "--port"])
+        .arg(dashboard_port.to_string())
+        .current_dir(&root)
+        .env("MERKEB_HOME", root.join("home"))
+        .env("NO_COLOR", "1")
+        .env_remove("MERKEB_SERVER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the dashboard");
+    // It prints the address to open it with, which holds the key.
+    let key = {
+        use std::io::BufRead;
+        let printed = std::io::BufReader::new(dashboard.stdout.take().unwrap());
+        printed
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| {
+                line.split_once("#key=")
+                    .map(|(_, key)| key.trim().to_string())
+            })
+            .expect("the dashboard printed no address")
+    };
+    let here = format!("127.0.0.1:{dashboard_port}");
+    let ask = |method: &str, path: &str, host: &str, key: Option<&str>| {
+        let key = key.map_or(String::new(), |key| format!("X-Merkeb-Key: {key}\r\n"));
+        http_request(
+            dashboard_port,
+            &format!("{method} {path} HTTP/1.0\r\nHost: {host}\r\n{key}Content-Length: 0\r\n\r\n"),
+        )
+        .expect("the dashboard did not answer")
+    };
+    let (status, page) = ask("GET", "/", &here, None);
+    assert_eq!(status, 200);
+    assert!(page.contains("<title>merkeb</title>") && !page.contains(&key));
+    // The page is for anybody on this computer; what is behind it is not.
+    assert_eq!(ask("GET", "/api/apps", &here, None).0, 401);
+    assert_eq!(ask("GET", "/api/apps", &here, Some("wrong")).0, 401);
+    assert_eq!(
+        ask("GET", "/api/apps", "elsewhere.example", Some(&key)).0,
+        403
+    );
+    let (status, session) = ask("GET", "/local/session", &here, Some(&key));
+    assert_eq!(status, 200);
+    assert!(session.contains("\"username\":\"admin\""), "{session}");
+    let (status, apps) = ask("GET", "/api/apps", &here, Some(&key));
+    assert_eq!(status, 200, "{apps}");
+    assert!(apps.contains("\"name\":\"web\""), "{apps}");
+    // What it does goes through to the server, as the same account.
+    let id = apps
+        .split("\"name\":\"web\"")
+        .next()
+        .and_then(|before| before.rsplit("\"id\":\"").next())
+        .and_then(|rest| rest.split('"').next())
+        .expect("the app has no id")
+        .to_string();
+    let (status, stopped) = ask("POST", &format!("/api/apps/{id}/stop"), &here, Some(&key));
+    assert_eq!(status, 200, "{stopped}");
+    wait_for(
+        "the dashboard's stop to reach the app",
+        Duration::from_secs(30),
+        || http_get(app_port, "/").is_none().then_some(()),
+    );
+    let (status, started) = ask("POST", &format!("/api/apps/{id}/start"), &here, Some(&key));
+    assert_eq!(status, 200, "{started}");
+    wait_for(
+        "the dashboard's start to reach the app",
+        Duration::from_secs(60),
+        || http_get(app_port, "/"),
+    );
+    // A refusal of the server arrives as the server gave it.
+    let (status, missing) = ask(
+        "GET",
+        "/api/apps/00000000-0000-0000-0000-000000000000",
+        &here,
+        Some(&key),
+    );
+    assert_eq!(status, 404, "{missing}");
+    stop(&mut dashboard);
+    assert!(http_request(dashboard_port, "GET / HTTP/1.0\r\n\r\n").is_none());
 
     // ── Delete ──────────────────────────────────────────────────────────────
     platform.ok(&app_dir, &["delete", "--yes"]);

@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>merkeb</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #dfe3e8; --text: #1b1f24; --dim: #5d6672;
+  --accent: #1f6feb; --good: #1a7f37; --warn: #9a6700; --bad: #cf222e; --idle: #6e7781;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #2b323b; --text: #e6e9ee; --dim: #9aa4b1;
+    --accent: #58a6ff; --good: #3fb950; --warn: #d29922; --bad: #f85149; --idle: #8b949e;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { display: flex; align-items: center; gap: 24px; padding: 0 24px; height: 52px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+.brand { font-weight: 700; font-size: 17px; color: var(--text); letter-spacing: .2px; }
+nav#nav { display: flex; gap: 4px; flex: 1; }
+nav#nav a { padding: 6px 12px; border-radius: 6px; color: var(--dim); }
+nav#nav a.here { color: var(--text); background: var(--bg); font-weight: 600; }
+#who { color: var(--dim); font-size: 13px; }
+main { max-width: 1080px; margin: 0 auto; padding: 24px; }
+h1 { font-size: 22px; margin: 0 0 4px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+h2 { font-size: 16px; margin: 28px 0 10px; }
+.back { display: inline-block; margin-bottom: 12px; font-size: 13px; }
+.dim { color: var(--dim); }
+.mono { font-family: var(--mono); font-size: 13px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--dim); font-weight: 600; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+td { padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td.right, th.right { text-align: right; }
+.empty { padding: 28px; text-align: center; color: var(--dim); }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+.badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); } .idle { color: var(--idle); }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 10px 0; color: var(--dim); font-size: 14px; }
+.facts b { color: var(--text); font-weight: 600; }
+.message { margin: 8px 0; padding: 9px 12px; border-left: 3px solid var(--warn); background: var(--panel); border-radius: 0 6px 6px 0; white-space: pre-wrap; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 4px; }
+button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--dim); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--bad); }
+button.danger.primary { background: var(--bad); border-color: var(--bad); color: #fff; }
+button.small { padding: 3px 10px; font-size: 13px; }
+input { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); min-width: 0; }
+input:focus, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+form.row { display: flex; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+form.row input { flex: 1; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 22px 0 14px; }
+.tabs a { padding: 8px 14px; color: var(--dim); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs a.here { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.logs { height: 58vh; min-height: 260px; overflow: auto; padding: 12px 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.logs .t { color: var(--dim); margin-right: 10px; user-select: none; }
+.logs .sys { color: var(--accent); } .logs .err { color: var(--bad); }
+.logbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--dim); font-size: 13px; }
+.note { color: var(--dim); font-size: 13px; margin: 8px 2px; }
+#trouble { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--bad); color: var(--bad); border-radius: 8px; background: var(--panel); white-space: pre-wrap; }
+#toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 5; max-width: 420px; }
+.toast { cursor: pointer; padding: 10px 14px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--good); box-shadow: 0 4px 16px rgba(0,0,0,.18); white-space: pre-wrap; }
+.toast.bad { border-left-color: var(--bad); color: var(--text); }
+#veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 4; padding: 20px; }
+#veil[hidden] { display: none; }
+.dialog { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; width: 100%; max-width: 460px; }
+.dialog h3 { margin: 0 0 8px; font-size: 17px; }
+.dialog p { margin: 0 0 12px; color: var(--dim); white-space: pre-wrap; }
+.dialog input { width: 100%; margin-bottom: 14px; }
+.dialog .actions { justify-content: flex-end; margin: 0; }
+.stopped { max-width: 560px; margin: 12vh auto; padding: 28px; text-align: center; }
+.stopped code, code { font-family: var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="#/apps">merkeb</a>
+  <nav id="nav"></nav>
+  <span id="who"></span>
+</header>
+<main id="main"></main>
+<div id="toasts" aria-live="polite"></div>
+<div id="veil" hidden></div>
+<script>
+"use strict";
+
+// ── The key ─────────────────────────────────────────────────────────────────
+// `merkeb dashboard` opens this page with a key after the #. It is kept for
+// this tab only and taken out of the address, and goes with every request.
+const KEY_NAME = "merkeb-key";
+let key = sessionStorage.getItem(KEY_NAME) || "";
+const opened = /^#key=([0-9a-f]+)$/.exec(location.hash);
+if (opened) {
+  key = opened[1];
+  sessionStorage.setItem(KEY_NAME, key);
+  history.replaceState(null, "", location.pathname + "#/apps");
+}
+
+// ── Building the page ───────────────────────────────────────────────────────
+// Everything from the server is put on the page as text.
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props || {})) {
+    if (value === false || value === null || value === undefined) continue;
+    if (name === "class") node.className = value;
+    else if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else node.setAttribute(name, value === true ? "" : value);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+// ── Talking to the server ───────────────────────────────────────────────────
+class Refused extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+async function api(method, path, body) {
+  const headers = { "X-Merkeb-Key": key };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch((path.startsWith("/local/") ? "" : "/api") + path, {
+      method, headers, cache: "no-store",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (_) {
+    throw new Refused(0, "The dashboard is not running any more. Start it again with `merkeb dashboard`.");
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { /* not JSON: no data */ }
+  if (!response.ok) {
+    throw new Refused(response.status, (data && data.error) || `The server answered ${response.status}`);
+  }
+  return data;
+}
+const get = (path) => api("GET", path);
+
+// ── Words ───────────────────────────────────────────────────────────────────
+function ago(when) {
+  if (!when) return "never";
+  const seconds = Math.round((Date.now() - new Date(when).getTime()) / 1000);
+  if (seconds < 45) return "just now";
+  const steps = [[60, "minute"], [3600, "hour"], [86400, "day"], [2592000, "month"], [31536000, "year"]];
+  let word = "minute", size = 60;
+  for (const [length, name] of steps) if (seconds >= length) { word = name; size = length; }
+  const count = Math.max(1, Math.round(seconds / size));
+  return `${count} ${word}${count === 1 ? "" : "s"} ago`;
+}
+const exact = (when) => (when ? new Date(when).toLocaleString() : "");
+function time(when) { return el("span", { title: exact(when) }, ago(when)); }
+function bytes(count) {
+  if (count < 1024) return `${count} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = count, unit = -1;
+  do { value /= 1024; unit += 1; } while (value >= 1024 && unit < units.length - 1);
+  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+const TONES = {
+  RUNNING: "good", READY: "good", ONLINE: "good",
+  PENDING: "warn", CREATING: "warn", DELETING: "warn", UNHEALTHY: "warn",
+  STOPPED: "idle", OFFLINE: "idle", DELETED: "idle",
+  FAILED: "bad", CRASHED: "bad",
+};
+function badge(status) {
+  return el("span", { class: `badge ${TONES[status] || "idle"}`, "data-status": status }, String(status).toLowerCase());
+}
+
+// ── Saying what happened ────────────────────────────────────────────────────
+function say(text, bad) {
+  const toast = el("div", { class: bad ? "toast bad" : "toast", role: bad ? "alert" : "status", title: "Click to dismiss", onclick: () => toast.remove() }, text);
+  $("toasts").append(toast);
+  setTimeout(() => toast.remove(), bad ? 12000 : 6000);
+}
+// Run what a button does: once at a time, and say when it was refused.
+async function act(button, work) {
+  if (button.disabled) return;
+  button.disabled = true;
+  try { await work(); } catch (error) { say(error.message, true); } finally { button.disabled = false; }
+}
+
+// ── Asking before doing ─────────────────────────────────────────────────────
+// `type` is a word that has to be typed first, for what cannot be undone.
+function ask({ title, text, action, danger, type }) {
+  return new Promise((answer) => {
+    const veil = $("veil");
+    const close = (yes) => { veil.hidden = true; veil.replaceChildren(); document.removeEventListener("keydown", keys); answer(yes); };
+    const go = el("button", { class: danger ? "danger primary" : "primary", "data-test": "confirm", disabled: Boolean(type) }, action);
+    const typed = type && el("input", { "data-test": "confirm-input", "aria-label": `Type ${type}`, placeholder: type, autocomplete: "off", spellcheck: "false" });
+    if (typed) typed.addEventListener("input", () => { go.disabled = typed.value !== type; });
+    go.addEventListener("click", () => close(true));
+    const keys = (event) => {
+      if (event.key === "Escape") close(false);
+      if (event.key === "Enter" && !go.disabled) close(true);
+    };
+    document.addEventListener("keydown", keys);
+    veil.replaceChildren(el("div", { class: "dialog", role: "dialog", "aria-modal": "true" },
+      el("h3", null, title),
+      el("p", null, text),
+      typed && el("p", null, "Type ", el("code", null, type), " to go on."),
+      typed,
+      el("div", { class: "actions" },
+        el("button", { "data-test": "cancel", onclick: () => close(false) }, "Cancel"),
+        go)));
+    veil.hidden = false;
+    (typed || go).focus();
+  });
+}
+
+// ── One view at a time ──────────────────────────────────────────────────────
+let showing = 0;
+// Do `work` now and then again every `ms`, for as long as this view is shown.
+function every(ms, work) {
+  const mine = showing;
+  (async () => {
+    while (mine === showing) {
+      if (!document.hidden) {
+        try {
+          await work();
+          if (mine === showing) trouble(null);
+        } catch (error) {
+          if (mine !== showing) return;
+          if (error.status === 0 || error.status === 401) return stopped(error);
+          trouble(error.message);
+        }
+      }
+      await sleep(ms);
+    }
+  })();
+}
+function trouble(text) {
+  const old = $("trouble");
+  if (!text) { if (old) old.remove(); return; }
+  if (old) { old.textContent = text; return; }
+  $("main").prepend(el("div", { id: "trouble", role: "alert" }, text));
+}
+function stopped(error) {
+  showing += 1;
+  const login = error.status === 401 && !error.message.startsWith("This page");
+  $("nav").replaceChildren();
+  $("main").replaceChildren(el("div", { class: "panel stopped", "data-test": "stopped" },
+    el("h1", { style: "justify-content:center" }, "The dashboard is closed"),
+    el("p", null, error.message),
+    login && el("p", null, "Log in again with ", el("code", null, "merkeb login"), ", then start the dashboard again."),
+    el("p", { class: "dim" }, "Run ", el("code", null, "merkeb dashboard"), " in a terminal to open it.")));
+}
+
+function table(test, columns, empty) {
+  const body = el("tbody");
+  const hollow = el("div", { class: "empty" }, empty);
+  const whole = el("table", { "data-test": test },
+    el("thead", null, el("tr", null, columns.map((column) =>
+      el("th", { class: column.endsWith(">") ? "right" : null }, column.replace(">", ""))))), body);
+  const panel = el("div", { class: "panel" }, whole, hollow);
+  return {
+    panel,
+    fill(rows) {
+      body.replaceChildren(...rows);
+      whole.hidden = rows.length === 0;
+      hollow.hidden = rows.length !== 0;
+    },
+  };
+}
+
+// ── Apps ────────────────────────────────────────────────────────────────────
+function address(domain) {
+  return el("a", { href: `https://${domain}`, target: "_blank", rel: "noopener noreferrer" }, domain);
+}
+function appsView(main) {
+  const list = table("apps", ["Name", "Status", "Release", "Address", "Server"],
+    ["No apps yet. Run ", el("code", null, "merkeb deploy"), " in a project to create one."]);
+  main.append(el("h1", null, "Apps"), el("p", { class: "dim" }, "Everything you have deployed."), list.panel);
+  every(4000, async () => {
+    const apps = await get("/apps");
+    apps.sort((a, b) => a.name.localeCompare(b.name));
+    list.fill(apps.map((app) => el("tr", { "data-app": app.name },
+      el("td", null, el("a", { href: `#/apps/${app.id}` }, el("b", null, app.name))),
+      el("td", null, badge(app.status), !app.server_online && el("div", { class: "note" }, "server offline")),
+      el("td", null, app.release ? `v${app.release}` : "–"),
+      el("td", null, app.domains.length ? address(app.domains[0]) : el("span", { class: "dim" }, "none")),
+      el("td", null, app.server || "–"))));
+  });
+}
+
+function appView(main, id, tab) {
+  tab = tab || "logs";
+  const title = el("span");
+  const state = el("span");
+  const message = el("div");
+  const facts = el("div", { class: "facts" });
+  const links = el("div", { class: "facts" });
+  let app = null;
+
+  const restart = el("button", { "data-test": "restart", onclick: () => act(restart, async () => {
+    if (!await ask({ title: `Restart ${app.name}?`, text: "The release that is running is started again.", action: "Restart" })) return;
+    await api("POST", `/apps/${id}/restart`);
+    say(`${app.name} is restarting`);
+  }) }, "Restart");
+  const power = el("button", { "data-test": "power", onclick: () => act(power, async () => {
+    if (app.desired === "STOPPED") {
+      await api("POST", `/apps/${id}/start`);
+      say(`${app.name} is starting`);
+    } else {
+      if (!await ask({ title: `Stop ${app.name}?`, text: "It stops answering until it is started again.", action: "Stop", danger: true })) return;
+      await api("POST", `/apps/${id}/stop`);
+      say(`${app.name} is stopping`);
+    }
+  }) }, "Stop");
+  const remove = el("button", { class: "danger", "data-test": "delete", onclick: () => act(remove, async () => {
+    if (!await ask({ title: `Delete ${app.name}?`, text: "It is deleted from the server, with its releases and logs. This cannot be undone.", action: "Delete", danger: true, type: app.name })) return;
+    await api("DELETE", `/apps/${id}`);
+    say(`${app.name} was deleted`);
+    location.hash = "#/apps";
+  }) }, "Delete…");
+  const buttons = el("div", { class: "actions", hidden: true }, restart, power, remove);
+
+  const section = el("section");
+  const tabs = el("div", { class: "tabs" }, ["logs", "releases", "domains", "secrets"].map((name) =>
+    el("a", { href: `#/apps/${id}/${name}`, class: name === tab ? "here" : null, "data-tab": name },
+      name[0].toUpperCase() + name.slice(1))));
+  main.append(el("a", { class: "back", href: "#/apps" }, "← Apps"),
+    el("h1", { "data-test": "app-title" }, title, state), message, facts, links, buttons, tabs, section);
+
+  every(3000, async () => {
+    app = await get(`/apps/${id}`);
+    title.textContent = app.name;
+    state.replaceChildren(badge(app.status));
+    message.replaceChildren(...(app.message ? [el("div", { class: "message" }, app.message)] : []));
+    const fact = (name, value) => el("span", null, `${name} `, el("b", null, value));
+    facts.replaceChildren(...[
+      fact("Release", app.release ? `v${app.release}` : "none"),
+      fact("Server", `${app.server || "none"}${app.server_online ? "" : " (offline)"}`),
+      app.port && fact("Port", app.port),
+      app.health && fact("Health", app.health),
+      fact("Restarts", app.restarts),
+      fact("Changed", ago(app.updated_at)),
+    ].filter(Boolean));
+    links.replaceChildren(...app.domains.map(address));
+    power.textContent = app.desired === "STOPPED" ? "Start" : "Stop";
+    restart.hidden = app.desired === "STOPPED";
+    buttons.hidden = false;
+    // What is under a tab speaks of the app by name, so it is put there
+    // once the app is known.
+    if (!section.hasChildNodes()) {
+      ({ logs: logsTab, releases: releasesTab, domains: domainsTab, secrets: secretsTab })[tab](section, id, () => app);
+    }
+  });
+}
+
+function logsTab(section, id) {
+  const lines = el("div", { class: "logs", "data-test": "logs", tabindex: "0" });
+  const follow = el("input", { type: "checkbox", id: "follow", checked: true });
+  const count = el("span", null, "No output yet.");
+  section.append(el("div", { class: "panel" }, lines,
+    el("div", { class: "logbar" }, count, el("label", { for: "follow" }, follow, " Follow"))));
+  const KEEP = 5000;
+  let last = 0, shown = 0;
+  every(2000, async () => {
+    const entries = await get(last ? `/apps/${id}/logs?after=${last}&limit=1000` : `/apps/${id}/logs?limit=500`);
+    if (!entries.length) return;
+    for (const entry of entries) {
+      last = Math.max(last, entry.id);
+      const stream = entry.stream === "system" ? "sys" : entry.stream === "stderr" ? "err" : "out";
+      lines.append(el("div", { class: stream },
+        el("span", { class: "t", title: exact(entry.created_at) }, new Date(entry.created_at).toLocaleTimeString()),
+        el("span", { class: "m" }, entry.message)));
+      shown += 1;
+    }
+    while (lines.childElementCount > KEEP) lines.firstElementChild.remove();
+    count.textContent = `${shown} line${shown === 1 ? "" : "s"}`;
+    if (follow.checked) lines.scrollTop = lines.scrollHeight;
+  });
+}
+
+function releasesTab(section, id, app) {
+  const list = table("releases", ["Release", "Made", "Size", "Command", ">"], "No releases yet.");
+  section.append(list.panel, el("p", { class: "note" },
+    "Going back starts an earlier release again without uploading anything. A database stays as the newer releases left it."));
+  every(5000, async () => {
+    const releases = await get(`/apps/${id}/releases`);
+    releases.sort((a, b) => b.version - a.version);
+    list.fill(releases.map((release) => {
+      const back = el("button", { class: "small", "data-test": `rollback-${release.version}`, onclick: () => act(back, async () => {
+        if (!await ask({ title: `Go back to v${release.version}?`, text: `${app().name} runs release v${release.version} again. Its database is not changed.`, action: `Run v${release.version}` })) return;
+        await api("POST", `/apps/${id}/rollback`, { version: release.version });
+        say(`${app().name} is going back to v${release.version}`);
+      }) }, "Go back to this");
+      return el("tr", { "data-release": release.version },
+        el("td", null, el("b", null, `v${release.version}`), release.current && el("span", { class: "badge good", style: "margin-left:8px" }, "running")),
+        el("td", null, time(release.created_at)),
+        el("td", null, bytes(release.size)),
+        el("td", { class: "mono" }, release.command),
+        el("td", { class: "right" }, release.ready && !release.current ? back : (!release.ready && el("span", { class: "dim" }, "not ready"))));
+    }));
+  });
+}
+
+const DOMAIN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+function domainsTab(section, id, app) {
+  const list = table("domains", ["Domain", ">"], "This app has no domain.");
+  const input = el("input", { name: "domain", placeholder: "shop.example.com", "aria-label": "Domain", autocomplete: "off", spellcheck: "false" });
+  const add = el("button", { class: "primary", "data-test": "add-domain" }, "Add");
+  const note = el("p", { class: "note" });
+  let refresh = () => {};
+  const form = el("form", { class: "row", onsubmit: (event) => {
+    event.preventDefault();
+    act(add, async () => {
+      const domain = input.value.trim().toLowerCase();
+      if (!DOMAIN.test(domain)) throw new Error("That is not a domain name. Write it like shop.example.com.");
+      await api("POST", `/apps/${id}/domains`, { domain });
+      input.value = "";
+      say(`${domain} now reaches ${app().name}`);
+      await refresh();
+    });
+  } }, input, add);
+  list.panel.append(form);
+  section.append(list.panel, note);
+  refresh = async () => {
+    const state = await get(`/apps/${id}/domains`);
+    note.textContent = state.proxy
+      ? "Point the domain's DNS at the server. Its certificate is fetched when the first request comes in."
+      : "This server has no proxy, so domains are kept but not served.";
+    list.fill(state.domains.map((domain) => {
+      const drop = el("button", { class: "small danger", "data-test": `remove-domain-${domain}`, onclick: () => act(drop, async () => {
+        if (!await ask({ title: `Remove ${domain}?`, text: `${app().name} stops answering at this address.`, action: "Remove", danger: true })) return;
+        await api("DELETE", `/apps/${id}/domains/${domain}`);
+        say(`${domain} was removed`);
+        await refresh();
+      }) }, "Remove");
+      return el("tr", { "data-domain": domain }, el("td", null, address(domain)), el("td", { class: "right" }, drop));
+    }));
+  };
+  every(6000, refresh);
+}
+
+const SECRET = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function secretsTab(section, id, app) {
+  const list = table("secrets", ["Name", "Set", ">"], "This app has no secrets.");
+  const name = el("input", { name: "name", placeholder: "NAME", "aria-label": "Name", autocomplete: "off", spellcheck: "false" });
+  const value = el("input", { name: "value", type: "password", placeholder: "value", "aria-label": "Value", autocomplete: "new-password" });
+  const save = el("button", { class: "primary", "data-test": "save-secret" }, "Save");
+  let refresh = () => {};
+  const form = el("form", { class: "row", onsubmit: (event) => {
+    event.preventDefault();
+    act(save, async () => {
+      const chosen = name.value.trim();
+      if (!SECRET.test(chosen)) throw new Error("A name is letters, digits and _, and does not start with a digit.");
+      const change = await api("PUT", `/apps/${id}/secrets/${chosen}?restart=true`, { value: value.value });
+      name.value = ""; value.value = "";
+      say(`${chosen} was saved${change && change.restarted ? `, and ${app().name} is restarting with it` : ""}`);
+      await refresh();
+    });
+  } }, name, value, save);
+  list.panel.append(form);
+  section.append(list.panel, el("p", { class: "note" },
+    "Secrets are kept encrypted on the server and given to the app when it starts. Their values are never shown; save one again to change it. A change restarts the app."));
+  refresh = async () => {
+    const secrets = await get(`/apps/${id}/secrets`);
+    list.fill(secrets.map((secret) => {
+      const drop = el("button", { class: "small danger", "data-test": `remove-secret-${secret.name}`, onclick: () => act(drop, async () => {
+        if (!await ask({ title: `Remove ${secret.name}?`, text: `${app().name} is restarted without it.`, action: "Remove", danger: true })) return;
+        await api("DELETE", `/apps/${id}/secrets/${secret.name}?restart=true`);
+        say(`${secret.name} was removed`);
+        await refresh();
+      }) }, "Remove");
+      return el("tr", { "data-secret": secret.name },
+        el("td", { class: "mono" }, secret.name), el("td", null, time(secret.updated_at)), el("td", { class: "right" }, drop));
+    }));
+  };
+  every(6000, refresh);
+}
+
+// ── Databases ───────────────────────────────────────────────────────────────
+function databasesView(main) {
+  const list = table("databases", ["Name", "Status", "Server", "Used by", "Last backup"],
+    ["No databases. An app that needs one gets it on its first ", el("code", null, "merkeb deploy"), "."]);
+  main.append(el("h1", null, "Databases"), el("p", { class: "dim" }, "PostgreSQL databases on your servers, and their backups."), list.panel);
+  every(5000, async () => {
+    const databases = await get("/databases");
+    databases.sort((a, b) => a.name.localeCompare(b.name));
+    list.fill(databases.map((db) => el("tr", { "data-database": db.name },
+      el("td", null, el("a", { href: `#/databases/${db.name}` }, el("b", null, db.name))),
+      el("td", null, badge(db.status)),
+      el("td", null, db.server),
+      el("td", null, db.apps.length ? db.apps.join(", ") : el("span", { class: "dim" }, "no app")),
+      el("td", null, time(db.last_backup)))));
+  });
+}
+
+const REASONS = {
+  manual: "made by hand", automatic: "daily", uploaded: "uploaded",
+  "before-restore": "before a restore", "before-release": "before a release",
+};
+function databaseView(main, name) {
+  const state = el("span");
+  const message = el("div");
+  const facts = el("div", { class: "facts" });
+  const list = table("backups", ["Made", "Why", "Status", "Size", "Off the server", ">"], "No backups yet. One is made every day.");
+  let refresh = () => {};
+  let restoring = false;
+
+  const backup = el("button", { class: "primary", "data-test": "backup", onclick: () => act(backup, async () => {
+    const requested = await api("POST", `/databases/${name}/backups`);
+    say(`Backing up ${name}…`);
+    await refresh();
+    for (;;) {
+      await sleep(1000);
+      const made = await get(`/databases/${name}/backups/${requested.id}`);
+      if (made.status === "READY") { say(`${name} was backed up (${bytes(made.size)})`); break; }
+      if (made.status === "FAILED") throw new Error(`The backup failed: ${made.message || "no reason given"}`);
+    }
+    await refresh();
+  }) }, "Back up now");
+  const remove = el("button", { class: "danger", "data-test": "delete", onclick: () => act(remove, async () => {
+    if (!await ask({ title: `Delete ${name}?`, text: "The database, everything in it and its backups on the server are deleted for good.", action: "Delete", danger: true, type: name })) return;
+    await api("DELETE", `/databases/${name}`);
+    say(`${name} is being deleted`);
+    location.hash = "#/databases";
+  }) }, "Delete…");
+
+  main.append(el("a", { class: "back", href: "#/databases" }, "← Databases"),
+    el("h1", { "data-test": "database-title" }, name, state), message, facts,
+    el("div", { class: "actions" }, backup, remove),
+    el("h2", null, "Backups"), list.panel,
+    el("p", { class: "note" }, "Putting a backup back replaces what the database holds. A copy of that is made first, so it can be undone."));
+
+  refresh = async () => {
+    const [db, backups] = await Promise.all([get(`/databases/${name}`), get(`/databases/${name}/backups`)]);
+    state.replaceChildren(badge(db.status));
+    message.replaceChildren(...(db.message ? [el("div", { class: "message" }, db.message)] : []));
+    const fact = (label, value) => el("span", null, `${label} `, el("b", null, value));
+    facts.replaceChildren(fact("Engine", db.engine), fact("Server", db.server),
+      fact("Used by", db.apps.length ? db.apps.join(", ") : "no app"), fact("Last backup", ago(db.last_backup)));
+    backups.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    list.fill(backups.map((made) => {
+      const restore = el("button", { class: "small", "data-test": `restore-${made.id}`, disabled: restoring, onclick: () => act(restore, async () => {
+        if (!await ask({ title: `Put this backup back into ${name}?`, text: `What ${name} holds now is replaced by the backup of ${exact(made.created_at)}. The apps that use it are stopped meanwhile.`, action: "Restore", danger: true, type: name })) return;
+        restoring = true;
+        try {
+          const requested = await api("POST", `/databases/${name}/restores`, { backup: made.id });
+          say(`Restoring ${name}…`);
+          for (;;) {
+            await sleep(1000);
+            const done = await get(`/databases/${name}/restores/${requested.id}`);
+            if (done.status === "PENDING") continue;
+            if (done.status !== "READY") throw new Error(`The restore failed: ${done.message || "no reason given"}`);
+            say(`${name} now holds the backup of ${exact(made.created_at)}${done.message ? `\n${done.message}` : ""}`);
+            break;
+          }
+        } finally {
+          restoring = false;
+          await refresh().catch(() => {});
+        }
+      }) }, "Restore…");
+      return el("tr", { "data-backup": made.id, "data-reason": made.reason },
+        el("td", null, time(made.created_at)),
+        el("td", null, REASONS[made.reason] || made.reason, made.note && el("div", { class: "note" }, made.note)),
+        el("td", null, badge(made.status), made.message && el("div", { class: "note" }, made.message)),
+        el("td", null, made.status === "READY" ? bytes(made.size) : "–"),
+        el("td", null, made.offsite ? "yes" : "no"),
+        el("td", { class: "right" }, made.status === "READY" && restore));
+    }));
+  };
+  every(4000, refresh);
+}
+
+// ── Servers ─────────────────────────────────────────────────────────────────
+function serversView(main) {
+  const list = table("servers", ["Name", "Status", "Machine", "Version", "Apps", "Domains", "Last heard"], "No servers.");
+  main.append(el("h1", null, "Servers"), el("p", { class: "dim" }, "The machines your apps run on."), list.panel);
+  every(5000, async () => {
+    const servers = await get("/servers");
+    list.fill(servers.map((server) => el("tr", { "data-server": server.name },
+      el("td", null, el("b", null, server.name), server.address && el("div", { class: "note mono" }, server.address)),
+      el("td", null, badge(server.status)),
+      el("td", null, server.hostname || "–", (server.os || server.arch) && el("div", { class: "note" }, [server.os, server.arch].filter(Boolean).join(" · "))),
+      el("td", null, server.version || "–"),
+      el("td", null, server.apps),
+      el("td", null, server.proxy ? "served" : "not served"),
+      el("td", null, time(server.last_seen)))));
+  });
+}
+
+// ── Who did what ────────────────────────────────────────────────────────────
+function activityView(main) {
+  const list = table("activity", ["When", "Who", "What", "Result", "From"], "Nothing has been done yet.");
+  main.append(el("h1", null, "Activity"), el("p", { class: "dim" }, "Who did what on the server, newest first."), list.panel);
+  every(8000, async () => {
+    const entries = await get("/audit?limit=200");
+    entries.sort((a, b) => b.id - a.id);
+    list.fill(entries.map((entry) => {
+      const done = entry.status >= 200 && entry.status < 300;
+      return el("tr", null,
+        el("td", null, time(entry.at)),
+        el("td", null, entry.user || el("span", { class: "dim" }, "nobody")),
+        el("td", null, entry.action, el("div", { class: "note mono" }, entry.request)),
+        el("td", null, el("span", { class: done ? "good" : "bad" }, done ? "done" : `refused (${entry.status})`)),
+        el("td", { class: "mono" }, entry.address || "–"));
+    }));
+  });
+}
+
+// ── Getting around ──────────────────────────────────────────────────────────
+const ROUTES = [
+  [/^#\/apps$/, appsView, "apps"],
+  [/^#\/apps\/([0-9a-f-]{36})(?:\/(logs|releases|domains|secrets))?$/, appView, "apps"],
+  [/^#\/databases$/, databasesView, "databases"],
+  [/^#\/databases\/([a-z0-9_-]+)$/, databaseView, "databases"],
+  [/^#\/servers$/, serversView, "servers"],
+  [/^#\/activity$/, activityView, "activity"],
+];
+let session = null;
+function show() {
+  showing += 1;
+  const main = $("main");
+  main.replaceChildren();
+  const found = ROUTES.map(([pattern, view, section]) => [pattern.exec(location.hash), view, section]).find(([match]) => match);
+  if (!found || (found[2] === "activity" && !session.is_admin)) { location.hash = "#/apps"; return; }
+  const [match, view, section] = found;
+  const places = [["apps", "Apps"], ["databases", "Databases"], ["servers", "Servers"]];
+  if (session.is_admin) places.push(["activity", "Activity"]);
+  $("nav").replaceChildren(...places.map(([place, label]) =>
+    el("a", { href: `#/${place}`, class: place === section ? "here" : null }, label)));
+  view(main, ...match.slice(1));
+}
+
+(async () => {
+  try {
+    session = await get("/local/session");
+  } catch (error) {
+    return stopped(error);
+  }
+  $("who").textContent = `${session.username} on ${session.server}`;
+  document.title = `merkeb · ${session.server.replace(/^https?:\/\//, "")}`;
+  window.addEventListener("hashchange", show);
+  if (!ROUTES.some(([pattern]) => pattern.test(location.hash))) location.hash = "#/apps";
+  else show();
+})();
+</script>
+</body>
+</html>

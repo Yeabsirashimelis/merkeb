@@ -19,8 +19,8 @@ use crate::cli::{
     TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, init, install_cmd, logs, offsite_cmd,
-    secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
+    app_cmd, auth_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd, init, install_cmd, logs,
+    offsite_cmd, secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -86,6 +86,8 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             })
             .await
         }
+        Commands::Github { remove: true, .. } => github_cmd::remove().await,
+        Commands::Github { branch, .. } => github_cmd::connect(branch).await,
         Commands::Status => app_cmd::status().await,
         Commands::Apps => app_cmd::list().await,
         Commands::Logs { follow, lines } => logs::show_logs(follow, lines).await,

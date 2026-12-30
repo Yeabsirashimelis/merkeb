@@ -183,6 +183,7 @@ have 100 domains.
 | `merkeb setup user@host` | Install merkeb on your first server and log in. With `--restore`: [bring a lost server back](#losing-the-server) |
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
 | `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait` |
+| `merkeb github [--branch name]` / `--remove` | [Deploy on every push](#deploying-on-every-push) to GitHub |
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
@@ -317,6 +318,41 @@ encrypted secrets:
 `--import-env` stores them without asking, `--no-import-env` leaves the
 files alone, and without a terminal (in CI) nothing is stored unless
 `--import-env` is given.
+
+### Deploying on every push
+
+`merkeb github`, run once in a project that is on GitHub and has been
+deployed, makes every push deploy it:
+
+```console
+$ merkeb github
+✔ Wrote .github/workflows/merkeb.yml
+✔ Created the access token 'github-shop' and stored it as the secret MERKEB_TOKEN of ada/shop
+
+→ Every push to 'main' deploys once this is committed and pushed:
+    .github/workflows/merkeb.yml
+    merkeb.toml
+```
+
+- The workflow is for GitHub Actions: on each push to the repository's
+  main branch (`--branch name` for another) a machine of GitHub's checks
+  the code out, installs merkeb and runs `merkeb deploy`. The server is
+  never given the repository, and nothing on it waits for GitHub.
+- The access token is stored as the repository secret `MERKEB_TOKEN` by
+  the GitHub CLI (`gh`) when that is installed and logged in. Without it
+  the token is shown once, with the page to add it on.
+- `merkeb.toml` has to be in the repository: it says which app a
+  directory is. That is why the project is deployed once by hand first.
+- A push that changes nothing of the app deploys nothing. A deploy that
+  fails is a failed run on the repository's Actions page, with merkeb's
+  output in it, and the release from before keeps running.
+- Secrets and what was taken from `.env` files stay on the server from
+  earlier deploys. GitHub is given none of them.
+- The workflow holds the server's address and, for a server with its own
+  certificate, that certificate. Neither is a secret, but in a public
+  repository anyone can read them.
+- The token can do what your account can. `merkeb github --remove` takes
+  it back, with the workflow and the secret.
 
 ### Projects with several services
 

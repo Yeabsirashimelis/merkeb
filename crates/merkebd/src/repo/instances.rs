@@ -158,6 +158,11 @@ pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result
 /// Where the first server of an app sends requests besides to itself:
 /// the other servers that run the release it serves, are up and can be
 /// reached.
+///
+/// The release it serves, and not the one deployed last: after a deploy
+/// that failed, and while one is on its way, every server still answers
+/// with the release before. While the first server serves nothing at
+/// all, the others are all there is.
 pub async fn peers(db: &Db, app_id: Uuid) -> Result<Vec<String>, Error> {
     let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT ag.seen_from, ag.address
@@ -165,7 +170,7 @@ pub async fn peers(db: &Db, app_id: Uuid) -> Result<Vec<String>, Error> {
          JOIN agents ag ON ag.id = i.agent_id
          JOIN apps a ON a.id = i.app_id
          WHERE i.app_id = $1 AND i.status = $2 AND i.desired = $3 AND ag.status = $4
-           AND i.release_id IS a.current_release_id
+           AND (a.serving IS NULL OR i.serving = a.serving)
          ORDER BY i.added_at ASC, ag.name ASC",
     )
     .bind(app_id)
@@ -345,9 +350,12 @@ mod tests {
         assert_eq!(runs(&w, w.second).await, 1);
         assert_eq!(peers(&w.db, w.app).await.unwrap(), ["10.0.0.7"]);
 
-        // A release that never runs on the first server never leaves it.
+        // A release that never runs on the first server never leaves it,
+        // and the other server goes on taking requests with the one before.
         deploy(&w, "broken").await;
         assert_eq!(told(&w, w.second).await.unwrap().config.command, "v2");
+        assert_eq!(peers(&w.db, w.app).await.unwrap(), ["10.0.0.7"]);
+        assert_eq!(told(&w, w.first).await.unwrap().peers, ["10.0.0.7"]);
         assert_eq!(
             told(&w, w.second).await.unwrap().generation,
             moved.generation

@@ -130,6 +130,7 @@ pub async fn report(
     // how they are: it is told when one of them changes.
     let mut moved = false;
     for app in &body.apps {
+        let before = crate::repo::instances::peers(&state.db, app.app_id).await?;
         let own = apps::apply_report(&state.db, agent.id, app).await?;
         applied += own;
         if own > 0 {
@@ -137,12 +138,10 @@ pub async fn report(
             // app's other servers.
             moved |= crate::repo::instances::behind(&state.db, app.app_id).await?;
         } else {
-            let before = crate::repo::instances::peers(&state.db, app.app_id).await?;
-            let taken = crate::repo::instances::apply_report(&state.db, agent.id, app).await?;
-            applied += taken;
-            moved |=
-                taken > 0 && before != crate::repo::instances::peers(&state.db, app.app_id).await?;
+            applied += crate::repo::instances::apply_report(&state.db, agent.id, app).await?;
         }
+        // Which release the first server serves decides who else is asked.
+        moved |= before != crate::repo::instances::peers(&state.db, app.app_id).await?;
     }
     if moved {
         state.notify_agents();

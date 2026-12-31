@@ -59,8 +59,8 @@ $ merkeb deploy
 - **A working HTTPS address at once.** Every app gets
   `https://<app>.<server-ip>.sslip.io` with a real certificate, and your
   own domains with one more command.
-- **Databases.** A project that uses PostgreSQL gets a database on the
-  server, backed up every day and before every migration, with
+- **Databases.** A project that uses PostgreSQL or MySQL gets a database
+  on the server, backed up every day and before every migration, with
   `merkeb db backup`, `restore` and `download` when you need them. Backups
   can be copied to storage outside the server.
 - **Front end and API together.** A project with several services deploys
@@ -155,7 +155,8 @@ The first deploy:
   [what merkeb recognises](#what-merkeb-recognises)) and writes it to
   `merkeb.toml`;
 - installs the [runtime](#runtimes) the project needs;
-- creates a PostgreSQL [database](#databases) if the project uses one;
+- creates a PostgreSQL or MySQL [database](#databases) if the project
+  uses one;
 - offers to store what [`.env`](#env-files) holds as encrypted secrets;
 - builds the project, runs its migrations and starts it;
 - prints its address, for example
@@ -590,10 +591,11 @@ service's directory, on that service.
 
 ### Databases
 
-An app that uses PostgreSQL gets a database on its own server:
+An app that uses PostgreSQL or MySQL gets a database on its own server:
 
 ```toml
-database = "postgres"
+database = "postgres"              # or "mysql"
+# database = ["postgres", "mysql"]  # one of each
 ```
 
 The first `merkeb deploy` writes that line when it sees PostgreSQL in the
@@ -606,6 +608,26 @@ apps read it from: `POSTGRES_URL`, `PGHOST`/`PGUSER`/`PGPASSWORD`/
 and the `DATABASE_*` ones. PostgreSQL itself is installed on the server the
 first time a database is needed. Pass `--no-database` to skip all of this.
 
+**MySQL.** `database = "mysql"` works the same way, and the first deploy
+writes it when it sees MySQL in the project: the `mysql2`, `mysqlclient` or
+`PyMySQL` packages, a Prisma schema with `provider = "mysql"`, a
+`mysql://` address in `.env`, or Laravel's `DB_CONNECTION=mysql`. MySQL
+databases are served by MariaDB, which speaks MySQL's protocol and is what
+the server's own packages provide; it is installed the first time one is
+needed and listens on the server only. The app finds its database in
+`DATABASE_URL` and `MYSQL_URL` (`mysql://…`), and in `MYSQL_HOST`/
+`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PASSWORD`/`MYSQL_DATABASE`, the `MYSQL…`
+names without the underscore, and `DB_HOST`/`DB_PORT`/`DB_DATABASE`/
+`DB_USERNAME`/`DB_PASSWORD`. A server that already runs Oracle's MySQL is
+left as it is and the database is refused: the two cannot be installed
+side by side.
+
+An app with both kinds has one of each. `DATABASE_URL` and the names that
+belong to no kind (`DB_HOST` and the like) then speak of the PostgreSQL
+one; the MySQL one is under the `MYSQL…` names. Commands that take a
+database's name need it then: `merkeb db backup shop_mysql`. A database is
+named after its app, a MySQL one with `_mysql` at the end.
+
 A database that cannot be made or dropped says why in `merkeb db list`
 instead of staying "creating" for ever.
 
@@ -616,8 +638,8 @@ one.
 
 | Command | What it does |
 | --- | --- |
-| `merkeb db create [name]` | Create a database. Without a name: the one of the app in this directory |
-| `merkeb db list` | Your databases, the apps using them, the last backup |
+| `merkeb db create [name] [--engine mysql]` | Create a database. Without a name: the one of the app in this directory. PostgreSQL unless `--engine` says otherwise |
+| `merkeb db list` | Your databases, their kind, the apps using them, the last backup |
 | `merkeb db backup [--download [file]]` | Back up now, and optionally save the backup on your computer |
 | `merkeb db backups` | The backups kept on the server |
 | `merkeb db download [backup] [--to file]` | Save the newest (or a given) backup on your computer |
@@ -639,7 +661,9 @@ release each one is from, and `merkeb rollback` reminds you that going
 back to older code does not undo a migration, which such a copy does.
 Backups are stored by `merkebd` under `/var/lib/merkeb/server/backups` in
 `pg_dump`'s archive format, so a downloaded backup can be loaded anywhere
-with `pg_restore`.
+with `pg_restore`. A MySQL backup is gzipped SQL from `mariadb-dump`, with
+its views, triggers, routines and events: `gunzip -c file | mysql db`
+loads it anywhere.
 
 Backups on the server's own disk are lost together with the server. Have
 them [copied outside it](#backups-outside-the-server).
@@ -653,10 +677,20 @@ is how you move an existing database in. Statements a dump from elsewhere
 contains that do not apply here, such as other owners, are skipped and
 reported.
 
+MariaDB cannot put one database in the place of another, so a MySQL
+restore works in two steps. The dump is first loaded into a database
+beside the real one, by a user that reaches nothing else; a file that does
+not load stops there, and nothing was changed. Only then is the real
+database emptied and filled, and while that runs the app sees it filling.
+Should that fail all the same, what the database held is loaded back. A
+MySQL dump is SQL text from `mysqldump` or `mariadb-dump`, gzipped or not.
+Views, triggers and routines that a dump from elsewhere says belong to
+another user (`DEFINER`) are skipped and reported.
+
 A dump is a program: SQL text can hold lines that run commands on the
 machine that loads it. On your server a dump is loaded by a process that is
-no user of the server, sees it read-only, and is logged in to PostgreSQL as
-the database's own user. Whatever a dump holds, it reaches that one
+no user of the server, sees it read-only, and is logged in to the database
+server as the database's own user. Whatever a dump holds, it reaches that one
 database and nothing else: not the server, not merkeb, not the databases of
 other people on it.
 
@@ -820,8 +854,11 @@ control server can be reached.
   own user and a generated password, kept encrypted like a secret, and other
   databases' users cannot connect to it. The agent creates them as a
   PostgreSQL role that may create roles and databases and is not a
-  superuser. The one thing it may run as root is the fixed script that
-  installs PostgreSQL (`/usr/local/lib/merkeb/install-postgres`).
+  superuser. In MariaDB a database's user may use that one database, and
+  nothing on any other. A MariaDB that merkeb installed has no users
+  without a password and listens on the server itself only. The scripts
+  that install the two are fixed files that only root can change
+  (`/usr/local/lib/merkeb/install-postgres` and `install-mysql`).
 - The agent runs as root, which is what lets it give every app a system
   user of its own. An app's files belong to that user alone, so an app can
   read neither merkeb's keys nor another app's code, secrets or data, and
@@ -848,14 +885,14 @@ server is told to upgrade.
 | Path | Contents |
 | --- | --- |
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
-| `/usr/local/lib/merkeb/` | The fixed script that installs PostgreSQL |
+| `/usr/local/lib/merkeb/` | The fixed scripts that install PostgreSQL and MariaDB |
 | `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files, and `installed`: what the setup added to the server |
 | `/var/lib/merkeb/server/` | merkeb's own records, uploaded releases, database backups, TLS certificate, keys |
 | `/var/lib/merkeb/agent/` | Per app: its releases, its kept files (`data`) and its home; the runtimes installed for apps |
-| `/etc/sudoers.d/merkeb-databases` | Lets the agent's database tools run that one script |
 
 Services: `merkebd`, `merkeb-agent`, `caddy`, one `merkeb-app-…` unit per
-running app, and `postgresql` once a database was needed. Their logs are
+running app, and `postgresql` or `mariadb` once a database of that kind
+was needed. Their logs are
 in `journalctl -u <service>`. Users: `merkeb`, and one `mkb-…` per app.
 
 Besides its own files, the setup:
@@ -868,7 +905,8 @@ Besides its own files, the setup:
 - adds a 2 GB swap file on a server with less than 2 GB of memory;
 - opens ports 80, 443 and the API port in a firewall running on the server;
 - installs PostgreSQL when the first database is created, and creates one
-  role in it that may create databases and is not a superuser.
+  role in it that may create databases and is not a superuser;
+- installs MariaDB when the first MySQL database is created.
 
 ### Removing merkeb from a server
 
@@ -878,7 +916,7 @@ merkeb server uninstall root@203.0.113.10
 
 This asks first, then stops the apps and removes merkeb's programs,
 services, users and files, the apps' data and their databases, and what
-the setup added: Caddy, PostgreSQL, the swap file and the firewall
+the setup added: Caddy, PostgreSQL, MariaDB, the swap file and the firewall
 openings, each only when merkeb installed it and nothing else uses it.
 What it leaves in place it names. `--keep-data` leaves the releases,
 backups, settings and databases. Download what you want to keep first
@@ -933,7 +971,8 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   development: apps run as the user who started it, without a user or unit
   of their own, without the proxy setup, and `persist` needs a Unix system.
   On Windows, apps are stopped immediately rather than asked to shut down.
-- Databases are PostgreSQL, on the same server as the app.
+- Databases are PostgreSQL and MySQL (MariaDB), on the same server as the
+  app. A MySQL restore shows the app the database while it fills.
 - One process per app, on one server: there is no scaling across servers.
 - An app with a fixed `port` is stopped before its new release starts.
 - Job schedules are in UTC, and a job runs on the app's one server.

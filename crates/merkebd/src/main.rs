@@ -352,6 +352,10 @@ async fn main() -> std::io::Result<()> {
             if let Err(e) = routes::databases::schedule_backups(&backup_state).await {
                 eprintln!("Scheduling database backups failed: {e}");
             }
+            // A week of what the apps used.
+            let _ =
+                repo::metrics::prune(&backup_state.db, chrono::Utc::now() - repo::metrics::kept())
+                    .await;
             // A year of who did what.
             let _ = repo::audit::prune(&backup_state.db, chrono::Duration::days(365)).await;
         }

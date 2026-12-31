@@ -184,7 +184,11 @@ fn allowed(method: &Method, path: &str) -> bool {
             | ("GET" | "DELETE", ["apps" | "databases", _])
             | (
                 "GET",
-                ["apps", _, "logs" | "releases" | "domains" | "secrets"]
+                [
+                    "apps",
+                    _,
+                    "logs" | "metrics" | "releases" | "domains" | "secrets"
+                ]
             )
             | (
                 "POST",

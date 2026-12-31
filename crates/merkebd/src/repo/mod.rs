@@ -4,6 +4,7 @@ pub mod audit;
 pub mod databases;
 pub mod domains;
 pub mod logs;
+pub mod metrics;
 pub mod mounts;
 pub mod releases;
 pub mod secrets;

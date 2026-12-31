@@ -539,6 +539,28 @@ pub async fn get_logs(
     Ok(HttpResponse::Ok().json(entries))
 }
 
+#[derive(Deserialize)]
+pub struct MetricsQuery {
+    hours: Option<i64>,
+}
+
+/// `GET /apps/{id}/metrics?hours=N` — what the app used, minute by minute,
+/// over the last hour or the hours asked for.
+pub async fn get_metrics(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<Uuid>,
+    query: web::Query<MetricsQuery>,
+) -> ApiResult<HttpResponse> {
+    let app_id = path.into_inner();
+    owned_app(&state, app_id, &user).await?;
+    let kept = crate::repo::metrics::kept().num_hours();
+    let hours = query.hours.unwrap_or(1).clamp(1, kept);
+    let since = chrono::Utc::now() - chrono::Duration::hours(hours);
+    let points = crate::repo::metrics::list(&state.db, app_id, since).await?;
+    Ok(HttpResponse::Ok().json(points))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

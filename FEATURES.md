@@ -45,6 +45,9 @@ to use the features listed as done.
       after 3 failures in a row
 - [x] `start`, `stop`, `restart`, `delete`
 - [x] Logs stored on the server for 7 days; `merkeb logs`, `merkeb logs -f`
+- [x] Memory and processor use of each app, read from the kernel's own
+      count for it, kept for a week (`merkeb metrics`, and charts in the
+      dashboard)
 
 ### Configuration
 - [x] Environment variables in `merkeb.toml` (`merkeb env`)
@@ -121,7 +124,6 @@ to use the features listed as done.
 - [ ] Databases other than PostgreSQL
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
-- [ ] CPU and memory metrics per app
 - [ ] Teams and roles beyond administrator and user
 - [ ] Docker images as an alternative to running processes directly
 - [ ] Scheduled jobs

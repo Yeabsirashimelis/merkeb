@@ -79,6 +79,8 @@ $ merkeb deploy
 - **A way back** when the server is lost: one sealed file, or a copy in
   your own storage, brings the whole installation back on a new machine.
 - **Logs** streamed to your terminal with `merkeb logs -f`.
+- **Memory and processor use** of each app, kept for a week:
+  `merkeb metrics`, and drawn in the dashboard.
 - **Static sites** served straight from the build output.
 - **Several servers and several users**. Each user sees only their own
   apps and databases, deploys only to the servers they were let onto, and
@@ -188,6 +190,7 @@ have 100 domains.
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
+| `merkeb metrics [--hours 24]` | Memory and processor use over the last hour, or up to the week that is kept |
 | `merkeb restart` / `stop` / `start` | Control the app without uploading |
 | `merkeb releases` | Releases kept on the server |
 | `merkeb rollback [version]` | Go back to the previous (or a given) release |
@@ -320,6 +323,26 @@ encrypted secrets:
 files alone, and without a terminal (in CI) nothing is stored unless
 `--import-env` is given.
 
+### What an app uses
+
+```console
+$ merkeb metrics
+shop-api, the last hour: 60 readings
+
+  Memory  latest 212 MB   average 208 MB   highest 240 MB
+          ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇█▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇
+
+  CPU     latest 2.4%   average 3.1%   highest 61.0%
+          ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+```
+
+The server reads each app's memory and processor time every 20 seconds or
+so from the count the Linux kernel keeps for it, and keeps the highest
+reading of each minute for a week. `--hours 24` shows a day, `--hours 168`
+the week. CPU is the share of one processor: 200% is two kept busy. Where
+the app was not running the chart is empty. The dashboard draws the same
+readings. An app on a server whose agent was started by hand has none.
+
 ### The dashboard
 
 `merkeb dashboard` opens your apps, databases and servers in the browser:
@@ -333,8 +356,9 @@ $ merkeb dashboard
 ```
 
 - **Apps**: status, release, address and server of each; its output as it
-  is written; restart, stop, start and delete; its releases, and going
-  back to one; its domains and secrets.
+  is written; its memory and processor use over the last hour, day or
+  week; restart, stop, start and delete; its releases, and going back to
+  one; its domains and secrets.
 - **Databases**: status, the apps that use each, its backups; back up now,
   put a backup back, delete.
 - **Servers**: which are online, what they run, when they were last heard.

@@ -20,7 +20,8 @@ use crate::cli::{
 };
 use crate::commands::{
     app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd, init,
-    install_cmd, logs, offsite_cmd, secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
+    install_cmd, logs, metrics_cmd, offsite_cmd, secret_cmd, server_cmd, token_cmd, upgrade_cmd,
+    user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -95,6 +96,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Start => app_cmd::start().await,
         Commands::Stop => app_cmd::stop().await,
         Commands::Restart => app_cmd::restart().await,
+        Commands::Metrics { hours } => metrics_cmd::show(hours).await,
         Commands::Releases => app_cmd::releases().await,
         Commands::Rollback { version } => app_cmd::rollback(version).await,
         Commands::Delete { yes } => app_cmd::delete(yes).await,

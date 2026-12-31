@@ -72,6 +72,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/apps/{id}/restart", web::post().to(apps::restart_app))
         .route("/apps/{id}/rollback", web::post().to(apps::rollback))
         .route("/apps/{id}/logs", web::get().to(apps::get_logs))
+        .route("/apps/{id}/metrics", web::get().to(apps::get_metrics))
         .route("/apps/{id}/releases", web::get().to(apps::list_releases))
         .route("/apps/{id}/releases", web::post().to(apps::create_release))
         .route(

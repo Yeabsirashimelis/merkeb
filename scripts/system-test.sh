@@ -249,6 +249,28 @@ expect "Removed the access token"
 [ ! -e "$workflow" ] || die "the workflow is still there"
 if pushed; then die "the token still deploys after it was removed"; fi
 
+# ── What the apps use ──────────────────────────────────────────────────────
+step "What an app uses is read from the machine"
+# Memory with the first reading, the processor with the second: it is the
+# share of the time between two.
+# A site is measured like any other app: a process of its own serves it.
+for service in api web; do
+    measured=""
+    for _ in $(seq 1 40); do
+        inside "$PROJECT/$service" m metrics >/dev/null || die "\`merkeb metrics\` failed"
+        case "$said" in *"CPU     latest"*) measured=yes; break ;; esac
+        sleep 5
+    done
+    printf '%s\n' "$said" | sed 's/^/    /'
+    [ -n "$measured" ] || die "no reading of the processor arrived for $service"
+    printf '%s\n' "$said" | grep -Eq 'Memory  latest [1-9][0-9.]* (MB|GB)' \
+        || die "the memory of $service is not a megabyte or more"
+    printf '%s\n' "$said" | grep -Eq 'CPU     latest [0-9]+\.[0-9]%' \
+        || die "the processor use of $service is not a share"
+done
+inside "$PROJECT/api" refused metrics --hours 500
+expect "kept for a week"
+
 # ── The dashboard ──────────────────────────────────────────────────────────
 # Where a browser and scripts/dashboard-test.mjs can be run (DASHBOARD_TEST).
 if [ "${DASHBOARD_TEST:-}" = "yes" ]; then

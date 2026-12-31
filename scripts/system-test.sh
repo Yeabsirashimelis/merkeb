@@ -1791,13 +1791,11 @@ PY
     # nobody who does not know what the two were told.
     remote "grep -q 'https://door.merkeb.internal {' /etc/merkeb/caddy/apps.caddy" \
         || die "the first server has no door for the second to reach the database through"
-    for on in remote remote2; do
-        code="$($on "curl -sk -o /dev/null --max-time 10 -w '%{http_code}' --resolve door.merkeb.internal:443:127.0.0.1 https://door.merkeb.internal/ || true")"
-        case "$code" in
-            000|4*) ;;
-            *) die "the door to the databases answers one who proves nothing: $code" ;;
-        esac
-    done
+    code="$(remote "curl -sk -o /dev/null --max-time 10 -w '%{http_code}' --resolve door.merkeb.internal:443:127.0.0.1 https://door.merkeb.internal/ || true")"
+    [ "$code" = 000 ] || die "the door to the databases answers one who proves nothing: $code"
+    # The second server has no database of the app, and no door.
+    remote2 "! grep -q 'door.merkeb.internal' /etc/merkeb/caddy/apps.caddy" \
+        || die "the second server opened a door though no database is there"
     redis_id="$(basename "$(dirname "$(conf_of st_spread_redis)")")"
     [ -n "$redis_id" ] || die "the Redis database of the app is not on the first server"
     code="$(remote2 "curl -s -o /dev/null --max-time 10 -w '%{http_code}' --cacert /etc/merkeb/caddy/mesh/ca.pem --cert /etc/merkeb/caddy/mesh/cert.pem --key /etc/merkeb/caddy/mesh/key.pem --http1.1 --connect-to door.merkeb.internal:443:$ADDRESS:443 -H 'Connection: Upgrade' -H 'Upgrade: merkeb-database' -H 'Authorization: Bearer guessed' https://door.merkeb.internal/$redis_id || true")"

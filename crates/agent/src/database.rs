@@ -1,5 +1,5 @@
-//! PostgreSQL databases on this server: creating and dropping them, backing
-//! them up and restoring them.
+//! Databases on this server: creating and dropping them, backing them up
+//! and restoring them. What follows is PostgreSQL; MySQL is in `mysql`.
 //!
 //! The agent talks to PostgreSQL over the local socket as the role `merkeb`,
 //! which may create roles and databases and nothing more. On a server, where
@@ -28,6 +28,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
+
+mod mysql;
 
 /// Written by the server setup; installs PostgreSQL and creates the agent's
 /// role in it. Takes no arguments.
@@ -73,6 +75,10 @@ struct Journal {
     /// The contents from before the restore are stored on the server.
     #[serde(default)]
     saved: bool,
+    /// The database itself is being emptied and filled again: from here
+    /// on the restore is carried through, not started over.
+    #[serde(default)]
+    switching: bool,
     /// The restore is over, with this result.
     #[serde(default)]
     done: Option<Outcome>,
@@ -178,7 +184,7 @@ fn create_statements(
 /// Names and passwords go into SQL as they are, so both are checked here as
 /// well as on the server that made them.
 fn check(spec: &DatabaseSpec) -> Result<()> {
-    if spec.engine != database::POSTGRES {
+    if !database::ENGINES.contains(&spec.engine.as_str()) {
         bail!(
             "This agent cannot create '{}' databases. Upgrade the server with `merkeb server upgrade`.",
             spec.engine
@@ -614,6 +620,15 @@ async fn dump(spec: &DatabaseSpec, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Dump a database of any engine, as its own user.
+async fn dump_of(spec: &DatabaseSpec, file: &Path) -> Result<()> {
+    if spec.engine == database::MYSQL {
+        mysql::dump(spec, file).await
+    } else {
+        dump(spec, file).await
+    }
+}
+
 /// Free space on the filesystem that holds `path`.
 fn free_space(path: &Path) -> Option<u64> {
     #[cfg(unix)]
@@ -637,28 +652,59 @@ fn megabytes(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
+/// The first bytes of a file, enough to tell what it is.
+async fn read_start(file: &Path) -> Result<Vec<u8>> {
+    let mut start = vec![0u8; 64 * 1024];
+    let mut handle = tokio::fs::File::open(file).await?;
+    let mut filled = 0;
+    loop {
+        let read = handle.read(&mut start[filled..]).await?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+        if filled == start.len() {
+            break;
+        }
+    }
+    start.truncate(filled);
+    Ok(start)
+}
+
+/// Unpack gzipped SQL beside the file and return where. `engine` is whose
+/// dump it has to be, for the message when it is not SQL.
+async fn unpack(file: &Path, engine: &str) -> Result<PathBuf> {
+    let unpacked = file.with_extension("sql");
+    let (from, to) = (file.to_path_buf(), unpacked.clone());
+    let text = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let mut reader = flate2::read::GzDecoder::new(std::fs::File::open(from)?);
+        let mut writer = std::fs::File::create(&to)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        let mut head = vec![0u8; 64 * 1024];
+        let read = std::io::Read::read(&mut std::fs::File::open(&to)?, &mut head)?;
+        Ok(looks_like_sql(&head[..read]))
+    })
+    .await?
+    .context("The file could not be unpacked");
+    match text {
+        Ok(true) => Ok(unpacked),
+        Ok(false) => {
+            let _ = tokio::fs::remove_file(&unpacked).await;
+            bail!("The file is not a {engine} dump: what it unpacks to is not SQL text")
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&unpacked).await;
+            Err(e)
+        }
+    }
+}
+
 /// Check that a file is a dump PostgreSQL can read, and return the SQL file
 /// to load when it is not in the archive format. Nothing is changed.
 async fn inspect(file: &Path) -> Result<Option<PathBuf>> {
-    let mut start = vec![0u8; 64 * 1024];
-    let read = {
-        let mut handle = tokio::fs::File::open(file).await?;
-        let mut filled = 0;
-        loop {
-            let read = handle.read(&mut start[filled..]).await?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-            if filled == start.len() {
-                break;
-            }
-        }
-        filled
-    };
-    let start = &start[..read];
+    let start = read_start(file).await?;
     let path = file.to_string_lossy().to_string();
-    match format_of(start) {
+    match format_of(&start) {
         Format::Archive => {
             run(
                 "pg_restore",
@@ -671,27 +717,9 @@ async fn inspect(file: &Path) -> Result<Option<PathBuf>> {
             .context("The file is not a readable PostgreSQL dump")?;
             Ok(None)
         }
-        Format::GzipSql => {
-            let unpacked = file.with_extension("sql");
-            let (from, to) = (file.to_path_buf(), unpacked.clone());
-            let text = tokio::task::spawn_blocking(move || -> Result<bool> {
-                let mut reader = flate2::read::GzDecoder::new(std::fs::File::open(from)?);
-                let mut writer = std::fs::File::create(&to)?;
-                std::io::copy(&mut reader, &mut writer)?;
-                let mut head = vec![0u8; 64 * 1024];
-                let read = std::io::Read::read(&mut std::fs::File::open(&to)?, &mut head)?;
-                Ok(looks_like_sql(&head[..read]))
-            })
-            .await?
-            .context("The file could not be unpacked")?;
-            if !text {
-                let _ = tokio::fs::remove_file(&unpacked).await;
-                bail!("The file is not a PostgreSQL dump: what it unpacks to is not SQL text");
-            }
-            Ok(Some(unpacked))
-        }
+        Format::GzipSql => Ok(Some(unpack(file, "PostgreSQL").await?)),
         Format::Sql => {
-            if !looks_like_sql(start) {
+            if !looks_like_sql(&start) {
                 bail!(
                     "The file is not a PostgreSQL dump. A dump is made with `pg_dump`, as an archive (`-Fc`) or as SQL text, plain or gzipped"
                 );
@@ -769,7 +797,8 @@ async fn count_errors(stderr: impl tokio::io::AsyncRead + Unpin) -> (Loaded, boo
         if text.is_empty() {
             continue;
         }
-        if text.contains("ERROR:") || text.contains("error:") {
+        // PostgreSQL's tools write `ERROR:`, MariaDB's `ERROR 1064 (42000) at line 5:`.
+        if text.contains("ERROR:") || text.contains("error:") || text.starts_with("ERROR ") {
             loaded.errors += 1;
             if loaded.first.is_none() {
                 loaded.first = Some(without_path(text).chars().take(300).collect());
@@ -791,22 +820,35 @@ pub struct Loader {
     run_dir: PathBuf,
 }
 
+/// How a tool that loaded a dump ended.
+struct Ran {
+    loaded: Loaded,
+    /// The tool said that its errors were statements it skipped.
+    ignored_only: bool,
+    /// The last line it wrote.
+    last: String,
+    /// It ended without an error status.
+    clean: bool,
+}
+
 impl Loader {
-    /// Load a dump into the empty database `into`, as the user of `spec`.
+    /// Run the command that loads the dump `input`, which it reads on its
+    /// standard input.
     ///
-    /// A dump is a program: SQL text may hold lines that `psql` runs as
+    /// A dump is a program: SQL text may hold lines that the tool runs as
     /// commands of the server it is on, and any dump may hold statements
     /// that try to become another database user. So on a server it is
-    /// loaded by a process that is nobody there, and that is logged in to
-    /// PostgreSQL as the database's own user and nothing more: all it can
+    /// loaded by a process that is nobody there, and `env` logs that
+    /// process in as the database's own user and nothing more: all it can
     /// reach is what the app of that database reaches anyway.
-    async fn load(
+    async fn confined(
         &self,
-        spec: &DatabaseSpec,
-        into: &str,
-        archive: &Path,
-        sql_file: Option<&Path>,
-    ) -> Result<Loaded> {
+        id: Uuid,
+        program: &str,
+        command: &str,
+        env: &BTreeMap<String, String>,
+        input: &Path,
+    ) -> Result<Ran> {
         if !self.launcher.isolates() {
             if sandbox::privileged() {
                 bail!(
@@ -815,6 +857,71 @@ impl Loader {
             }
             // The agent of somebody's own machine: everything on it runs
             // as the one user already.
+            let file = std::fs::File::open(input)
+                .with_context(|| format!("Failed to open {}", input.display()))?;
+            let mut child = crate::process::shell_command(command)
+                .envs(env)
+                .stdin(Stdio::from(file))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("`{program}` could not be started"))?;
+            let stderr = child.stderr.take().context("no error output")?;
+            let counting = tokio::spawn(count_errors(stderr));
+            let status = tokio::time::timeout(TRANSFER_LIMIT, child.wait())
+                .await
+                .with_context(|| format!("`{program}` did not finish in time"))??;
+            let (loaded, ignored_only, last) = counting.await.context("reading errors failed")?;
+            return Ok(Ran {
+                loaded,
+                ignored_only,
+                last,
+                clean: status.success(),
+            });
+        }
+        let step = self
+            .launcher
+            .guarded(&Guarded {
+                id,
+                command,
+                env,
+                run_dir: &self.run_dir,
+                input,
+                limit: TRANSFER_LIMIT,
+            })
+            .await;
+        let result = async {
+            let mut step = step.with_context(|| format!("`{program}` could not be started"))?;
+            let stderr = step.errors().context("no error output")?;
+            let counting = tokio::spawn(count_errors(stderr));
+            let status = tokio::time::timeout(TRANSFER_LIMIT, step.ended())
+                .await
+                .with_context(|| format!("`{program}` did not finish in time"))??;
+            let (loaded, ignored_only, last) = counting.await.context("reading errors failed")?;
+            Ok(Ran {
+                loaded,
+                ignored_only,
+                last,
+                clean: status.success(),
+            })
+        }
+        .await;
+        // The unit's description holds the database's password.
+        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
+        result
+    }
+
+    /// Load a PostgreSQL dump into the empty database `into`, as the user
+    /// of `spec`.
+    async fn load(
+        &self,
+        spec: &DatabaseSpec,
+        into: &str,
+        archive: &Path,
+        sql_file: Option<&Path>,
+    ) -> Result<Loaded> {
+        if !self.launcher.isolates() && !sandbox::privileged() {
             return load_directly(into, &spec.name, archive, sql_file).await;
         }
         // Dumps made elsewhere mention owners and extensions this server
@@ -829,36 +936,15 @@ impl Loader {
         };
         let mut env = login(spec, port().await?);
         env.insert("PGDATABASE".to_string(), into.to_string());
-        let step = self
-            .launcher
-            .guarded(&Guarded {
-                id: spec.id,
-                command,
-                env: &env,
-                run_dir: &self.run_dir,
-                input: sql_file.unwrap_or(archive),
-                limit: TRANSFER_LIMIT,
-            })
-            .await;
-        let result = async {
-            let mut step = step.with_context(|| format!("`{program}` could not be started"))?;
-            let stderr = step.errors().context("no error output")?;
-            let counting = tokio::spawn(count_errors(stderr));
-            let status = tokio::time::timeout(TRANSFER_LIMIT, step.ended())
-                .await
-                .with_context(|| format!("`{program}` did not finish in time"))??;
-            let (loaded, ignored_only, last) = counting.await.context("reading errors failed")?;
-            // pg_restore ends with an error status when it skipped
-            // statements; any other failure means the dump was not loaded.
-            if !status.success() && !ignored_only {
-                bail!("`{program}` failed: {last}");
-            }
-            Ok(loaded)
+        let ran = self
+            .confined(spec.id, program, command, &env, sql_file.unwrap_or(archive))
+            .await?;
+        // pg_restore ends with an error status when it skipped statements;
+        // any other failure means the dump was not loaded.
+        if !ran.clean && !ran.ignored_only {
+            bail!("`{program}` failed: {}", ran.last);
         }
-        .await;
-        // The unit's description holds the database's password.
-        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
-        result
+        Ok(ran.loaded)
     }
 }
 
@@ -1133,10 +1219,11 @@ impl Databases {
         let deleting = spec.status == database::DELETING;
         let result = {
             let _turn = self.turn.lock().await;
-            if deleting {
-                drop_database(spec).await.map(|()| None)
-            } else {
-                create(spec).await.map(Some)
+            match (deleting, spec.engine.as_str()) {
+                (true, database::MYSQL) => mysql::drop_database(spec).await.map(|()| None),
+                (true, _) => drop_database(spec).await.map(|()| None),
+                (false, database::MYSQL) => mysql::create(spec).await.map(Some),
+                (false, _) => create(spec).await.map(Some),
             }
         };
         let (status, message, port) = match result {
@@ -1164,14 +1251,23 @@ impl Databases {
     /// Dump the database and upload the dump as backup `id`.
     async fn save(&self, spec: &DatabaseSpec, id: Uuid) -> Result<()> {
         check(spec)?;
-        claim(spec).await?;
+        let mysql = spec.engine == database::MYSQL;
+        if mysql {
+            mysql::claim(spec, false).await?;
+        } else {
+            claim(spec).await?;
+        }
         let file = self.scratch(id)?;
         // A dump is smaller than the database, but by how much is not
         // known before it is made: there must be room for all of it.
-        let size: u64 = sql(&format!("SELECT pg_database_size('{}')", spec.name))
-            .await?
-            .parse()
-            .unwrap_or(0);
+        let size: u64 = if mysql {
+            mysql::size(spec).await?
+        } else {
+            sql(&format!("SELECT pg_database_size('{}')", spec.name))
+                .await?
+                .parse()
+                .unwrap_or(0)
+        };
         if let Some(free) = free_space(&self.work_dir)
             && free < size + SPACE_MARGIN
         {
@@ -1182,7 +1278,7 @@ impl Databases {
             );
         }
         let result = async {
-            dump(spec, &file).await?;
+            dump_of(spec, &file).await?;
             self.client.upload_backup(id, &file).await
         }
         .await;
@@ -1264,13 +1360,24 @@ impl Databases {
     ) -> Result<Option<String>> {
         check(spec)?;
         let unchanged = |e: anyhow::Error| anyhow!("{e:#}. Nothing was changed.");
-        claim(spec).await.map_err(unchanged)?;
+        let mysql = spec.engine == database::MYSQL;
+        if mysql {
+            mysql::claim(spec, journal.switching)
+                .await
+                .map_err(unchanged)?;
+        } else {
+            claim(spec).await.map_err(unchanged)?;
+        }
 
         // First find out that the backup is one that can be loaded.
         let file = self.scratch(job.backup)?;
         let inspected = async {
             self.client.download_backup(job.backup, &file).await?;
-            inspect(&file).await
+            if mysql {
+                mysql::inspect(&file).await.map(Some)
+            } else {
+                inspect(&file).await
+            }
         }
         .await;
         let sql_file = match inspected {
@@ -1290,14 +1397,18 @@ impl Databases {
         // What the database holds now is kept on the server, so a restore
         // of the wrong backup can be undone. Once it is stored it is never
         // made again: a second run would store what the first one loaded.
+        let before = self.scratch(job.safety_backup)?;
         if !journal.saved {
-            let before = self.scratch(job.safety_backup)?;
             let saved = async {
-                dump(spec, &before).await?;
+                dump_of(spec, &before).await?;
                 self.client.upload_backup(job.safety_backup, &before).await
             }
             .await;
-            let _ = tokio::fs::remove_file(&before).await;
+            // MySQL's is kept at hand until the restore is over: it is
+            // what goes back in when the database cannot be filled.
+            if !mysql || saved.is_err() {
+                let _ = tokio::fs::remove_file(&before).await;
+            }
             if let Err(e) = saved {
                 cleanup().await;
                 let message = format!("{e:#}");
@@ -1314,12 +1425,61 @@ impl Databases {
             self.write_journal(job.id, journal)?;
         }
 
+        if mysql {
+            let sql = sql_file.clone().unwrap_or_else(|| file.clone());
+            let result = self.replace_mysql(spec, job, journal, &sql, &before).await;
+            cleanup().await;
+            let _ = tokio::fs::remove_file(&before).await;
+            let _ = tokio::fs::remove_file(before.with_extension("sql")).await;
+            return result;
+        }
         let result = replace_with(&self.loader, spec, &file, sql_file.as_deref(), || {
             self.may_switch(job.id)
         })
         .await;
         cleanup().await;
         result.map_err(unchanged)
+    }
+
+    /// Put a dump in the place of what a MySQL database holds. The dump is
+    /// tried out beside the database first; from the moment the database
+    /// itself is emptied the restore is carried through, and when it
+    /// cannot be, what the database held is loaded back.
+    async fn replace_mysql(
+        &self,
+        spec: &DatabaseSpec,
+        job: &RestoreJob,
+        journal: &mut Journal,
+        sql_file: &Path,
+        before: &Path,
+    ) -> Result<Option<String>> {
+        let unchanged = |e: anyhow::Error| anyhow!("{e:#}. Nothing was changed.");
+        if !journal.switching {
+            mysql::try_out(&self.loader, spec, sql_file)
+                .await
+                .map_err(unchanged)?;
+            // Everything up to here can be thrown away. Ask before going
+            // on: the restore may have been cancelled meanwhile.
+            self.may_switch(job.id).await.map_err(unchanged)?;
+            journal.switching = true;
+            self.write_journal(job.id, journal).map_err(unchanged)?;
+        }
+        match mysql::fill(&self.loader, spec, sql_file).await {
+            Ok(note) => Ok(note),
+            Err(failure) => {
+                let put_back = async {
+                    if !before.exists() {
+                        self.client
+                            .download_backup(job.safety_backup, before)
+                            .await?;
+                    }
+                    let held = mysql::inspect(before).await?;
+                    mysql::fill(&self.loader, spec, &held).await.map(|_| ())
+                }
+                .await;
+                Err(mysql::not_filled(failure, put_back, job.safety_backup))
+            }
+        }
     }
 
     /// Ask the server whether the restore is still wanted, for up to a
@@ -1431,6 +1591,9 @@ mod tests {
         assert!(check(&spec("shop", "")).is_err());
         let mut other = spec("shop", "abc123");
         other.engine = "mysql".to_string();
+        assert!(check(&other).is_ok());
+        // A kind this agent has never heard of: a newer server asks.
+        other.engine = "oracle".to_string();
         assert!(check(&other).is_err());
     }
 
@@ -1506,6 +1669,7 @@ mod tests {
     fn a_restore_remembers_how_far_it_got() {
         let journal = Journal {
             saved: true,
+            switching: true,
             done: Some(Outcome {
                 ok: false,
                 message: Some("why".to_string()),

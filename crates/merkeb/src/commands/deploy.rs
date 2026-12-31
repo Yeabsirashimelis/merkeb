@@ -216,7 +216,7 @@ fn offer_from(
             .as_ref()
             .is_some_and(|env| env.contains_key(name))
             // The same goes for the database merkeb creates.
-            || (config.database.is_some() && shared::database::PROVIDED.contains(&name))
+            || (config.database.is_some() && shared::database::provided_names().contains(&name))
     };
     let mut offer = Offer {
         files,
@@ -665,10 +665,7 @@ async fn prepare(
         options.new_app,
     )
     .await?;
-    if config.database.is_some()
-        && db_cmd::ensure_for_app(client, &config, app_id, created)
-            .await?
-            .is_some()
+    if config.database.is_some() && db_cmd::ensure_for_app(client, &config, app_id, created).await?
     {
         shared.restart.insert(app_id);
     }

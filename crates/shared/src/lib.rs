@@ -601,6 +601,10 @@ pub struct AppSpec {
     /// command runs.
     #[serde(default)]
     pub backup_first: Option<Uuid>,
+    /// The backups of its other databases to wait for as well, when it has
+    /// several.
+    #[serde(default)]
+    pub more_backups_first: Vec<Uuid>,
 }
 
 /// Another app on the same server, reachable under `path` of the domains

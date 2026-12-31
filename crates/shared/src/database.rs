@@ -4,22 +4,48 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The only engine so far.
+/// PostgreSQL: one server, a database and a user for each.
 pub const POSTGRES: &str = "postgres";
+/// MariaDB, which speaks MySQL's protocol: one server, a database and a
+/// user for each.
+pub const MYSQL: &str = "mysql";
+
+/// The engines a database can be made with.
+pub const ENGINES: &[&str] = &[POSTGRES, MYSQL];
+
+/// The engine a word stands for: its name, or another name people use.
+pub fn engine_named(word: &str) -> Option<&'static str> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" | "pg" => Some(POSTGRES),
+        "mysql" | "mariadb" => Some(MYSQL),
+        _ => None,
+    }
+}
+
+/// What an engine is called when it is spoken of.
+pub fn engine_title(engine: &str) -> &'static str {
+    match engine {
+        MYSQL => "MySQL (MariaDB)",
+        _ => "PostgreSQL",
+    }
+}
+
+/// The port an engine listens on when the agent has not said.
+pub fn default_port(engine: &str) -> i64 {
+    match engine {
+        MYSQL => 3306,
+        _ => 5432,
+    }
+}
 
 /// Environment variable an attached app finds its database address in.
 pub const URL_ENV: &str = "DATABASE_URL";
 
-/// Every variable an app connected to a database is given. Apps read the
-/// address of their database under many names; these are the usual ones.
-pub const PROVIDED: &[&str] = &[
+/// The names apps look for the parts of their database's address under,
+/// whatever the engine. An app with two databases finds the first of
+/// them there: PostgreSQL before MySQL.
+const GENERAL: &[&str] = &[
     "DATABASE_URL",
-    "POSTGRES_URL",
-    "PGHOST",
-    "PGPORT",
-    "PGUSER",
-    "PGPASSWORD",
-    "PGDATABASE",
     "DB_HOST",
     "DB_PORT",
     "DB_USER",
@@ -27,11 +53,6 @@ pub const PROVIDED: &[&str] = &[
     "DB_PASSWORD",
     "DB_NAME",
     "DB_DATABASE",
-    "POSTGRES_HOST",
-    "POSTGRES_PORT",
-    "POSTGRES_USER",
-    "POSTGRES_PASSWORD",
-    "POSTGRES_DB",
     "DATABASE_HOST",
     "DATABASE_PORT",
     "DATABASE_USER",
@@ -39,11 +60,69 @@ pub const PROVIDED: &[&str] = &[
     "DATABASE_NAME",
 ];
 
-/// The value of each of [`PROVIDED`] for a database.
-pub fn provided(name: &str, password: &str, host: &str, port: i64) -> Vec<(&'static str, String)> {
-    let url = format!("postgresql://{name}:{password}@{host}:{port}/{name}");
-    PROVIDED
+/// The names that belong to one engine alone.
+fn own_names(engine: &str) -> &'static [&'static str] {
+    match engine {
+        MYSQL => &[
+            "MYSQL_URL",
+            "MYSQL_HOST",
+            "MYSQL_PORT",
+            "MYSQL_USER",
+            "MYSQL_PASSWORD",
+            "MYSQL_DATABASE",
+            "MYSQLHOST",
+            "MYSQLPORT",
+            "MYSQLUSER",
+            "MYSQLPASSWORD",
+            "MYSQLDATABASE",
+        ],
+        _ => &[
+            "POSTGRES_URL",
+            "PGHOST",
+            "PGPORT",
+            "PGUSER",
+            "PGPASSWORD",
+            "PGDATABASE",
+            "POSTGRES_HOST",
+            "POSTGRES_PORT",
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_DB",
+        ],
+    }
+}
+
+/// Every variable an app may be given for a database of any engine.
+pub fn provided_names() -> Vec<&'static str> {
+    let mut names = GENERAL.to_vec();
+    for engine in ENGINES {
+        names.extend(own_names(engine));
+    }
+    names
+}
+
+/// The address apps on the same server reach a database at.
+pub fn url(engine: &str, name: &str, password: &str, host: &str, port: i64) -> String {
+    match engine {
+        MYSQL => format!("mysql://{name}:{password}@{host}:{port}/{name}"),
+        _ => format!("postgresql://{name}:{password}@{host}:{port}/{name}"),
+    }
+}
+
+/// Every variable an app connected to a database is given, with its
+/// value. Apps read the address of their database under many names; these
+/// are the usual ones.
+pub fn provided(
+    engine: &str,
+    name: &str,
+    password: &str,
+    host: &str,
+    port: i64,
+) -> Vec<(&'static str, String)> {
+    let url = url(engine, name, password, host, port);
+    GENERAL
         .iter()
+        .chain(own_names(engine))
         .map(|variable| {
             let value = if variable.ends_with("_URL") {
                 url.clone()
@@ -60,6 +139,15 @@ pub fn provided(name: &str, password: &str, host: &str, port: i64) -> Vec<(&'sta
             (*variable, value)
         })
         .collect()
+}
+
+/// Where an engine stands when an app has databases of several: the one
+/// that comes first is the one `DATABASE_URL` and the like speak of.
+pub fn rank(engine: &str) -> usize {
+    ENGINES
+        .iter()
+        .position(|known| *known == engine)
+        .unwrap_or(ENGINES.len())
 }
 
 // What the agent last reported about a database.
@@ -102,10 +190,46 @@ pub fn validate_name(name: &str) -> Result<(), String> {
             "A database name can be at most {MAX_NAME} characters"
         ));
     }
-    if name.starts_with("pg_") || ["postgres", "merkeb", "template0", "template1"].contains(&name) {
-        return Err(format!("'{name}' is a name PostgreSQL keeps for itself"));
+    // Whatever the engine: a name is free or taken for all of them.
+    const KEPT: &[&str] = &[
+        "postgres",
+        "merkeb",
+        "template0",
+        "template1",
+        "mysql",
+        "mariadb",
+        "root",
+        "sys",
+        "information_schema",
+        "performance_schema",
+    ];
+    // What a restore makes beside a database while it works.
+    if ["_mkb_new", "_mkb_old", "_mkb_load"]
+        .iter()
+        .any(|ending| name.ends_with(ending))
+    {
+        return Err(format!(
+            "'{name}' ends the way merkeb's own working copies do. Choose another name."
+        ));
+    }
+    if name.starts_with("pg_") || KEPT.contains(&name) {
+        return Err(format!(
+            "'{name}' is a name the database servers keep for themselves"
+        ));
     }
     Ok(())
+}
+
+/// The name of an app's database of an engine: `shop-backend` has
+/// `shop_backend` in PostgreSQL, and `shop_backend_mysql` in MySQL.
+pub fn name_for(app: &str, engine: &str) -> String {
+    if engine == POSTGRES {
+        return name_for_app(app);
+    }
+    let ending = format!("_{engine}");
+    let mut name = name_for_app(app);
+    name.truncate(MAX_NAME - ending.len());
+    name + &ending
 }
 
 /// The database name used for an app: `shop-backend` → `shop_backend`.
@@ -136,6 +260,9 @@ pub struct CreateDatabase {
     /// App to connect to the database. It is created on that app's server.
     #[serde(default)]
     pub app: Option<Uuid>,
+    /// `postgres` when left out.
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -254,10 +381,11 @@ mod tests {
 
     #[test]
     fn a_database_is_announced_under_the_usual_names() {
-        let given: std::collections::BTreeMap<_, _> = provided("shop", "pw", "127.0.0.1", 5432)
-            .into_iter()
-            .collect();
-        assert_eq!(given.len(), PROVIDED.len());
+        let given: std::collections::BTreeMap<_, _> =
+            provided(POSTGRES, "shop", "pw", "127.0.0.1", 5432)
+                .into_iter()
+                .collect();
+        assert_eq!(given.len(), 24);
         assert_eq!(
             given["DATABASE_URL"],
             "postgresql://shop:pw@127.0.0.1:5432/shop"
@@ -279,6 +407,69 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_database_is_announced_under_the_names_of_mysql() {
+        let given: std::collections::BTreeMap<_, _> =
+            provided(MYSQL, "shop", "pw", "127.0.0.1", 3306)
+                .into_iter()
+                .collect();
+        assert_eq!(given["DATABASE_URL"], "mysql://shop:pw@127.0.0.1:3306/shop");
+        assert_eq!(given["MYSQL_URL"], given["DATABASE_URL"]);
+        for (name, value) in [
+            ("MYSQL_HOST", "127.0.0.1"),
+            ("MYSQLPORT", "3306"),
+            ("MYSQL_USER", "shop"),
+            ("MYSQL_PASSWORD", "pw"),
+            ("MYSQL_DATABASE", "shop"),
+            ("DB_DATABASE", "shop"),
+            ("DB_USERNAME", "shop"),
+            ("DB_PORT", "3306"),
+        ] {
+            assert_eq!(given[name], value, "{name}");
+        }
+        // Nothing of PostgreSQL's is set for it.
+        assert!(
+            !given
+                .keys()
+                .any(|name| name.starts_with("PG") || name.starts_with("POSTGRES"))
+        );
+        // Every name of every engine is known, each once.
+        let names = provided_names();
+        let mut once = names.clone();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(names.len(), once.len());
+        assert!(
+            names.contains(&"PGHOST")
+                && names.contains(&"MYSQL_URL")
+                && names.contains(&"DATABASE_URL")
+        );
+    }
+
+    #[test]
+    fn engines_are_known_by_the_names_people_use() {
+        for (word, engine) in [
+            ("postgres", POSTGRES),
+            ("PostgreSQL", POSTGRES),
+            (" pg ", POSTGRES),
+            ("mysql", MYSQL),
+            ("MariaDB", MYSQL),
+        ] {
+            assert_eq!(engine_named(word), Some(engine), "{word}");
+        }
+        assert_eq!(engine_named("oracle"), None);
+        assert_eq!(engine_named(""), None);
+        assert_eq!(default_port(POSTGRES), 5432);
+        assert_eq!(default_port(MYSQL), 3306);
+        assert!(rank(POSTGRES) < rank(MYSQL));
+        assert!(rank(MYSQL) < rank("unknown"));
+        assert_eq!(name_for("shop-backend", POSTGRES), "shop_backend");
+        assert_eq!(name_for("shop-backend", MYSQL), "shop_backend_mysql");
+        let long = name_for(&"x".repeat(80), MYSQL);
+        assert!(long.len() <= MAX_NAME && long.ends_with("_mysql"), "{long}");
+        assert!(validate_name(&long).is_ok());
+    }
+
+    #[test]
     fn names_are_safe_to_put_in_sql() {
         assert!(validate_name("shop").is_ok());
         assert!(validate_name("shop_backend2").is_ok());
@@ -293,6 +484,12 @@ mod tests {
             "postgres",
             "pg_catalog",
             "merkeb",
+            "mysql",
+            "information_schema",
+            "root",
+            "shop_mkb_new",
+            "shop_mkb_old",
+            "shop_mkb_load",
         ] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
@@ -305,6 +502,7 @@ mod tests {
         assert_eq!(name_for_app("JobTrack.Pro"), "jobtrack_pro");
         assert_eq!(name_for_app("2048"), "db_2048");
         assert_eq!(name_for_app("postgres"), "db_postgres");
+        assert_eq!(name_for_app("mysql"), "db_mysql");
         let long = name_for_app(&"x".repeat(80));
         assert!(validate_name(&long).is_ok());
     }

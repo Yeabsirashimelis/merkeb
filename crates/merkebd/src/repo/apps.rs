@@ -362,10 +362,15 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 mounts: Vec::new(),
                 released: row.try_get("released")?,
                 backup_first: row.try_get("backup_first")?,
+                more_backups_first: Vec::new(),
             })
         })
         .collect::<Result<_, Error>>()?;
     for spec in &mut specs {
+        if !spec.released {
+            spec.more_backups_first =
+                crate::repo::releases::more_backups(db, spec.release_id).await?;
+        }
         spec.domains = domains::list(db, spec.app_id).await?;
         spec.mounts = mounts::for_host(db, spec.app_id).await?;
     }
@@ -858,11 +863,33 @@ mod tests {
         .await
         .unwrap();
         releases::set_backup(&db, release_id, backup).await.unwrap();
+        // The app has a MySQL database as well: a copy of that one too.
+        let second_id = databases::create_with(
+            &db,
+            user_id,
+            agent_id,
+            "shopdb_mysql",
+            database::MYSQL,
+            b"sealed",
+        )
+        .await
+        .unwrap();
+        let second = databases::add_backup(
+            &db,
+            second_id,
+            database::BEFORE_RELEASE,
+            database::PENDING,
+            0,
+        )
+        .await
+        .unwrap();
+        releases::add_backup(&db, release_id, second).await.unwrap();
         activate_release(&db, app_id, release_id).await.unwrap();
 
         let spec = specs_for_agent(&db, agent_id).await.unwrap().remove(0);
         assert!(!spec.released);
         assert_eq!(spec.backup_first, Some(backup));
+        assert_eq!(spec.more_backups_first, [second]);
         assert_eq!(
             databases::backup_progress(&db, agent_id, backup)
                 .await
@@ -886,6 +913,7 @@ mod tests {
         let spec = specs_for_agent(&db, agent_id).await.unwrap().remove(0);
         assert!(spec.released);
         assert_eq!(spec.backup_first, None);
+        assert!(spec.more_backups_first.is_empty());
         assert_eq!(releases::about_to_run(&db, release_id).await.unwrap(), None);
     }
 }

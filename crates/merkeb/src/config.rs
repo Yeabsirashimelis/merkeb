@@ -68,10 +68,11 @@ pub struct MerkebConfig {
     /// one: the directories below it that are apps of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
-    /// `postgres` gives the app a PostgreSQL database on its server, created
-    /// by the first deploy, with its address in `DATABASE_URL`.
+    /// `postgres` or `mysql` gives the app a database of that kind on its
+    /// server, created by the first deploy, with its address in
+    /// `DATABASE_URL`. A list gives it one of each kind named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    pub database: Option<Wanted>,
     /// Paths of this app's address that another service of the project
     /// answers: `"/api" = "backend"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,7 +137,70 @@ impl MountTo {
     }
 }
 
+/// The kinds of database an app asks for: one, or a list of them.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum Wanted {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Wanted {
+    /// What to write for these kinds: nothing for none, a word for one.
+    pub fn of(engines: &[&str]) -> Option<Self> {
+        match engines {
+            [] => None,
+            [one] => Some(Self::One(one.to_string())),
+            several => Some(Self::Several(
+                several.iter().map(|engine| engine.to_string()).collect(),
+            )),
+        }
+    }
+
+    /// The kinds asked for, each once, the one `DATABASE_URL` speaks of
+    /// first. Says what is wrong with what was written otherwise.
+    pub fn engines(&self) -> Result<Vec<&'static str>, String> {
+        use shared::database;
+        let words: Vec<&str> = match self {
+            Self::One(word) => vec![word.as_str()],
+            Self::Several(words) => words.iter().map(String::as_str).collect(),
+        };
+        if words.is_empty() {
+            return Err(
+                "is an empty list. Remove it, or name a kind: \"postgres\" or \"mysql\""
+                    .to_string(),
+            );
+        }
+        let mut engines = Vec::new();
+        for word in words {
+            let engine = database::engine_named(word).ok_or_else(|| {
+                format!(
+                    "names '{word}', which is not a kind of database merkeb makes. It makes: {}",
+                    database::ENGINES.join(", ")
+                )
+            })?;
+            if engines.contains(&engine) {
+                return Err(format!(
+                    "names {} twice. An app gets one database of each kind",
+                    database::engine_title(engine)
+                ));
+            }
+            engines.push(engine);
+        }
+        engines.sort_by_key(|engine| database::rank(engine));
+        Ok(engines)
+    }
+}
+
 impl MerkebConfig {
+    /// The kinds of database the app asks for.
+    pub fn engines(&self) -> Vec<&'static str> {
+        self.database
+            .as_ref()
+            .and_then(|wanted| wanted.engines().ok())
+            .unwrap_or_default()
+    }
+
     /// What the server needs to build and run this project.
     pub fn release_config(&self) -> ReleaseConfig {
         ReleaseConfig {
@@ -326,12 +390,10 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
     {
         bail!("`runtime` in {CONFIG_FILE}: {reason}");
     }
-    if let Some(engine) = &config.database
-        && engine != shared::database::POSTGRES
+    if let Some(wanted) = &config.database
+        && let Err(reason) = wanted.engines()
     {
-        bail!(
-            "`database = \"{engine}\"` in {CONFIG_FILE} is not supported. Use `database = \"postgres\"`."
-        );
+        bail!("`database` in {CONFIG_FILE} {reason}.");
     }
     Ok(config)
 }
@@ -567,7 +629,7 @@ A_KEY = "one"
             persist: vec!["uploads".to_string()],
             id: Some(Uuid::new_v4()),
             services: Some(vec!["web".to_string()]),
-            database: Some("postgres".to_string()),
+            database: Some(Wanted::One("postgres".to_string())),
             mounts: Some(BTreeMap::from([
                 ("/api".to_string(), MountTo::new("api", false)),
                 ("/files".to_string(), MountTo::new("files", true)),
@@ -626,6 +688,64 @@ A_KEY = "one"
         assert!(parse_config("name = \"web\"\ncommand = \"\"\n").is_err());
         assert!(parse_config("name = \"\"\ncommand = \"x\"\n").is_err());
         assert!(parse_config("command = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn an_app_asks_for_one_database_or_one_of_each_kind() {
+        let with = |line: &str| parse_config(&format!("name = \"web\"\ncommand = \"x\"\n{line}\n"));
+        assert_eq!(with("").unwrap().engines(), Vec::<&str>::new());
+        assert_eq!(
+            with("database = \"postgres\"").unwrap().engines(),
+            ["postgres"]
+        );
+        assert_eq!(with("database = \"mysql\"").unwrap().engines(), ["mysql"]);
+        // The names people use for them.
+        assert_eq!(with("database = \"MariaDB\"").unwrap().engines(), ["mysql"]);
+        assert_eq!(
+            with("database = \"postgresql\"").unwrap().engines(),
+            ["postgres"]
+        );
+        // Several: the one DATABASE_URL names first, however they are written.
+        assert_eq!(
+            with("database = [\"mysql\", \"postgres\"]")
+                .unwrap()
+                .engines(),
+            ["postgres", "mysql"]
+        );
+        assert_eq!(with("database = [\"mysql\"]").unwrap().engines(), ["mysql"]);
+
+        let refused = |line: &str| with(line).unwrap_err().to_string();
+        assert!(
+            refused("database = \"oracle\"")
+                .contains("'oracle', which is not a kind of database merkeb makes")
+        );
+        assert!(refused("database = [\"postgres\", \"pg\"]").contains("names PostgreSQL twice"));
+        assert!(refused("database = []").contains("is an empty list"));
+        assert!(with("database = 5").is_err());
+
+        // What `merkeb init` writes is read back as it was meant.
+        assert_eq!(Wanted::of(&[]), None);
+        assert_eq!(
+            Wanted::of(&["mysql"]),
+            Some(Wanted::One("mysql".to_string()))
+        );
+        let mut config = with("").unwrap();
+        config.database = Wanted::of(&["postgres", "mysql"]);
+        let written = toml::to_string(&config).unwrap();
+        assert!(
+            written.contains("database = [\"postgres\", \"mysql\"]"),
+            "{written}"
+        );
+        assert_eq!(
+            parse_config(&written).unwrap().engines(),
+            ["postgres", "mysql"]
+        );
+        config.database = Wanted::of(&["mysql"]);
+        assert!(
+            toml::to_string(&config)
+                .unwrap()
+                .contains("database = \"mysql\"")
+        );
     }
 
     #[test]

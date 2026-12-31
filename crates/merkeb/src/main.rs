@@ -131,7 +131,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             SecretAction::Remove { name, no_restart } => secret_cmd::remove(name, no_restart).await,
         },
         Commands::Db { action } => match action {
-            DbAction::Create { name, server } => db_cmd::create(name, server).await,
+            DbAction::Create {
+                name,
+                server,
+                engine,
+            } => db_cmd::create(name, server, engine).await,
             DbAction::List => db_cmd::list().await,
             DbAction::Url { name } => db_cmd::url(name).await,
             DbAction::Connect { name } => db_cmd::connect(name, true).await,

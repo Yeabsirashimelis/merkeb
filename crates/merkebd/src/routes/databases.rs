@@ -22,7 +22,6 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 /// Port PostgreSQL listens on unless the agent reported another.
-const DEFAULT_PORT: i64 = 5432;
 /// Automatic backups are made this often, and this many are kept.
 const BACKUP_EVERY_HOURS: i64 = 24;
 const KEEP_AUTOMATIC: i64 = 7;
@@ -53,10 +52,14 @@ fn new_password() -> String {
 /// The address apps on the same server reach the database at.
 pub fn url(state: &AppState, stored: &Stored) -> Result<String, String> {
     let password = state.vault.unseal(&stored.password)?;
-    Ok(format!(
-        "postgresql://{name}:{password}@127.0.0.1:{port}/{name}",
-        name = stored.name,
-        port = stored.port.unwrap_or(DEFAULT_PORT)
+    Ok(database::url(
+        &stored.engine,
+        &stored.name,
+        &password,
+        "127.0.0.1",
+        stored
+            .port
+            .unwrap_or_else(|| database::default_port(&stored.engine)),
     ))
 }
 
@@ -64,10 +67,13 @@ pub fn url(state: &AppState, stored: &Stored) -> Result<String, String> {
 pub fn variables(state: &AppState, stored: &Stored) -> Result<Vec<(&'static str, String)>, String> {
     let password = state.vault.unseal(&stored.password)?;
     Ok(database::provided(
+        &stored.engine,
         &stored.name,
         &password,
         "127.0.0.1",
-        stored.port.unwrap_or(DEFAULT_PORT),
+        stored
+            .port
+            .unwrap_or_else(|| database::default_port(&stored.engine)),
     ))
 }
 
@@ -125,8 +131,25 @@ pub async fn create(
     crate::audit::detail(&req, body.name.trim());
     let name = body.name.trim().to_string();
     database::validate_name(&name).map_err(ApiError::bad_request)?;
+    let engine = match body.engine.as_deref() {
+        None => database::POSTGRES,
+        Some(word) => database::engine_named(word).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "'{}' is not a kind of database merkeb makes. It makes: {}.",
+                word.trim(),
+                database::ENGINES.join(", ")
+            ))
+        })?,
+    };
 
     if let Some(existing) = databases::find(&state.db, user.id, &name).await? {
+        if body.engine.is_some() && existing.engine != engine {
+            return Err(ApiError::conflict(format!(
+                "The database '{name}' is a {} one, not {}. Give the new one another name.",
+                database::engine_title(&existing.engine),
+                database::engine_title(engine)
+            )));
+        }
         if existing.status == database::DELETING {
             return Err(ApiError::conflict(format!(
                 "The database '{name}' is being deleted"
@@ -169,7 +192,7 @@ pub async fn create(
     };
 
     let sealed = state.vault.seal(&new_password());
-    let id = databases::create(&state.db, user.id, agent_id, &name, &sealed).await?;
+    let id = databases::create_with(&state.db, user.id, agent_id, &name, engine, &sealed).await?;
     if let Some(app_id) = body.app {
         databases::attach(&state.db, id, app_id).await?;
     }

@@ -367,8 +367,8 @@ impl Releases {
                     ),
                 );
             } else {
-                if let Some(backup) = spec.backup_first {
-                    self.wait_for_backup(spec.app_id, backup).await;
+                for backup in spec.backup_first.iter().chain(&spec.more_backups_first) {
+                    self.wait_for_backup(spec.app_id, *backup).await;
                 }
                 self.run_step(spec, "Running", "release command", release, dir, user)
                     .await?;

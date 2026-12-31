@@ -320,6 +320,14 @@ if (role === "user") {
 
   await step("the database is backed up, and the backup put back", async () => {
     await section("Databases");
+    // Each database says what kind it is.
+    assert.equal((await page.locator(`[data-test="kind-${database}"]`).innerText()).trim(), "PostgreSQL");
+    if (process.env.MYSQL_DATABASE) {
+      assert.equal(
+        (await page.locator(`[data-test="kind-${process.env.MYSQL_DATABASE}"]`).innerText()).trim(),
+        "MySQL",
+      );
+    }
     await page.locator(`tr[data-database="${database}"] td:first-child a`).click();
     await page.locator('[data-test="database-title"] .badge[data-status="READY"]').waitFor({ timeout: LONG });
     const byHand = page.locator('tr[data-reason="manual"]');

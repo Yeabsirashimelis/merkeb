@@ -438,33 +438,39 @@ async fn backup_before_release(
     let Some((version, app)) = releases::about_to_run(&state.db, release_id).await? else {
         return Ok(());
     };
-    let Some(stored) = databases::ready_for_app(&state.db, app_id).await? else {
-        return Ok(());
-    };
-    // The agent waits for the copy, and it makes the copies of the
-    // databases on its own server only.
-    if Some(stored.agent_id) != agent_id {
-        return Ok(());
-    }
-    let backup = databases::add_backup(
-        &state.db,
-        stored.id,
-        database::BEFORE_RELEASE,
-        database::PENDING,
-        0,
-    )
-    .await?;
-    databases::note_backup(&state.db, backup, &format!("before v{version} of {app}")).await?;
-    releases::set_backup(&state.db, release_id, backup).await?;
-    for old in databases::prune(
-        &state.db,
-        stored.id,
-        database::BEFORE_RELEASE,
-        KEEP_BEFORE_RELEASE,
-    )
-    .await?
-    {
-        let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
+    // Every database of the app: a migration may change any of them. The
+    // agent waits for the copies, and it makes the copies of the databases
+    // on its own server only.
+    let mut first = true;
+    for stored in databases::ready_for_app(&state.db, app_id).await? {
+        if Some(stored.agent_id) != agent_id {
+            continue;
+        }
+        let backup = databases::add_backup(
+            &state.db,
+            stored.id,
+            database::BEFORE_RELEASE,
+            database::PENDING,
+            0,
+        )
+        .await?;
+        databases::note_backup(&state.db, backup, &format!("before v{version} of {app}")).await?;
+        if first {
+            releases::set_backup(&state.db, release_id, backup).await?;
+            first = false;
+        } else {
+            releases::add_backup(&state.db, release_id, backup).await?;
+        }
+        for old in databases::prune(
+            &state.db,
+            stored.id,
+            database::BEFORE_RELEASE,
+            KEEP_BEFORE_RELEASE,
+        )
+        .await?
+        {
+            let _ = tokio::fs::remove_file(state.backup_path(stored.id, old)).await;
+        }
     }
     Ok(())
 }

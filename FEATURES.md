@@ -61,6 +61,10 @@ to use the features listed as done.
       dump file, with the previous contents saved first
 - [x] A copy before every release command (migration)
 - [x] Restores go into a new database and switch only when complete
+- [x] MySQL databases, served by MariaDB, with the same backups and
+      restores; an app can have a PostgreSQL and a MySQL database
+- [x] A restored dump is loaded shut off from the server, as the
+      database's own user
 - [x] Backups, running releases and the server's own data copied to S3
       storage outside the server (`merkeb offsite`)
 - [x] A lost server brought back on a new machine from one sealed file or
@@ -129,7 +133,7 @@ to use the features listed as done.
 
 - [ ] One-command server install on Windows (the agent already runs there
       when started by hand)
-- [ ] Databases other than PostgreSQL
+- [ ] Redis and MongoDB
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
 - [ ] Teams and roles beyond administrator and user

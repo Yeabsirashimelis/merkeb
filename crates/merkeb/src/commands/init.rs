@@ -66,7 +66,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         stop_timeout: None,
         id: None,
         services: None,
-        database: detect::database(dir).map(str::to_string),
+        database: crate::config::Wanted::of(&detect::databases(dir)),
         mounts: None,
         env: (!detected.env.is_empty()).then_some(detected.env),
         jobs: None,
@@ -153,8 +153,11 @@ pub fn describe(config: &MerkebConfig) {
             config.persist.join(", ")
         ));
     }
-    if config.database.is_some() {
-        output::hint("database PostgreSQL (created on the server for you, backed up daily)");
+    for engine in config.engines() {
+        output::hint(&format!(
+            "database {} (created on the server for you, backed up daily)",
+            shared::database::engine_title(engine)
+        ));
     }
     for (path, to) in config.mounts.iter().flatten() {
         output::hint(&format!(

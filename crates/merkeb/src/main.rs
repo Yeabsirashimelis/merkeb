@@ -15,12 +15,12 @@ mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
-    AlertAction, Commands, DbAction, DomainAction, EnvAction, OffsiteAction, SecretAction,
-    ServerAction, TokenAction, UserAction, parse_cli,
+    AlertAction, Commands, DbAction, DomainAction, EnvAction, JobAction, OffsiteAction,
+    SecretAction, ServerAction, TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
     alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd,
-    init, install_cmd, logs, metrics_cmd, offsite_cmd, secret_cmd, server_cmd, token_cmd,
+    init, install_cmd, jobs_cmd, logs, metrics_cmd, offsite_cmd, secret_cmd, server_cmd, token_cmd,
     upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
@@ -108,6 +108,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Stop => app_cmd::stop().await,
         Commands::Restart => app_cmd::restart().await,
         Commands::Metrics { hours } => metrics_cmd::show(hours).await,
+        Commands::Jobs { action } => match action {
+            None | Some(JobAction::List) => jobs_cmd::list().await,
+            Some(JobAction::Run { name, no_wait }) => jobs_cmd::run(name, no_wait).await,
+            Some(JobAction::Runs { name, limit }) => jobs_cmd::runs(name, limit).await,
+        },
         Commands::Releases => app_cmd::releases().await,
         Commands::Rollback { version } => app_cmd::rollback(version).await,
         Commands::Delete { yes } => app_cmd::delete(yes).await,

@@ -430,10 +430,7 @@ fn bitbucket_without(existing: &str) -> Without {
     lines.drain(begin..=end);
     // What was there only to hold the step goes with it.
     let mut at = begin;
-    loop {
-        let Some(before) = (0..at).rev().find(|&line| meaningful(&lines[line])) else {
-            break;
-        };
+    while let Some(before) = (0..at).rev().find(|&line| meaningful(&lines[line])) {
         let after = (at..lines.len()).find(|&line| meaningful(&lines[line]));
         let empty = key_of(&lines[before]).is_some()
             && after.is_none_or(|after| indent(&lines[after]) <= indent(&lines[before]));

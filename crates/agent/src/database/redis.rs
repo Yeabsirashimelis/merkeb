@@ -125,23 +125,11 @@ fn conf(spec: &DatabaseSpec, port: u16, data: &Path, log: bool) -> String {
 /// The unit an instance runs in: as its own user, with the system
 /// read-only around it and nothing but its own directory to write to.
 /// Whatever a client makes the server do, it does it in there.
-fn unit(
-    spec: &DatabaseSpec,
-    programs: &Programs,
-    user: &str,
-    place: &Place,
-    selinux: bool,
-) -> String {
-    // Where SELinux is on, a Redis started by systemd is held to the one
-    // port and the one directory the system's own Redis has. These are
-    // other ports and other directories, so the instance runs as any
-    // service without a policy of its own does. What holds it in is the
-    // rest of this unit.
-    let context = if selinux {
-        "SELinuxContext=system_u:system_r:unconfined_service_t:s0\n"
-    } else {
-        ""
-    };
+fn unit(spec: &DatabaseSpec, programs: &Programs, user: &str, place: &Place) -> String {
+    // Started through the shell, as apps are. Where SELinux is on, a
+    // Redis that systemd starts directly is held to the one port and the
+    // one directory the system's own Redis has; these are other ports
+    // and other directories. What holds the instance in is this unit.
     format!(
         "# Written by merkeb. Changes made here are lost.\n\
          [Unit]\n\
@@ -150,10 +138,9 @@ fn unit(
          StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
-         ExecStart={server} {conf}\n\
+         ExecStart=/bin/sh -c 'exec {server} {conf}'\n\
          User={user}\n\
          Group={user}\n\
-         {context}\
          Restart=always\n\
          RestartSec=2\n\
          TimeoutStopSec=60\n\
@@ -172,12 +159,6 @@ fn unit(
         conf = place.conf().display(),
         data = place.data().display(),
     )
-}
-
-/// Whether SELinux is on here with the policy that has a Redis of its own
-/// in it.
-fn selinux() -> bool {
-    Path::new("/sys/fs/selinux/enforce").exists() && Path::new("/etc/selinux/targeted").is_dir()
 }
 
 /// Whether a database that was made here has lost what runs it: its unit
@@ -432,7 +413,7 @@ pub(super) async fn create(loader: &Loader, root: &Path, spec: &DatabaseSpec) ->
     };
     let log = existing.as_deref().is_none_or(logs_writes);
     let wanted = conf(spec, port, &place.data(), log);
-    let unit_text = unit(spec, &programs, &user.name, &place, selinux());
+    let unit_text = unit(spec, &programs, &user.name, &place);
     let changed = existing.as_deref() != Some(wanted.as_str())
         || std::fs::read_to_string(place.unit_file()).ok().as_deref() != Some(unit_text.as_str());
     if changed {
@@ -686,24 +667,13 @@ mod tests {
             cli: "redis-cli",
             check: "redis-check-rdb",
         };
-        let text = unit(&spec(), &programs, "mkb-1234567812341234", &place, false);
-        assert!(!text.contains("SELinux"));
-        let confined = unit(&spec(), &programs, "mkb-1234567812341234", &place, true);
-        assert!(
-            confined
-                .lines()
-                .any(|line| line == "SELinuxContext=system_u:system_r:unconfined_service_t:s0")
+        let text = unit(&spec(), &programs, "mkb-1234567812341234", &place);
+        let start = format!(
+            "ExecStart=/bin/sh -c 'exec /usr/bin/redis-server {}'",
+            place.conf().display()
         );
-        assert_eq!(
-            confined.replace(
-                "SELinuxContext=system_u:system_r:unconfined_service_t:s0\n",
-                ""
-            ),
-            text
-        );
-        let start = format!("ExecStart=/usr/bin/redis-server {}", place.conf().display());
         let writes = format!("ReadWritePaths={}", place.data().display());
-        assert!(start.ends_with("12345678123412341234123456789abc/redis.conf") || cfg!(windows));
+        assert!(start.ends_with("12345678123412341234123456789abc/redis.conf'") || cfg!(windows));
         for line in [
             start.as_str(),
             writes.as_str(),

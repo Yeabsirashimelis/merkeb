@@ -1230,7 +1230,9 @@ remove_redis() {
     # The one the system starts for everybody, which merkeb turned off:
     # turned on again, or with something kept in it, it is somebody's.
     for service in redis-server redis valkey-server valkey; do
-        if systemctl is-enabled --quiet "$service" 2>/dev/null \
+        # Only "enabled": a name that is another's alias, or a unit that
+        # cannot be turned on at all, is not somebody's choice.
+        if [ "$(systemctl is-enabled "$service" 2>/dev/null || true)" = "enabled" ] \
             || systemctl is-active --quiet "$service" 2>/dev/null; then
             used="its service $service is in use"
         fi

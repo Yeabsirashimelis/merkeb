@@ -1203,7 +1203,7 @@ inside "$JOBS" m delete --yes || die "could not delete the app with jobs"
 
 # ── Who did what ───────────────────────────────────────────────────────────
 step "The audit trail"
-m audit -n 100 || die "could not read the audit trail"
+m audit -n 1000 || die "could not read the audit trail"
 expect "created the app 'stshop-api'"
 expect "deployed the app 'stshop-api'"
 expect "rolled the app 'stshop-api' back"

@@ -945,8 +945,50 @@ fn report(
         .as_ref()
         .map(|status| i64::from(status.restarts))
         .unwrap_or(0);
-    let (status, pid, health, message) = match (forced, failure, state.map(|status| status.state)) {
+    let (status, pid, health, message) =
+        standing(forced, failure, state.map(|status| status.state), serving);
+    ctx.reports.set(AppReport {
+        app_id: spec.app_id,
+        generation: spec.generation,
+        status,
+        pid: pid.map(i64::from),
+        restarts,
+        health: health.map(str::to_string),
+        message,
+        serving,
+        port: live_port(live),
+    });
+}
+
+/// How an app stands: its status, the process that serves it, its health
+/// and what there is to say. `failure` is why the last deploy failed,
+/// `state` what the release that is in place is doing, and `serving` the
+/// release that answers.
+fn standing(
+    forced: Option<AppStatus>,
+    failure: Option<&str>,
+    state: Option<RunState>,
+    serving: Option<i64>,
+) -> (AppStatus, Option<u32>, Option<&'static str>, Option<String>) {
+    match (forced, failure, state) {
         (Some(status), _, _) => (status, None, None, None),
+        // The deploy failed and the release before it had to leave its
+        // port: while that one is on its way back up the app is neither
+        // down nor back, and nobody is told that it is down.
+        (None, Some(reason), Some(RunState::Starting { .. })) => (
+            AppStatus::PENDING,
+            None,
+            None,
+            Some(format!("{reason}. Going back to the release before")),
+        ),
+        (None, Some(reason), Some(RunState::Down { failures, .. })) if failures < CRASHED_AFTER => {
+            (
+                AppStatus::PENDING,
+                None,
+                None,
+                Some(format!("{reason}. Going back to the release before")),
+            )
+        }
         (None, Some(reason), _) => {
             let message = match serving {
                 Some(version) => format!("{reason}. v{version} is still running"),
@@ -973,18 +1015,7 @@ fn report(
             Some(format!("{reason}; starting it again")),
         ),
         (None, None, None) => (AppStatus::PENDING, None, None, None),
-    };
-    ctx.reports.set(AppReport {
-        app_id: spec.app_id,
-        generation: spec.generation,
-        status,
-        pid: pid.map(i64::from),
-        restarts,
-        health: health.map(str::to_string),
-        message,
-        serving,
-        port: live_port(live),
-    });
+    }
 }
 
 /// The port the running release listens on. A worker listens on none.
@@ -1098,6 +1129,74 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn a_failed_deploy_is_not_an_app_that_is_down_while_the_old_release_comes_back() {
+        let why = Some("v2 did not start: exit code 3");
+        let down = |failures| RunState::Down {
+            reason: "exit code 1".to_string(),
+            failures,
+        };
+        // The old release is being started again, or just fell over once.
+        for state in [
+            RunState::Starting { pid: Some(7) },
+            RunState::Starting { pid: None },
+            down(1),
+            down(CRASHED_AFTER - 1),
+        ] {
+            let (status, pid, _, message) = standing(None, why, Some(state.clone()), None);
+            assert_eq!(status, AppStatus::PENDING, "{state:?}");
+            assert_eq!(pid, None);
+            assert_eq!(
+                message.as_deref(),
+                Some("v2 did not start: exit code 3. Going back to the release before")
+            );
+        }
+        // It answers again: the deploy failed, and the app is served.
+        let ready = RunState::Ready {
+            pid: 7,
+            health: None,
+            note: None,
+        };
+        let (status, _, _, message) = standing(None, why, Some(ready), Some(1));
+        assert_eq!(status, AppStatus::FAILED);
+        assert_eq!(
+            message.as_deref(),
+            Some("v2 did not start: exit code 3. v1 is still running")
+        );
+        // It does not come back either, or there was none: the app is down.
+        for state in [Some(down(CRASHED_AFTER)), None] {
+            let (status, _, _, message) = standing(None, why, state, None);
+            assert_eq!(status, AppStatus::FAILED);
+            assert_eq!(message.as_deref(), Some("v2 did not start: exit code 3"));
+        }
+        // Without a failed deploy nothing changed.
+        assert_eq!(
+            standing(None, None, Some(RunState::Starting { pid: Some(7) }), None).0,
+            AppStatus::PENDING
+        );
+        assert_eq!(
+            standing(None, None, Some(down(CRASHED_AFTER)), None).0,
+            AppStatus::CRASHED
+        );
+        assert_eq!(
+            standing(
+                None,
+                None,
+                Some(RunState::Ready {
+                    pid: 7,
+                    health: Some("healthy"),
+                    note: None
+                }),
+                Some(1)
+            ),
+            (AppStatus::RUNNING, Some(7), Some("healthy"), None)
+        );
+        assert_eq!(
+            standing(Some(AppStatus::STOPPED), why, None, None).0,
+            AppStatus::STOPPED
+        );
     }
 
     #[test]

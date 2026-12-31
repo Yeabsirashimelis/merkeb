@@ -44,6 +44,9 @@ pub async fn spec(
     let revision = *changes.borrow();
 
     let mut apps = apps::specs_for_agent(&state.db, agent.id).await?;
+    // Databases on other servers that apps here use, each behind a port
+    // of this server.
+    let reached = crate::repo::tunnels::reached_from(&state.db, agent.id).await?;
     // Secrets join the environment here, and win over merkeb.toml on a clash.
     for app in &mut apps {
         // Where the app's database is, under every name apps look for it,
@@ -52,7 +55,15 @@ pub async fn spec(
         // names that belong to no engine speak of.
         let mut addressed = false;
         for stored in databases::ready_for_app(&state.db, app.app_id).await? {
-            match crate::routes::databases::variables(&state, &stored) {
+            let through = match stored.agent_id == agent.id {
+                true => None,
+                false => match reached.iter().find(|r| r.database.id == stored.id) {
+                    Some(reached) => Some(reached.port),
+                    // No way there: better no address than a wrong one.
+                    None => continue,
+                },
+            };
+            match crate::routes::databases::variables(&state, &stored, through) {
                 Ok(variables) => {
                     for (name, value) in variables {
                         if name == shared::database::URL_ENV {
@@ -89,12 +100,37 @@ pub async fn spec(
     } else {
         None
     };
+    let mut doors = Vec::new();
+    let mut tunnels = Vec::new();
+    if mesh.is_some() {
+        for stored in crate::repo::tunnels::opened_on(&state.db, agent.id).await? {
+            doors.push(shared::Door {
+                database: stored.id,
+                port: crate::routes::databases::listens_on(&stored),
+                token: crate::mesh::pass(&state, stored.id)
+                    .await
+                    .map_err(ApiError::internal)?,
+            });
+        }
+        for reached in reached {
+            tunnels.push(shared::Tunnel {
+                database: reached.database.id,
+                listen: reached.port,
+                to: reached.to,
+                token: crate::mesh::pass(&state, reached.database.id)
+                    .await
+                    .map_err(ApiError::internal)?,
+            });
+        }
+    }
     Ok(HttpResponse::Ok().json(SpecResponse {
         revision,
         apps,
         databases,
         job_requests,
         mesh,
+        doors,
+        tunnels,
     }))
 }
 

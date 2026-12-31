@@ -65,17 +65,30 @@ pub fn url(state: &AppState, stored: &Stored) -> Result<String, String> {
 }
 
 /// What an app connected to the database finds in its environment.
-pub fn variables(state: &AppState, stored: &Stored) -> Result<Vec<(&'static str, String)>, String> {
+///
+/// The database is on 127.0.0.1 for it either way: on its own port where
+/// the database is, and on `through`, a port that leads there, on another
+/// server of the app.
+pub fn variables(
+    state: &AppState,
+    stored: &Stored,
+    through: Option<i64>,
+) -> Result<Vec<(&'static str, String)>, String> {
     let password = state.vault.unseal(&stored.password)?;
     Ok(database::provided(
         &stored.engine,
         &stored.name,
         &password,
         "127.0.0.1",
-        stored
-            .port
-            .unwrap_or_else(|| database::default_port(&stored.engine)),
+        through.unwrap_or_else(|| listens_on(stored)),
     ))
+}
+
+/// The port a database listens on, on its own server.
+pub fn listens_on(stored: &Stored) -> i64 {
+    stored
+        .port
+        .unwrap_or_else(|| database::default_port(&stored.engine))
 }
 
 /// Whether the user's part in a database goes as far as `need`.
@@ -102,18 +115,6 @@ async fn restart_attached(state: &AppState, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
-/// A database answers on its own server only, so an app on several
-/// servers cannot be given one: on the others it would not be reached.
-async fn on_one_server(state: &AppState, app_id: Uuid) -> ApiResult<()> {
-    let others = crate::repo::instances::servers(&state.db, app_id).await?;
-    if let Some((_, other)) = others.first() {
-        return Err(ApiError::bad_request(format!(
-            "The app also runs on the server '{other}', where a database on its first server would not answer. An app with a database made by merkeb runs on one server."
-        )));
-    }
-    Ok(())
-}
-
 /// Connect an app to a database on the same server.
 async fn attach_app(
     state: &AppState,
@@ -122,7 +123,6 @@ async fn attach_app(
     app_id: Uuid,
 ) -> ApiResult<()> {
     owned_app(state, app_id, user, Need::Change).await?;
-    on_one_server(state, app_id).await?;
     let agent = apps::agent_of(&state.db, app_id, user.id)
         .await
         .map_err(|e| match e {
@@ -204,7 +204,6 @@ pub async fn create(
 
     if let Some(app_id) = body.app {
         owned_app(&state, app_id, &user, Need::Change).await?;
-        on_one_server(&state, app_id).await?;
     }
     let agent_id = match (body.app, body.server.as_deref().map(str::trim)) {
         (Some(app_id), _) => apps::agent_of(&state.db, app_id, user.id)

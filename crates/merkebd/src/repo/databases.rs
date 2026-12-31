@@ -214,18 +214,6 @@ pub async fn delete(db: &Db, id: Uuid) -> Result<(), Error> {
 
 // ── Apps given the address ─────────────────────────────────────────────────
 
-/// The names of the databases an app uses.
-pub async fn names_for_app(db: &Db, app_id: Uuid) -> Result<Vec<String>, Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT d.name FROM database_apps da JOIN databases d ON d.id = da.database_id
-         WHERE da.app_id = $1 ORDER BY d.name ASC",
-    )
-    .bind(app_id)
-    .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().map(|(name,)| name).collect())
-}
-
 /// Connect an app to a database, in place of any of the same engine it was
 /// connected to: an app has one database of each engine at most.
 pub async fn attach(db: &Db, id: Uuid, app_id: Uuid) -> Result<(), Error> {

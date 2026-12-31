@@ -13,6 +13,7 @@ pub mod releases;
 pub mod secrets;
 pub mod settings;
 pub mod teams;
+pub mod tunnels;
 pub mod users;
 
 /// Turn a text column into an enum, reporting bad data as a decode error.

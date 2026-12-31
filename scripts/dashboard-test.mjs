@@ -191,6 +191,46 @@ if (role === "user") {
     assert.equal(await page.locator("#trouble").count(), 0, "the page reports a problem");
   });
 
+  await step("its jobs are listed, run when asked, and show how they ended", async () => {
+    await tab("jobs");
+    const row = (name) => page.locator(`tr[data-job="${name}"]`);
+    const shows = (test, pattern) => page.waitForFunction(
+      ([name, source]) => new RegExp(source).test(document.querySelector(`[data-test="${name}"]`)?.textContent || ""),
+      [test, pattern], { timeout: LONG });
+    await row("hello").waitFor();
+    const listed = await row("hello").innerText();
+    assert.match(listed, /0 0 1 1 \*/);
+    assert.match(listed, /echo hello from the job/);
+    assert.match(listed, /never/);
+    await shows("job-next-hello", "^in ");
+    assert.equal(await page.locator('[data-test="runs-title"]').innerText(), "The last runs of broken");
+    assert.match(await page.locator(".panel", { has: page.locator('table[data-test="runs"]') }).innerText(), /It has not run yet/);
+
+    await page.locator('[data-test="run-job-hello"]').click();
+    await said("hello was asked to run");
+    await shows("runs-title", "^The last runs of hello$");
+    await shows("run-result", "^finished in ");
+    assert.match(await page.locator('table[data-test="runs"] tbody tr').first().innerText(), /asked for/);
+    await shows("job-result-hello", "^fine$");
+
+    // One that fails says so.
+    await page.locator('[data-test="run-job-broken"]').click();
+    await said("broken was asked to run");
+    await shows("runs-title", "^The last runs of broken$");
+    await shows("run-result", "^failed: exit code 3$");
+    await shows("job-result-broken", "^failed$");
+    await page.locator('[data-test="show-runs-hello"]').click();
+    await shows("runs-title", "^The last runs of hello$");
+    await shows("run-result", "^finished in ");
+    assert.equal(await page.locator('table[data-test="runs"] tbody tr').count(), 1);
+
+    // What the job wrote is with the app's output.
+    await tab("logs");
+    await logs().getByText("hello from the job").first().waitFor({ timeout: LONG });
+    await logs().getByText("Job broken failed after").first().waitFor({ timeout: LONG });
+    assert.equal(await page.locator("#trouble").count(), 0, "the page reports a problem");
+  });
+
   await step("a secret is saved, reaches the app, and is never shown", async () => {
     await tab("secrets");
     await page.locator('input[name="name"]').fill("1BAD");

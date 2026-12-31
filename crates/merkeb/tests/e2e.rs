@@ -784,6 +784,205 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(!out.contains("did not arrive"), "{out}");
 
+    // ── Scheduled jobs ──────────────────────────────────────────────────────
+    let out = platform.ok(&app_dir, &["jobs"]);
+    assert!(out.contains("web has no scheduled jobs"), "{out}");
+    assert!(out.contains("[jobs.cleanup]"), "{out}");
+    let without_jobs = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    // A schedule that is none is said before anything is uploaded.
+    fs::write(
+        app_dir.join("merkeb.toml"),
+        format!(
+            "{without_jobs}\n[jobs.report]\nschedule = \"every night\"\ncommand = \"node job.js\"\n"
+        ),
+    )
+    .unwrap();
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(!out.status.success(), "a schedule that is none deployed");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("the `schedule` of the job `report` is not one")
+            && said.contains("five parts"),
+        "{said}"
+    );
+    let out = platform.merkeb(&app_dir, &["jobs", "run", "report"]);
+    assert!(!out.status.success(), "ran a job that was never deployed");
+
+    fs::write(
+        app_dir.join("job.js"),
+        "console.log(`job ${process.env.MERKEB_JOB} says ${process.env.GREETING} and sees port ${process.env.PORT}`);\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("broken.js"),
+        "console.error('no luck today'); process.exit(3);\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("slow.js"), "setTimeout(() => {}, 600000);\n").unwrap();
+    fs::write(
+        app_dir.join("merkeb.toml"),
+        format!(
+            "{without_jobs}\n# Once a year, and when asked.\n[jobs.report]\nschedule = \"0 0 1 1 *\"\ncommand = \"node job.js\"\n\n[jobs.broken]\nschedule = \"@yearly\"\ncommand = \"node broken.js\"\n\n[jobs.slow]\nschedule = \"@yearly\"\ncommand = \"node slow.js\"\ntimeout = 1\n\n[jobs.tick]\nschedule = \"* * * * *\"\ncommand = \"node job.js\"\n"
+        ),
+    )
+    .unwrap();
+    platform.ok(&app_dir, &["deploy"]);
+    // The deploy wrote the file again: the jobs and what is said about
+    // them are still in it.
+    let written = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    assert!(
+        written.contains("# Once a year, and when asked.") && written.contains("[jobs.tick]"),
+        "{written}"
+    );
+    let out = platform.ok(&app_dir, &["jobs"]);
+    for part in [
+        "report",
+        "0 0 1 1 *",
+        "broken",
+        "@yearly",
+        "slow",
+        "tick",
+        "* * * * *",
+        "never",
+    ] {
+        assert!(out.contains(part), "missing {part:?} in:\n{out}");
+    }
+    let out = platform.ok(&app_dir, &["jobs", "runs", "report"]);
+    assert!(out.contains("has not run yet"), "{out}");
+
+    // Asked for, a job runs at once, in the release and with what the app
+    // has around it, and what it writes is in the app's log.
+    let out = platform.ok(&app_dir, &["jobs", "run", "report"]);
+    assert!(out.contains("The job 'report' finished in "), "{out}");
+    wait_for(
+        "the job's output in the log",
+        Duration::from_secs(30),
+        || {
+            let logs = platform.ok(&app_dir, &["logs", "-n", "200"]);
+            (logs.contains(&format!("job report says goodbye and sees port {app_port}"))
+                && logs.contains("Job report: node job.js")
+                && logs.contains("Job report finished in "))
+            .then_some(())
+        },
+    );
+    let out = platform.ok(&app_dir, &["jobs", "runs", "report"]);
+    assert!(
+        out.contains("asked for") && out.contains("finished in "),
+        "{out}"
+    );
+
+    // One that fails says so, here and where alerts go.
+    let out = platform.merkeb(&app_dir, &["jobs", "run", "broken"]);
+    assert!(!out.status.success(), "a failed job counted as fine");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains("did not end well: exit code 3"), "{said}");
+    let told = receiver.wait_for("word of the failed job", "\"event\":\"job_failed\"");
+    assert!(
+        told.contains("The job broken of web on box failed: exit code 3"),
+        "{told}"
+    );
+    wait_for(
+        "the failed job's output in the log",
+        Duration::from_secs(30),
+        || {
+            platform
+                .ok(&app_dir, &["logs", "-n", "200"])
+                .contains("no luck today")
+                .then_some(())
+        },
+    );
+    // One that takes longer than it may is stopped.
+    let out = platform.merkeb(&app_dir, &["jobs", "run", "slow"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("stopped after 1 s without finishing"),
+        "{said}"
+    );
+    // Not waited for, it is asked and the command returns.
+    let out = platform.ok(&app_dir, &["jobs", "run", "report", "--no-wait"]);
+    assert!(out.contains("was asked to run"), "{out}");
+    wait_for(
+        "the second run of the report",
+        Duration::from_secs(30),
+        || {
+            let out = platform.ok(&app_dir, &["jobs", "runs", "report"]);
+            (out.matches("finished in ").count() == 2).then_some(())
+        },
+    );
+    let out = platform.merkeb(&app_dir, &["jobs", "run", "nothing"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("web has no job named 'nothing'") && said.contains("report"),
+        "{said}"
+    );
+    let out = platform.merkeb(&app_dir, &["jobs", "runs", "report", "-n", "0"]);
+    assert!(!out.status.success());
+
+    // When its minute comes, a job runs by itself.
+    wait_for(
+        "the job that runs every minute",
+        Duration::from_secs(90),
+        || {
+            let out = platform.merkeb(&app_dir, &["jobs", "runs", "tick"]);
+            let out = String::from_utf8_lossy(&out.stdout).to_string();
+            (out.contains("on time") && out.contains("finished in ")).then_some(())
+        },
+    );
+    let out = platform.ok(&app_dir, &["jobs"]);
+    let broken = out.lines().find(|line| line.contains("broken")).unwrap();
+    assert!(broken.contains("failed: exit code 3"), "{out}");
+    let tick = out.lines().find(|line| line.contains("tick")).unwrap();
+    assert!(tick.contains("finished in "), "{out}");
+
+    // Somebody else sees none of it.
+    for args in [
+        &["jobs"][..],
+        &["jobs", "run", "report"],
+        &["jobs", "runs", "report"],
+    ] {
+        let out = platform.merkeb_as("bob", &app_dir, args);
+        assert!(!out.status.success(), "bob ran {args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("App not found"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Jobs run while the app does: stopped, they wait.
+    platform.ok(&app_dir, &["stop"]);
+    wait_for("the app to stop", Duration::from_secs(30), || {
+        http_get(app_port, "/").is_none().then_some(())
+    });
+    let out = platform.ok(&app_dir, &["jobs"]);
+    assert!(out.contains("app is stopped"), "{out}");
+    let out = platform.merkeb(&app_dir, &["jobs", "run", "report"]);
+    assert!(!out.status.success(), "a job of a stopped app ran");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("is stopped, and its jobs run only while it runs"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    platform.ok(&app_dir, &["start"]);
+    wait_for("the app to be back", Duration::from_secs(30), || {
+        http_get(app_port, "/")
+    });
+    // Without its jobs in merkeb.toml, the next release has none.
+    fs::write(app_dir.join("merkeb.toml"), {
+        let now = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+        now.split("# Once a year").next().unwrap().to_string()
+    })
+    .unwrap();
+    platform.ok(&app_dir, &["deploy"]);
+    let out = platform.ok(&app_dir, &["jobs"]);
+    assert!(out.contains("web has no scheduled jobs"), "{out}");
+    // What ran is still on record.
+    let out = platform.ok(&app_dir, &["jobs", "runs", "broken"]);
+    assert!(out.contains("failed: exit code 3"), "{out}");
+
     platform.ok(&root, &["alerts", "remove", "hook"]);
     let out = platform.ok(&root, &["alerts"]);
     assert!(out.contains("You are not told"), "{out}");
@@ -802,6 +1001,8 @@ fn deploy_lifecycle_through_the_cli() {
         "created the app 'web'",
         "deployed the app 'web'",
         "rolled the app 'web' back",
+        "ran the job 'report' of the app 'web'",
+        "ran the job 'nothing' of the app 'web'  [failed: not found]",
         "deleted the app 'web'",
         "added the alert 'hook'",
         "removed the alert 'hook'",

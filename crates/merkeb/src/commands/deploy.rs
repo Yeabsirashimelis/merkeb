@@ -34,6 +34,8 @@ pub struct DeployOptions {
     pub new_app: bool,
     /// Make a new release even when nothing changed since the last one.
     pub force: bool,
+    /// Deploy a preview of this name beside the app, not the app.
+    pub preview: Option<String>,
 }
 
 /// Things made up once and used by every service of a project in one run:
@@ -90,10 +92,13 @@ async fn ensure_app(
         }
     }
 
+    let preview_of = config::preview_parent(Path::new("."));
     let request = CreateApp {
         name: config.name.clone(),
         server: server.or_else(|| config.server.clone()),
         auto_domain: no_domain.then_some(false),
+        preview_of,
+        preview: preview_of.and_then(|_| config::preview_label()),
     };
     let app: AppInfo = match client.post("/apps", &request).await {
         Ok(app) => app,
@@ -116,14 +121,26 @@ async fn ensure_app(
         }
         Err(e) => return Err(e),
     };
+    // A server from before previews made an app like any other of it.
+    if preview_of.is_some() && app.preview_of != preview_of {
+        let _ = client.delete(&format!("/apps/{}", app.id)).await;
+        bail!(
+            "This server runs an older merkeb that does not make previews yet. Upgrade it with `merkeb server upgrade user@host`, then deploy again."
+        );
+    }
 
     config.id = Some(app.id);
     config.server = app.server.clone();
     config::save_config(config)
         .context("The app was created but merkeb.toml could not be updated")?;
 
+    let what = if preview_of.is_some() {
+        "Created the preview"
+    } else {
+        "Created app"
+    };
     output::success(&format!(
-        "Created app '{}' on server '{}'",
+        "{what} '{}' on server '{}'",
         app.name,
         app.server.as_deref().unwrap_or("?")
     ));
@@ -653,6 +670,10 @@ async fn prepare(
     // No merkeb.toml yet: work the project out and write one.
     let mut config = if config::config_exists() {
         config::load_config()?
+    } else if config::preview_label().is_some() {
+        bail!(
+            "There is no merkeb.toml here, and a preview is of an app that is there. Run `merkeb deploy` once, and commit the merkeb.toml it writes."
+        );
     } else {
         let config = init::create_config()?;
         println!();
@@ -1100,13 +1121,43 @@ async fn deploy_services(
     Ok(())
 }
 
-pub async fn deploy_project(options: DeployOptions) -> Result<()> {
+pub async fn deploy_project(mut options: DeployOptions) -> Result<()> {
     let client = ApiClient::from_login()?;
+    let Some(label) = options.preview.clone() else {
+        return deploy_here(&client, options).await;
+    };
+    let label = label.trim().to_string();
+    if !shared::preview_label_ok(&label) {
+        bail!(
+            "'{label}' cannot be the name of a preview. Use 1 to 20 lowercase letters, digits and '-', such as pr-12."
+        );
+    }
+    let existing: Vec<AppInfo> = client.get("/apps").await?;
+    config::start_preview(
+        &label,
+        existing
+            .iter()
+            .filter(|app| app.preview.as_deref() == Some(label.as_str()))
+            .filter_map(|app| Some((app.preview_of?, app.id)))
+            .collect(),
+    );
+    // Its secrets are the app's own, copied when it is made: nothing of
+    // this computer is asked for.
+    options.import_env = Some(false);
+    let deployed = deploy_here(&client, options).await;
+    // Where it is, also when a part of it did not come up.
+    let said =
+        crate::commands::preview_cmd::report(&client, &label, &config::preview_parents()).await;
+    deployed.and(said)
+}
+
+async fn deploy_here(client: &ApiClient, options: DeployOptions) -> Result<()> {
     let root = std::env::current_dir()?;
 
     // A project of several services, already set up or found just now.
     let project = match project::load(&root)? {
         Some(project) => Some(project),
+        None if !config::config_exists() && config::preview_label().is_some() => None,
         None if !config::config_exists() => {
             let services = project::detect_services(&root);
             if services.is_empty() {
@@ -1118,13 +1169,13 @@ pub async fn deploy_project(options: DeployOptions) -> Result<()> {
         None => None,
     };
     if let Some(project) = project {
-        return deploy_services(&client, &root, project, options).await;
+        return deploy_services(client, &root, project, options).await;
     }
 
     let mut shared = Shared::default();
-    let (config, app_id) = prepare(&client, &options, &mut shared).await?;
+    let (config, app_id) = prepare(client, &options, &mut shared).await?;
     let force = options.force || shared.restart.contains(&app_id);
-    release(&client, &config, app_id, options.no_wait, force).await?;
+    release(client, &config, app_id, options.no_wait, force).await?;
     Ok(())
 }
 

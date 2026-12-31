@@ -241,6 +241,19 @@ pub async fn attached_apps(db: &Db, id: Uuid) -> Result<Vec<Uuid>, Error> {
         .await
 }
 
+/// Every database an app is connected to, whatever state it is in.
+pub async fn of_app(db: &Db, app_id: Uuid) -> Result<Vec<Stored>, Error> {
+    let rows = sqlx::query(
+        "SELECT d.id, d.agent_id, d.name, d.engine, d.password, d.port, d.status
+         FROM database_apps l JOIN databases d ON d.id = l.database_id
+         WHERE l.app_id = $1",
+    )
+    .bind(app_id)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(stored).collect()
+}
+
 /// The databases an app is connected to that are ready to be used. The
 /// one `DATABASE_URL` speaks of comes first.
 pub async fn ready_for_app(db: &Db, app_id: Uuid) -> Result<Vec<Stored>, Error> {

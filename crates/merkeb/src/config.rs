@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use shared::ReleaseConfig;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub const CONFIG_FILE: &str = "merkeb.toml";
@@ -279,7 +279,7 @@ pub fn load_config_in(dir: &Path) -> Result<MerkebConfig> {
             project.services.join(", ")
         );
     }
-    parse_config(&content)
+    as_preview(dir, parse_config(&content)?)
 }
 
 /// Every setting an app's `merkeb.toml` can hold.
@@ -517,6 +517,9 @@ fn updated_text(existing: Option<&str>, config: &MerkebConfig) -> Result<String>
 }
 
 pub fn save_config_in(dir: &Path, config: &MerkebConfig) -> Result<()> {
+    if keep_for_preview(dir, config) {
+        return Ok(());
+    }
     let path = dir.join(CONFIG_FILE);
     let existing = fs::read_to_string(&path).ok();
     let content = updated_text(existing.as_deref(), config)?;
@@ -526,6 +529,103 @@ pub fn save_config_in(dir: &Path, config: &MerkebConfig) -> Result<()> {
     fs::write(&partial, content)
         .and_then(|()| fs::rename(&partial, &path))
         .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+// ── Previews ───────────────────────────────────────────────────────────────
+
+/// A deploy as a preview: the project's `merkeb.toml` files name the apps
+/// the previews are of, and are read as if they named the previews. What
+/// would be written to them is kept here instead, so the files stay as
+/// they are.
+struct Preview {
+    label: String,
+    /// The preview that exists already, by the app it is of.
+    existing: BTreeMap<Uuid, Uuid>,
+    /// The app each directory's file names.
+    parents: BTreeMap<PathBuf, Uuid>,
+    /// What was "saved" for a directory.
+    saved: BTreeMap<PathBuf, MerkebConfig>,
+}
+
+static PREVIEW: std::sync::Mutex<Option<Preview>> = std::sync::Mutex::new(None);
+
+fn place(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// From here on this run deploys the preview `label`. `existing` are the
+/// previews of that name there are, by the app each is of.
+pub fn start_preview(label: &str, existing: BTreeMap<Uuid, Uuid>) {
+    *PREVIEW.lock().unwrap() = Some(Preview {
+        label: label.to_string(),
+        existing,
+        parents: BTreeMap::new(),
+        saved: BTreeMap::new(),
+    });
+}
+
+/// The preview this run deploys, if it deploys one.
+pub fn preview_label() -> Option<String> {
+    PREVIEW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|preview| preview.label.clone())
+}
+
+/// The app that the `merkeb.toml` in `dir` names, in a run that deploys
+/// a preview of it.
+pub fn preview_parent(dir: &Path) -> Option<Uuid> {
+    PREVIEW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|preview| preview.parents.get(&place(dir)).copied())
+}
+
+/// The apps this run deploys previews of.
+pub fn preview_parents() -> Vec<Uuid> {
+    PREVIEW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|preview| preview.parents.values().copied().collect())
+        .unwrap_or_default()
+}
+
+/// What `config`, as it is in the file in `dir`, says in a run that
+/// deploys a preview.
+fn as_preview(dir: &Path, mut config: MerkebConfig) -> Result<MerkebConfig> {
+    let mut preview = PREVIEW.lock().unwrap();
+    let Some(preview) = preview.as_mut() else {
+        return Ok(config);
+    };
+    let place = place(dir);
+    if let Some(saved) = preview.saved.get(&place) {
+        return Ok(saved.clone());
+    }
+    let Some(parent) = config.id else {
+        bail!(
+            "'{}' has not been deployed yet, and a preview is of an app that is there. Run `merkeb deploy` once, and commit {CONFIG_FILE} with the `id` it was given.",
+            config.name
+        );
+    };
+    config.name = shared::preview_name(&config.name, &preview.label);
+    config.id = preview.existing.get(&parent).copied();
+    preview.parents.insert(place, parent);
+    Ok(config)
+}
+
+/// Keep what would be written to the file in `dir`, in a run that
+/// deploys a preview. Says whether it was kept.
+fn keep_for_preview(dir: &Path, config: &MerkebConfig) -> bool {
+    match PREVIEW.lock().unwrap().as_mut() {
+        Some(preview) => {
+            preview.saved.insert(place(dir), config.clone());
+            true
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]

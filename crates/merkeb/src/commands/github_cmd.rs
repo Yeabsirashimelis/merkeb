@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 
 /// The workflow, from the root of the repository.
 const WORKFLOW: &str = ".github/workflows/merkeb.yml";
+const PREVIEW_WORKFLOW: &str = ".github/workflows/merkeb-preview.yml";
 /// The repository secret that holds the access token.
 const SECRET: &str = "MERKEB_TOKEN";
 const INSTALLER: &str =
@@ -109,12 +110,27 @@ fn workflow(branch: &str, dir: &str, server: &str, certificate: Option<&str>) ->
     if !dir.is_empty() {
         text.push_str(&format!("        working-directory: {}\n", quoted(dir)));
     }
-    text.push_str(&format!(
+    text.push_str(&deploy_step(server, certificate, &[], &["merkeb deploy"]));
+    text
+}
+
+/// The lines that give a step the server and the token, and run `commands`
+/// with merkeb trusting the server's own certificate when it has one.
+fn deploy_step(
+    server: &str,
+    certificate: Option<&str>,
+    more: &[String],
+    commands: &[&str],
+) -> String {
+    let mut text = format!(
         "        env:\n\
          \x20         MERKEB_SERVER: {}\n\
          \x20         MERKEB_TOKEN: ${{{{ secrets.{SECRET} }}}}\n",
         quoted(server)
-    ));
+    );
+    for line in more {
+        text.push_str(&format!("          {line}\n"));
+    }
     match certificate {
         Some(certificate) => {
             text.push_str(
@@ -128,11 +144,98 @@ fn workflow(branch: &str, dir: &str, server: &str, certificate: Option<&str>) ->
             text.push_str(
                 "        run: |\n\
                  \x20         printf '%s\\n' \"$SERVER_CERTIFICATE\" > \"$RUNNER_TEMP/merkeb-server.pem\"\n\
-                 \x20         MERKEB_CA_CERT=\"$RUNNER_TEMP/merkeb-server.pem\" merkeb deploy\n",
+                 \x20         export MERKEB_CA_CERT=\"$RUNNER_TEMP/merkeb-server.pem\"\n",
             );
+            for command in commands {
+                text.push_str(&format!("          {command}\n"));
+            }
         }
-        None => text.push_str("        run: merkeb deploy\n"),
+        None => {
+            text.push_str("        run: |\n");
+            for command in commands {
+                text.push_str(&format!("          {command}\n"));
+            }
+        }
     }
+    text
+}
+
+/// The workflow that deploys a preview of the project in `dir` for every
+/// pull request, says under the pull request where it is, and deletes it
+/// when the pull request is closed.
+fn preview_workflow(dir: &str, server: &str, certificate: Option<&str>) -> String {
+    let mut text = format!(
+        "# Written by `merkeb github --previews`. Deploys every pull request to your\n\
+         # merkeb server as a preview of its own, says under the pull request where\n\
+         # it is, and deletes it when the pull request is closed.\n\
+         name: Preview\n\
+         \n\
+         on:\n\
+         \x20 pull_request:\n\
+         \x20   types: [opened, reopened, synchronize, closed]\n\
+         \n\
+         # One run at a time for a pull request: its last push is what is shown.\n\
+         concurrency:\n\
+         \x20 group: merkeb-preview-${{{{ github.event.pull_request.number }}}}\n\
+         \x20 cancel-in-progress: false\n\
+         \n\
+         permissions:\n\
+         \x20 contents: read\n\
+         \x20 pull-requests: write\n\
+         \n\
+         jobs:\n\
+         \x20 preview:\n\
+         \x20   # A pull request from a copy of the repository (a fork) is somebody\n\
+         \x20   # else's code. GitHub gives it no secrets, and it is not deployed.\n\
+         \x20   if: github.event.pull_request.head.repo.full_name == github.repository\n\
+         \x20   runs-on: ubuntu-latest\n\
+         \x20   steps:\n\
+         \x20     - uses: actions/checkout@v4\n\
+         \x20     - name: Install merkeb\n\
+         \x20       run: |\n\
+         \x20         curl -fsSL {INSTALLER} | MERKEB_INSTALL_DIR=\"$RUNNER_TEMP/merkeb\" sh\n\
+         \x20         echo \"$RUNNER_TEMP/merkeb\" >> \"$GITHUB_PATH\"\n\
+         \x20     - name: Deploy the preview\n\
+         \x20       if: github.event.action != 'closed'\n"
+    );
+    let working_directory = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("        working-directory: {}\n", quoted(dir))
+    };
+    let number = "PREVIEW: pr-${{ github.event.pull_request.number }}".to_string();
+    text.push_str(&working_directory);
+    text.push_str(&deploy_step(
+        server,
+        certificate,
+        &[
+            number.clone(),
+            "MERKEB_PREVIEW_SUMMARY: ${{ runner.temp }}/merkeb-preview.md".to_string(),
+        ],
+        &["merkeb deploy --preview \"$PREVIEW\""],
+    ));
+    text.push_str(
+        "      - name: Say where it is\n\
+         \x20       if: always() && github.event.action != 'closed'\n\
+         \x20       env:\n\
+         \x20         GH_TOKEN: ${{ github.token }}\n\
+         \x20         PULL_REQUEST: ${{ github.event.pull_request.number }}\n\
+         \x20         SUMMARY: ${{ runner.temp }}/merkeb-preview.md\n\
+         \x20       run: |\n\
+         \x20         [ -s \"$SUMMARY\" ] || exit 0\n\
+         \x20         cat \"$SUMMARY\" >> \"$GITHUB_STEP_SUMMARY\"\n\
+         \x20         gh pr comment \"$PULL_REQUEST\" --repo \"$GITHUB_REPOSITORY\" --edit-last --body-file \"$SUMMARY\" \\\n\
+         \x20           || gh pr comment \"$PULL_REQUEST\" --repo \"$GITHUB_REPOSITORY\" --body-file \"$SUMMARY\"\n\
+         \x20     - name: Delete the preview\n\
+         \x20       if: github.event.action == 'closed'\n",
+    );
+    text.push_str(&working_directory);
+    text.push_str(&deploy_step(
+        server,
+        certificate,
+        &[number],
+        &["merkeb preview delete \"$PREVIEW\" --yes"],
+    ));
     text
 }
 
@@ -294,7 +397,7 @@ async fn remove_token(client: &ApiClient, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn connect(branch: Option<String>) -> Result<()> {
+pub async fn connect(branch: Option<String>, previews: bool) -> Result<()> {
     let here = std::env::current_dir()?;
     let place = place(&here)?;
     let files = config_files(&here)?;
@@ -338,6 +441,17 @@ pub async fn connect(branch: Option<String>) -> Result<()> {
     )
     .with_context(|| format!("Failed to write {}", path.display()))?;
     output::success(&format!("Wrote {WORKFLOW}"));
+    // One that is there is kept up to date with the server and the place.
+    let preview_path = place.root.join(PREVIEW_WORKFLOW);
+    let previews = previews || preview_path.exists();
+    if previews {
+        std::fs::write(
+            &preview_path,
+            preview_workflow(&place.dir, client.server(), login.ca_cert.as_deref()),
+        )
+        .with_context(|| format!("Failed to write {}", preview_path.display()))?;
+        output::success(&format!("Wrote {PREVIEW_WORKFLOW}"));
+    }
 
     // A token of that name is from an earlier run. Its value cannot be
     // read back, so it is replaced.
@@ -367,6 +481,9 @@ pub async fn connect(branch: Option<String>) -> Result<()> {
     }
 
     let mut to_commit = vec![WORKFLOW.to_string()];
+    if previews {
+        to_commit.push(PREVIEW_WORKFLOW.to_string());
+    }
     for file in &files {
         let name = from_root(&place, file);
         let committed = git(&place.root, &["ls-files", "--error-unmatch", "--", &name]).is_some()
@@ -383,6 +500,14 @@ pub async fn connect(branch: Option<String>) -> Result<()> {
     for name in &to_commit {
         output::hint(&format!("  {name}"));
     }
+    if previews {
+        output::info(
+            "And every pull request is deployed as a preview of its own, with its address in a comment under it, until it is closed.",
+        );
+        output::hint(
+            "A preview has the app's secrets as they are when it is made, databases of its own that start empty, and no scheduled jobs.",
+        );
+    }
     output::hint(&format!(
         "Each deploy and its output is on https://github.com/{}/actions",
         place.repository
@@ -394,13 +519,17 @@ pub async fn remove() -> Result<()> {
     let here = std::env::current_dir()?;
     let place = place(&here)?;
 
-    let path = place.root.join(WORKFLOW);
-    let had_workflow = path.exists();
-    if had_workflow {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove {}", path.display()))?;
-        output::success(&format!("Removed {WORKFLOW}"));
+    let mut removed = Vec::new();
+    for workflow in [WORKFLOW, PREVIEW_WORKFLOW] {
+        let path = place.root.join(workflow);
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("Failed to remove {}", path.display()))?;
+            output::success(&format!("Removed {workflow}"));
+            removed.push(workflow);
+        }
     }
+    let had_workflow = !removed.is_empty();
 
     let client = ApiClient::from_login()?;
     let name = token_name(&place.repository);
@@ -429,8 +558,14 @@ pub async fn remove() -> Result<()> {
     }
     if had_workflow {
         output::info(&format!(
-            "Commit and push the removal of {WORKFLOW} to stop the workflow on GitHub."
+            "Commit and push the removal of {} to stop it on GitHub.",
+            removed.join(" and ")
         ));
+        if removed.contains(&PREVIEW_WORKFLOW) {
+            output::hint(
+                "Previews that are there stay: `merkeb preview list` shows them, and `merkeb preview delete <name>` removes one.",
+            );
+        }
     }
     Ok(())
 }
@@ -491,7 +626,9 @@ mod tests {
         assert!(text.contains(
             "          SERVER_CERTIFICATE: |\n            -----BEGIN CERTIFICATE-----\n            AAAA\n            -----END CERTIFICATE-----\n        run: |\n"
         ));
-        assert!(text.contains("MERKEB_CA_CERT=\"$RUNNER_TEMP/merkeb-server.pem\" merkeb deploy\n"));
+        assert!(text.ends_with(
+            "          export MERKEB_CA_CERT=\"$RUNNER_TEMP/merkeb-server.pem\"\n          merkeb deploy\n"
+        ));
         // No tabs, and nothing but spaces before each line: it is YAML.
         assert!(!text.contains('\t'));
     }
@@ -501,6 +638,43 @@ mod tests {
         let text = workflow("release/1", "", "https://merkeb.example.com", None);
         assert!(!text.contains("working-directory"));
         assert!(!text.contains("SERVER_CERTIFICATE"));
-        assert!(text.ends_with("        run: merkeb deploy\n"));
+        assert!(text.ends_with("        run: |\n          merkeb deploy\n"));
+    }
+
+    #[test]
+    fn the_preview_workflow_deploys_pull_requests_of_the_repository_and_deletes_them() {
+        let text = preview_workflow(
+            "apps/shop",
+            "https://203.0.113.10:8443",
+            Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+        );
+        assert!(text.contains("    types: [opened, reopened, synchronize, closed]\n"));
+        // Not somebody else's code with this repository's token.
+        assert!(text.contains(
+            "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
+        ));
+        assert!(text.contains("  group: merkeb-preview-${{ github.event.pull_request.number }}\n"));
+        assert!(text.contains("  pull-requests: write\n"));
+        assert!(text.contains("          PREVIEW: pr-${{ github.event.pull_request.number }}\n"));
+        assert!(text.contains(
+            "          export MERKEB_CA_CERT=\"$RUNNER_TEMP/merkeb-server.pem\"\n          merkeb deploy --preview \"$PREVIEW\"\n"
+        ));
+        assert!(text.contains(
+            "        if: github.event.action == 'closed'\n        working-directory: \"apps/shop\"\n"
+        ));
+        assert!(text.ends_with("          merkeb preview delete \"$PREVIEW\" --yes\n"));
+        // Both steps that talk to the server are given it, in the project.
+        assert_eq!(
+            text.matches("MERKEB_TOKEN: ${{ secrets.MERKEB_TOKEN }}")
+                .count(),
+            2
+        );
+        assert_eq!(text.matches("working-directory: \"apps/shop\"").count(), 2);
+        assert!(!text.contains('\t'));
+
+        let plain = preview_workflow("", "https://merkeb.example.com", None);
+        assert!(!plain.contains("working-directory"));
+        assert!(!plain.contains("SERVER_CERTIFICATE"));
+        assert!(plain.contains("        run: |\n          merkeb deploy --preview \"$PREVIEW\"\n"));
     }
 }

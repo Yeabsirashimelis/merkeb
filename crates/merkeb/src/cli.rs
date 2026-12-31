@@ -213,6 +213,16 @@ pub enum Commands {
         /// Deploy again even when nothing changed since the last release
         #[arg(long)]
         force: bool,
+        /// Deploy a preview beside the app, under this name (such as pr-12):
+        /// apps of its own with their own address and empty databases.
+        /// merkeb.toml is left as it is
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["server", "new"])]
+        preview: Option<String>,
+    },
+    /// Previews of this project: list them, or delete one
+    Preview {
+        #[command(subcommand)]
+        action: Option<PreviewAction>,
     },
     /// Deploy on every push to GitHub: writes a workflow for GitHub Actions
     /// and gives it an access token
@@ -223,6 +233,10 @@ pub enum Commands {
         /// Stop deploying on push: remove the workflow, its token and its secret
         #[arg(long, conflicts_with = "branch")]
         remove: bool,
+        /// Also deploy a preview of every pull request, and delete it when
+        /// the pull request is closed
+        #[arg(long, conflicts_with = "remove")]
+        previews: bool,
     },
     /// Open the dashboard: your apps, databases and servers in a browser,
     /// served from this computer for as long as the command runs
@@ -619,4 +633,18 @@ pub enum AlertAction {
 
 pub fn parse_cli() -> Cli {
     Cli::parse()
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PreviewAction {
+    /// List the previews of this project
+    List,
+    /// Delete a preview: its apps, and the databases made for it
+    Delete {
+        /// The name it was deployed under, such as pr-12
+        name: String,
+        /// Do not ask first
+        #[arg(short, long)]
+        yes: bool,
+    },
 }

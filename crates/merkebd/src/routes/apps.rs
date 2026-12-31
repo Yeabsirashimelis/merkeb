@@ -24,6 +24,87 @@ pub(crate) async fn owned_app(
         })
 }
 
+/// Create the preview of an app that `body` asks for, or return the one
+/// that is there: asking twice makes one.
+async fn create_preview(
+    state: &AppState,
+    user: &AuthUser,
+    body: &CreateApp,
+    parent: Uuid,
+) -> ApiResult<HttpResponse> {
+    let label = body.preview.as_deref().unwrap_or_default().trim();
+    if !shared::preview_label_ok(label) {
+        return Err(ApiError::bad_request(
+            "A preview is called by 1 to 20 lowercase letters, digits and '-', such as pr-12",
+        ));
+    }
+    let of = owned_app(state, parent, user).await?;
+    if of.preview_of.is_some() {
+        return Err(ApiError::bad_request(format!(
+            "'{}' is itself a preview, and a preview has none",
+            of.name
+        )));
+    }
+    // One at a time: two runs for one pull request make one preview.
+    let _changing = state.changes.lock().await;
+    if let Some(existing) = apps::preview(&state.db, parent, label).await? {
+        return Ok(HttpResponse::Ok().json(owned_app(state, existing, user).await?));
+    }
+    let open = apps::previews(&state.db, parent).await?.len() as i64;
+    if open >= shared::MAX_PREVIEWS {
+        return Err(ApiError::conflict(format!(
+            "'{}' has {open} previews, and that is as many as an app can have. `merkeb preview list` shows them, and `merkeb preview delete <name>` removes one.",
+            of.name
+        )));
+    }
+    let name = validate_name("App", &shared::preview_name(&of.name, label))?;
+    if apps::name_taken(&state.db, user.id, &name).await? {
+        return Err(ApiError::conflict(format!(
+            "The preview would be called '{name}', and you already have an app of that name"
+        )));
+    }
+    let agent_id = apps::agent_of(&state.db, parent, user.id).await?.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "The server '{}' was running on has been removed, so there is nowhere to put a preview of it.",
+            of.name
+        ))
+    })?;
+    let id = apps::create_preview(&state.db, user.id, &name, agent_id, parent, label).await?;
+    if body.auto_domain != Some(false) {
+        crate::routes::settings::attach_automatic_domain(state, id, &name, agent_id).await?;
+    }
+    Ok(HttpResponse::Created().json(owned_app(state, id, user).await?))
+}
+
+/// Delete an app. With a preview go the databases that were made for it:
+/// those no other app uses.
+async fn remove_app(state: &AppState, user: &AuthUser, app: &AppInfo) -> ApiResult<()> {
+    if app.preview_of.is_some() {
+        for stored in crate::repo::databases::of_app(&state.db, app.id).await? {
+            let others = crate::repo::databases::attached_apps(&state.db, stored.id)
+                .await?
+                .into_iter()
+                .any(|other| other != app.id);
+            // One that is being restored is left, and can be deleted by name.
+            if others || crate::repo::databases::restore_pending(&state.db, stored.id).await? {
+                continue;
+            }
+            crate::repo::databases::detach(&state.db, stored.id, app.id).await?;
+            crate::repo::databases::set_status(
+                &state.db,
+                stored.id,
+                shared::database::DELETING,
+                None,
+                None,
+            )
+            .await?;
+        }
+    }
+    apps::delete(&state.db, app.id, user.id).await?;
+    let _ = tokio::fs::remove_dir_all(state.app_artifact_dir(app.id)).await;
+    Ok(())
+}
+
 /// `POST /apps` — create an app on a server. Nothing runs until a release is uploaded.
 pub async fn create_app(
     state: web::Data<AppState>,
@@ -31,6 +112,18 @@ pub async fn create_app(
     req: HttpRequest,
     body: web::Json<CreateApp>,
 ) -> ApiResult<HttpResponse> {
+    if let Some(parent) = body.preview_of {
+        crate::audit::detail(
+            &req,
+            &format!(
+                "{} of {parent}",
+                body.preview.as_deref().unwrap_or_default().trim()
+            ),
+        );
+        let created = create_preview(&state, &user, &body, parent).await?;
+        state.notify_agents();
+        return Ok(created);
+    }
     crate::audit::detail(&req, body.name.trim());
     let name = validate_name("App", &body.name)?;
     if apps::name_taken(&state.db, user.id, &name).await? {
@@ -80,8 +173,12 @@ pub async fn delete_app(
     let app_id = path.into_inner();
     let app = owned_app(&state, app_id, &user).await?;
 
-    apps::delete(&state.db, app_id, user.id).await?;
-    let _ = tokio::fs::remove_dir_all(state.app_artifact_dir(app_id)).await;
+    // Its previews are of no use without it.
+    for preview in apps::previews(&state.db, app_id).await? {
+        let preview = owned_app(&state, preview, &user).await?;
+        remove_app(&state, &user, &preview).await?;
+    }
+    remove_app(&state, &user, &app).await?;
     state.notify_agents();
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": app.name })))
@@ -307,6 +404,13 @@ pub async fn create_release(
     let app = owned_app(&state, app_id, &user).await?;
     let mut body = body.into_inner();
     validate_release(&body)?;
+    // A preview is looked at, not left to do an app's regular work: the
+    // mails a nightly job sends are sent by the app itself.
+    // Nor can it listen where the app does: the server picks its port.
+    if app.preview_of.is_some() {
+        body.jobs.clear();
+        body.port = 0;
+    }
     // Refused now, not after an hour of uploading.
     let limit = state.config.max_upload_bytes;
     if let Some(size) = request

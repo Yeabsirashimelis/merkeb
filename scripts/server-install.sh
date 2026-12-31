@@ -1019,7 +1019,18 @@ if [ "$have" != "$wanted" ] || [ ! -x "$HOME_DIR/bin/mongod" ] || [ ! -x "$HOME_
         install -m 755 "$found" "$work/bin/${pair##*:}"
     done
 
-    # They have to run here before they take the place of anything.
+    # They have to run here before they take the place of anything. A
+    # system that has moved on from a library they were built with still
+    # has it in a package of its own: found by the name of the file.
+    if command -v dnf >/dev/null 2>&1; then
+        for program in mongod mongodump mongorestore; do
+            for _ in 1 2 3 4 5; do
+                missing="$("$work/bin/$program" --version 2>&1 | sed -n 's/.*error while loading shared libraries: \([^:]*\):.*/\1/p' | head -n 1)"
+                [ -n "$missing" ] || break
+                dnf install -y "$missing()(64bit)" >/dev/null 2>&1 || break
+            done
+        done
+    fi
     status=0
     said="$("$work/bin/mongod" --version 2>&1)" || status=$?
     if [ "$status" = "132" ]; then

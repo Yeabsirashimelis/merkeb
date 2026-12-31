@@ -80,6 +80,13 @@ fn address(user: &str, password: &str, port: u16, database: &str) -> String {
     format!("mongodb://{user}:{password}@127.0.0.1:{port}/{database}")
 }
 
+/// The address `mongorestore` logs in at. It names no database to work
+/// on, only the one the user is kept in: given one, the tool would load
+/// nothing but what the archive holds under that very name.
+fn loading_address(user: &str, password: &str, port: u16, database: &str) -> String {
+    format!("mongodb://{user}:{password}@127.0.0.1:{port}/?authSource={database}")
+}
+
 /// Whether the MongoDB that was set up here has lost what runs it: its
 /// service, as after merkeb was removed with the data kept and set up
 /// again. The installer brings it back on the files that are there.
@@ -445,7 +452,7 @@ pub(super) async fn try_out(
             ),
         )
         .await?;
-        let uri = address(&user, &password, settings.port, &database);
+        let uri = loading_address(&user, &password, settings.port, &database);
         let lost = load(loader, spec.id, uri, &database, file, gzipped).await?;
         if lost > 0 {
             bail!("{lost} document(s) of the archive could not be loaded");
@@ -468,7 +475,7 @@ pub(super) async fn fill(
     let settings = ensure_server().await?;
     let name = &spec.name;
     admin(&settings, spec, "server.getDB(name).dropDatabase();").await?;
-    let uri = address(name, &spec.password, settings.port, name);
+    let uri = loading_address(name, &spec.password, settings.port, name);
     let lost = load(loader, spec.id, uri, name, file, gzipped).await?;
     if lost > 0 {
         bail!("{lost} document(s) of the archive could not be loaded");
@@ -498,6 +505,11 @@ mod tests {
             "mongodb://shop_mongodb:pw@127.0.0.1:27017/shop_mongodb"
         );
         assert_eq!(trial_user("shop"), "shop_mkb_load");
+        // A dump of a database of another name has to go in too.
+        assert_eq!(
+            loading_address("shop_mongodb", "pw", 27017, "shop_mongodb"),
+            "mongodb://shop_mongodb:pw@127.0.0.1:27017/?authSource=shop_mongodb"
+        );
     }
 
     #[test]

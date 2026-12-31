@@ -59,8 +59,8 @@ $ merkeb deploy
 - **A working HTTPS address at once.** Every app gets
   `https://<app>.<server-ip>.sslip.io` with a real certificate, and your
   own domains with one more command.
-- **Databases.** A project that uses PostgreSQL or MySQL gets a database
-  on the server, backed up every day and before every migration, with
+- **Databases.** A project that uses PostgreSQL, MySQL or Redis gets a
+  database on the server, backed up every day and before every migration, with
   `merkeb db backup`, `restore` and `download` when you need them. Backups
   can be copied to storage outside the server.
 - **Front end and API together.** A project with several services deploys
@@ -155,8 +155,8 @@ The first deploy:
   [what merkeb recognises](#what-merkeb-recognises)) and writes it to
   `merkeb.toml`;
 - installs the [runtime](#runtimes) the project needs;
-- creates a PostgreSQL or MySQL [database](#databases) if the project
-  uses one;
+- creates a PostgreSQL, MySQL or Redis [database](#databases) if the
+  project uses one;
 - offers to store what [`.env`](#env-files) holds as encrypted secrets;
 - builds the project, runs its migrations and starts it;
 - prints its address, for example
@@ -591,11 +591,12 @@ service's directory, on that service.
 
 ### Databases
 
-An app that uses PostgreSQL or MySQL gets a database on its own server:
+An app that uses PostgreSQL, MySQL or Redis gets a database on its own
+server:
 
 ```toml
-database = "postgres"              # or "mysql"
-# database = ["postgres", "mysql"]  # one of each
+database = "postgres"              # or "mysql", or "redis"
+# database = ["postgres", "redis"]  # one of each kind named
 ```
 
 The first `merkeb deploy` writes that line when it sees PostgreSQL in the
@@ -622,12 +623,33 @@ names without the underscore, and `DB_HOST`/`DB_PORT`/`DB_DATABASE`/
 left as it is and the database is refused: the two cannot be installed
 side by side.
 
-An app with both kinds has one of each, and both are copied before a
+**Redis.** `database = "redis"` gives the app a Redis of its own, and the
+first deploy writes it when it sees Redis in the project: the `redis`,
+`ioredis` or `bullmq` packages, `redis` or `django-redis` in Python,
+`go-redis`, Sidekiq, Predis, or a `redis://` address on your own machine
+in `.env`. Redis has no separate databases with users of their own, so
+each one here is its own server: its own process, port, password and
+files, run as a system user of its own that can write nowhere else. It
+listens on the server only and answers nobody without the password. The
+app finds it in `REDIS_URL` (`redis://default:<password>@127.0.0.1:<port>`)
+and in `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`; `DATABASE_URL` is
+never Redis, so an app can have one beside a PostgreSQL or MySQL database:
+`database = ["postgres", "redis"]`. It is named after the app with
+`_redis` at the end.
+
+What is written to it is kept: every write is on disk within a second, and
+a Redis that is killed, or a server that restarts, comes back with its
+data. It is backed up like the others. Where the server's system has
+Valkey in the place of Redis in its packages (Fedora, AlmaLinux 10, Arch),
+Valkey is what runs: it speaks the same protocol and keeps the same files.
+
+An app with several kinds has one of each, and all are copied before a
 release command runs. `DATABASE_URL` and the names that
 belong to no kind (`DB_HOST` and the like) then speak of the PostgreSQL
 one; the MySQL one is under the `MYSQL…` names. Commands that take a
 database's name need it then: `merkeb db backup shop_mysql`. A database is
-named after its app, a MySQL one with `_mysql` at the end.
+named after its app, a MySQL one with `_mysql` at the end, a Redis with
+`_redis`.
 
 A database that cannot be made or dropped says why in `merkeb db list`
 instead of staying "creating" for ever.
@@ -639,7 +661,7 @@ one.
 
 | Command | What it does |
 | --- | --- |
-| `merkeb db create [name] [--engine mysql]` | Create a database. Without a name: the one of the app in this directory. PostgreSQL unless `--engine` says otherwise |
+| `merkeb db create [name] [--engine mysql\|redis]` | Create a database. Without a name: the one of the app in this directory. PostgreSQL unless `--engine` says otherwise |
 | `merkeb db list` | Your databases, their kind, the apps using them, the last backup |
 | `merkeb db backup [--download [file]]` | Back up now, and optionally save the backup on your computer |
 | `merkeb db backups` | The backups kept on the server |
@@ -664,7 +686,8 @@ Backups are stored by `merkebd` under `/var/lib/merkeb/server/backups` in
 `pg_dump`'s archive format, so a downloaded backup can be loaded anywhere
 with `pg_restore`. A MySQL backup is gzipped SQL from `mariadb-dump`, with
 its views, triggers, routines and events: `gunzip -c file | mysql db`
-loads it anywhere.
+loads it anywhere. A Redis backup is a snapshot (an RDB file), the same
+file Redis keeps as `dump.rdb`: any Redis starts from it.
 
 Backups on the server's own disk are lost together with the server. Have
 them [copied outside it](#backups-outside-the-server).
@@ -687,6 +710,14 @@ Should that fail all the same, what the database held is loaded back. A
 MySQL dump is SQL text from `mysqldump` or `mariadb-dump`, gzipped or not.
 Views, triggers and routines that a dump from elsewhere says belong to
 another user (`DEFINER`) are skipped and reported.
+
+A Redis restore takes a snapshot: a backup made here, or the `dump.rdb`
+of another Redis. The file is checked with Redis's own checker, shut off
+from the server, before anything is touched; one that is no snapshot, is
+broken, or is from a newer Redis than the server's is refused, and nothing
+was changed. Then the Redis is stopped, started on the file, and the app
+sees the restored data when it connects again. Should it not start on the
+file, what it held is put back.
 
 A dump is a program: SQL text can hold lines that run commands on the
 machine that loads it. On your server a dump is loaded by a process that is
@@ -857,9 +888,15 @@ control server can be reached.
   PostgreSQL role that may create roles and databases and is not a
   superuser. In MariaDB a database's user may use that one database, and
   nothing on any other. A MariaDB that merkeb installed has no users
-  without a password and listens on the server itself only. The scripts
-  that install the two are fixed files that only root can change
-  (`/usr/local/lib/merkeb/install-postgres` and `install-mysql`).
+  without a password and listens on the server itself only. Every Redis
+  is a process of its own, run as a system user of its own in a unit
+  that makes the rest of the system read-only to it: whoever holds its
+  password can make it write its own directory and nothing else. The
+  Redis the system's package would start for everybody, without a
+  password, is turned off when merkeb installs it. The scripts that
+  install the three are fixed files that only root can change
+  (`/usr/local/lib/merkeb/install-postgres`, `install-mysql` and
+  `install-redis`).
 - The agent runs as root, which is what lets it give every app a system
   user of its own. An app's files belong to that user alone, so an app can
   read neither merkeb's keys nor another app's code, secrets or data, and
@@ -886,15 +923,15 @@ server is told to upgrade.
 | Path | Contents |
 | --- | --- |
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
-| `/usr/local/lib/merkeb/` | The fixed scripts that install PostgreSQL and MariaDB |
+| `/usr/local/lib/merkeb/` | The fixed scripts that install PostgreSQL, MariaDB and Redis |
 | `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files, and `installed`: what the setup added to the server |
 | `/var/lib/merkeb/server/` | merkeb's own records, uploaded releases, database backups, TLS certificate, keys |
-| `/var/lib/merkeb/agent/` | Per app: its releases, its kept files (`data`) and its home; the runtimes installed for apps |
+| `/var/lib/merkeb/agent/` | Per app: its releases, its kept files (`data`) and its home; the runtimes installed for apps; the files of each Redis (`redis`) |
 
 Services: `merkebd`, `merkeb-agent`, `caddy`, one `merkeb-app-…` unit per
-running app, and `postgresql` or `mariadb` once a database of that kind
-was needed. Their logs are
-in `journalctl -u <service>`. Users: `merkeb`, and one `mkb-…` per app.
+running app, `postgresql` or `mariadb` once a database of that kind
+was needed, and one `merkeb-redis-…` unit per Redis. Their logs are
+in `journalctl -u <service>`. Users: `merkeb`, and one `mkb-…` per app and per Redis.
 
 Besides its own files, the setup:
 
@@ -907,7 +944,9 @@ Besides its own files, the setup:
 - opens ports 80, 443 and the API port in a firewall running on the server;
 - installs PostgreSQL when the first database is created, and creates one
   role in it that may create databases and is not a superuser;
-- installs MariaDB when the first MySQL database is created.
+- installs MariaDB when the first MySQL database is created;
+- installs Redis (or Valkey) when the first Redis is created, and turns
+  off the one the package starts for everybody.
 
 ### Removing merkeb from a server
 
@@ -917,10 +956,11 @@ merkeb server uninstall root@203.0.113.10
 
 This asks first, then stops the apps and removes merkeb's programs,
 services, users and files, the apps' data and their databases, and what
-the setup added: Caddy, PostgreSQL, MariaDB, the swap file and the firewall
+the setup added: Caddy, PostgreSQL, MariaDB, Redis, the swap file and the firewall
 openings, each only when merkeb installed it and nothing else uses it.
 What it leaves in place it names. `--keep-data` leaves the releases,
-backups, settings and databases. Download what you want to keep first
+backups, settings and databases; each Redis is stopped with its files
+kept, and starts again when merkeb is set up on the server again. Download what you want to keep first
 (`merkeb server backup`, `merkeb db download`).
 
 ## Running it by hand
@@ -972,8 +1012,10 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   development: apps run as the user who started it, without a user or unit
   of their own, without the proxy setup, and `persist` needs a Unix system.
   On Windows, apps are stopped immediately rather than asked to shut down.
-- Databases are PostgreSQL and MySQL (MariaDB), on the same server as the
-  app. A MySQL restore shows the app the database while it fills.
+- Databases are PostgreSQL, MySQL (MariaDB) and Redis (Valkey on some
+  systems), on the same server as the app. A MySQL restore shows the app
+  the database while it fills; a Redis restore restarts it. Redis needs a
+  Linux server set up by merkeb, not the agent run by hand.
 - One process per app, on one server: there is no scaling across servers.
 - An app with a fixed `port` is stopped before its new release starts.
 - Job schedules are in UTC, and a job runs on the app's one server.

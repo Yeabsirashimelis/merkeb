@@ -203,6 +203,110 @@ expect "before-release"
 expect "before v1 of stshop-api"
 inside "$PROJECT/api" m db backup || die "the backup failed"
 
+step "Restoring: a dump comes back, and what is in one cannot touch the server"
+m db list || die "could not list databases"
+expect "stshop_api"
+# What the database holds, asked as PostgreSQL's own administrator.
+held() { remote "runuser -u postgres -- psql -X -q -tA -d stshop_api -c \"$1\"" || true; }
+inside "$PROJECT/api" m db backup --download "$WORK/before.dump" || die "the backup could not be downloaded"
+# Somebody else's database on the same server.
+m db create st_other || die "a second database could not be created"
+
+# SQL as text.
+cat > "$WORK/plain.sql" <<'EOF'
+CREATE TABLE notes(id serial primary key, body text);
+INSERT INTO notes(body) VALUES ('one'), ('two'), ('three');
+EOF
+inside "$PROJECT/api" m db restore --file "$WORK/plain.sql" --yes || die "the SQL file was not restored"
+expect "now holds"
+[ "$(answer 18081 /)" = "version=1 notes=3 greeting=hello" ] \
+    || die "after the restore the API answers: $(answer 18081 /)"
+
+# A dump is run, so one from a stranger is a program from a stranger. This
+# one tries what such a program would: commands of the server it is loaded
+# on, and becoming somebody else in PostgreSQL. It writes down how far it
+# got in the only place it can reach, its own database.
+cat > "$WORK/hostile.sql" <<'EOF'
+CREATE TABLE notes(id serial primary key, body text);
+INSERT INTO notes(body) VALUES ('from the dump'), ('and another');
+CREATE TABLE probe(what text, said text);
+\set uid `id -u`
+INSERT INTO probe VALUES ('uid', :'uid');
+\set server `ls /var/lib/merkeb/server >/dev/null 2>&1 && echo open || echo closed`
+INSERT INTO probe VALUES ('server', :'server');
+\set dumps `ls /var/lib/merkeb/agent/databases >/dev/null 2>&1 && echo open || echo closed`
+INSERT INTO probe VALUES ('dumps', :'dumps');
+\set secrets `cat /var/lib/merkeb/agent/database-run/*.env >/dev/null 2>&1 && echo open || echo closed`
+INSERT INTO probe VALUES ('secrets', :'secrets');
+\set wrote `for f in /etc /usr/local/bin /var/lib/merkeb /var/lib/merkeb/agent/database-run /run /dev/shm /root /home /var/tmp /tmp; do touch "$f/st-escape" 2>/dev/null && echo "$f"; done | tr '\n' ' '`
+INSERT INTO probe VALUES ('wrote', :'wrote');
+\! touch /etc/st-escape /var/lib/merkeb/st-escape /dev/shm/st-escape
+RESET ROLE;
+RESET SESSION AUTHORIZATION;
+INSERT INTO probe VALUES ('role', current_user || '/' || session_user);
+SET ROLE merkeb;
+INSERT INTO probe VALUES ('became', current_user);
+CREATE ROLE st_made LOGIN;
+DO $$ BEGIN
+    ALTER ROLE st_other PASSWORD 'taken';
+    INSERT INTO probe VALUES ('other', 'changed');
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO probe VALUES ('other', 'refused');
+END $$;
+EOF
+gzip -c "$WORK/hostile.sql" > "$WORK/hostile.sql.gz"
+inside "$PROJECT/api" m db restore --file "$WORK/hostile.sql.gz" --yes || die "the gzipped SQL file was not restored"
+expect "now holds"
+# The statements PostgreSQL refused are said, not hidden.
+expect "could not be applied"
+[ "$(answer 18081 /)" = "version=1 notes=2 greeting=hello" ] \
+    || die "after the second restore the API answers: $(answer 18081 /)"
+said_of() { held "SELECT said FROM probe WHERE what = '$1'"; }
+uid="$(said_of uid)"
+case "$uid" in
+    ''|*[!0-9]*) die "the dump's commands did not say who they ran as: $uid" ;;
+esac
+[ "$uid" != "0" ] || die "the dump's commands ran as root"
+[ "$uid" != "$(remote 'id -u merkeb')" ] || die "the dump's commands ran as merkeb's own user"
+[ -z "$(remote "getent passwd $uid" || true)" ] \
+    || die "the dump's commands ran as a user of this server: $(remote "getent passwd $uid")"
+[ "$(said_of server)" = "closed" ] || die "the dump's commands could look into the control server's files"
+[ "$(said_of dumps)" = "closed" ] || die "the dump's commands could look into other databases' dumps"
+[ "$(said_of secrets)" = "closed" ] || die "the dump's commands could read a database password"
+# Nowhere but a scratch space of its own, which is gone with it.
+[ "$(said_of wrote)" = "/var/tmp /tmp " ] || die "the dump's commands could write to: $(said_of wrote)"
+remote 'for f in /etc /usr/local/bin /var/lib/merkeb /var/lib/merkeb/agent/database-run /run /dev/shm /root /home /var/tmp /tmp; do [ ! -e "$f/st-escape" ] || { echo "left behind: $f/st-escape"; exit 1; }; done' \
+    || die "the dump's commands left a file on the server"
+[ "$(said_of role)" = "stshop_api/stshop_api" ] || die "the dump was loaded as: $(said_of role)"
+[ "$(said_of became)" = "stshop_api" ] || die "the dump became: $(said_of became)"
+[ "$(said_of other)" = "refused" ] || die "the dump could change another database's password"
+[ "$(held "SELECT count(*) FROM pg_roles WHERE rolname = 'st_made'")" = "0" ] \
+    || die "the dump could create a PostgreSQL user"
+# The other database is as it was: its own password still opens it.
+m db backup st_other || die "the other database cannot be backed up any more"
+# Nothing that loaded the dump is left: no process, and no copy of the password.
+remote '[ ! -e /var/lib/merkeb/agent/database-run ] && [ -z "$(systemctl list-units --all --plain --no-legend "merkeb-build-*")" ]' \
+    || die "what loaded the dump was left behind"
+
+# A dump in PostgreSQL's own format: the backup from before all this.
+inside "$PROJECT/api" m db restore --file "$WORK/before.dump" --yes || die "the downloaded backup was not restored"
+expect "now holds"
+case "$said" in *"could not be applied"*) die "a backup of this very database did not load cleanly" ;; esac
+[ "$(answer 18081 /)" = "version=1 notes=1 greeting=hello" ] \
+    || die "after restoring the backup the API answers: $(answer 18081 /)"
+[ "$(held "SELECT to_regclass('public.probe') IS NULL")" = "t" ] || die "the restore kept a table of what it replaced"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+[ -n "$undo" ] || die "the restore did not say how to undo it"
+
+# And undone: what the database held before the last restore is a backup.
+inside "$PROJECT/api" m db restore --backup "$undo" --yes || die "the restore could not be undone"
+[ "$(answer 18081 /)" = "version=1 notes=2 greeting=hello" ] \
+    || die "after undoing the restore the API answers: $(answer 18081 /)"
+inside "$PROJECT/api" m db restore --file "$WORK/before.dump" --yes || die "the downloaded backup was not restored a second time"
+[ "$(answer 18081 /)" = "version=1 notes=1 greeting=hello" ] \
+    || die "in the end the API answers: $(answer 18081 /)"
+m db delete st_other --yes || die "the second database could not be deleted"
+
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
 inside "$PROJECT/api" m deploy || die "the second deploy failed"

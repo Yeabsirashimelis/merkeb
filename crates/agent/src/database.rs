@@ -15,11 +15,12 @@
 //! which takes its place in one step only when the load worked.
 
 use crate::client::{Rejected, ServerClient};
+use crate::launch::{Guarded, Launcher};
 use crate::sandbox;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use shared::database::{self, DatabaseSpec, RestoreJob};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,7 @@ pub struct Databases {
     started: Mutex<HashSet<Uuid>>,
     /// One piece of database work at a time: the servers are small.
     turn: tokio::sync::Mutex<()>,
+    loader: Loader,
 }
 
 /// How far a restore got. It is written to disk, so that an agent that was
@@ -237,12 +239,57 @@ async fn tools_present() -> bool {
         .is_ok()
 }
 
+/// The port PostgreSQL listens on.
+async fn port() -> Result<u16> {
+    sql("SHOW port")
+        .await?
+        .parse()
+        .context("PostgreSQL did not say which port it uses")
+}
+
+/// What logs a PostgreSQL tool in as the database's own user, the way its
+/// app is: over this machine's own address, with the password.
+fn login(spec: &DatabaseSpec, port: u16) -> BTreeMap<String, String> {
+    [
+        ("PGHOST", "127.0.0.1".to_string()),
+        ("PGPORT", port.to_string()),
+        ("PGUSER", spec.name.clone()),
+        ("PGPASSWORD", spec.password.clone()),
+        // Nothing of the user the tool runs as is to be looked for.
+        ("PGPASSFILE", "/dev/null".to_string()),
+        ("HOME", "/".to_string()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect()
+}
+
+/// The environment that makes a tool work as the user of a database.
+/// Whatever the database holds, and a database holds what its user put
+/// there, the tool can then do no more with it than that user can.
+async fn as_owner(spec: &DatabaseSpec) -> Result<BTreeMap<String, String>> {
+    if sandbox::privileged() {
+        return Ok(login(spec, port().await?));
+    }
+    // On somebody's own machine PostgreSQL is theirs to set up, and may
+    // not take passwords: the agent's login, as the database's user.
+    Ok(BTreeMap::from([(
+        "PGOPTIONS".to_string(),
+        format!("-c role={}", spec.name),
+    )]))
+}
+
+/// The agent's own role.
+fn as_agent() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
 /// Run a PostgreSQL tool and return what it printed.
 async fn run(
     program: &str,
     args: &[&str],
     stdin: Option<&str>,
-    role: Option<&str>,
+    env: &BTreeMap<String, String>,
     limit: Duration,
 ) -> Result<String> {
     let mut command = tool(program);
@@ -255,10 +302,7 @@ async fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(role) = role {
-        // Act as the database's own user from the first statement on.
-        command.env("PGOPTIONS", format!("-c role={role}"));
-    }
+    command.envs(env);
     let mut child = command
         .spawn()
         .with_context(|| format!("`{program}` could not be started"))?;
@@ -287,7 +331,20 @@ async fn sql_in(db: &str, statement: &str) -> Result<String> {
         "psql",
         &["-X", "-q", "-tA", "-v", "ON_ERROR_STOP=1", "-d", db],
         Some(statement),
-        None,
+        &as_agent(),
+        STATEMENT_LIMIT,
+    )
+    .await
+}
+
+/// Run SQL inside a database, as its own user. What a database holds can
+/// change what a statement means, so the agent's role never runs one there.
+async fn sql_as_owner(spec: &DatabaseSpec, db: &str, statement: &str) -> Result<String> {
+    run(
+        "psql",
+        &["-X", "-q", "-tA", "-v", "ON_ERROR_STOP=1", "-d", db],
+        Some(statement),
+        &as_owner(spec).await?,
         STATEMENT_LIMIT,
     )
     .await
@@ -478,10 +535,7 @@ async fn create(spec: &DatabaseSpec) -> Result<i64> {
     for statement in create_statements(spec, role, database, grouped) {
         sql(&statement).await?;
     }
-    sql("SHOW port")
-        .await?
-        .parse()
-        .context("PostgreSQL did not say which port it uses")
+    Ok(i64::from(port().await?))
 }
 
 /// Make sure the database is one merkeb created, stamping one that was
@@ -538,7 +592,8 @@ async fn drop_database(spec: &DatabaseSpec) -> Result<()> {
     Ok(())
 }
 
-async fn dump(name: &str, file: &Path) -> Result<()> {
+async fn dump(spec: &DatabaseSpec, file: &Path) -> Result<()> {
+    let name = &spec.name;
     let file = file.to_string_lossy();
     run(
         "pg_dump",
@@ -552,7 +607,7 @@ async fn dump(name: &str, file: &Path) -> Result<()> {
             &file,
         ],
         None,
-        Some(name),
+        &as_owner(spec).await?,
         TRANSFER_LIMIT,
     )
     .await?;
@@ -609,7 +664,7 @@ async fn inspect(file: &Path) -> Result<Option<PathBuf>> {
                 "pg_restore",
                 &["--list", &path],
                 None,
-                None,
+                &as_agent(),
                 STATEMENT_LIMIT,
             )
             .await
@@ -688,10 +743,132 @@ struct Loaded {
     first: Option<String>,
 }
 
-/// Load a dump into the empty database `into`.
-async fn load(into: &str, role: &str, archive: &Path, sql_file: Option<&Path>) -> Result<Loaded> {
-    // Dumps made elsewhere mention owners and extensions this server does
-    // not have. Those statements are skipped and counted, not fatal.
+/// Read what a tool that loads a dump writes as errors. It may print one
+/// for every statement of a huge file: they are counted as they pass,
+/// never collected. Returns the count, whether the tool said that errors
+/// were only skipped statements, and the last line.
+async fn count_errors(stderr: impl tokio::io::AsyncRead + Unpin) -> (Loaded, bool, String) {
+    let mut reader = BufReader::new(stderr);
+    let mut loaded = Loaded {
+        errors: 0,
+        first: None,
+    };
+    let mut ignored_only = false;
+    let mut last = String::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Lines are cut at a fixed length on the way in.
+        let mut limited = (&mut reader).take(16 * 1024);
+        match limited.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.contains("ERROR:") || text.contains("error:") {
+            loaded.errors += 1;
+            if loaded.first.is_none() {
+                loaded.first = Some(without_path(text).chars().take(300).collect());
+            }
+        }
+        if text.contains("errors ignored on restore") {
+            ignored_only = true;
+        }
+        last = text.chars().take(300).collect();
+    }
+    (loaded, ignored_only, last)
+}
+
+/// Where a dump is loaded: what is in the file is somebody's, and is run.
+#[derive(Clone)]
+pub struct Loader {
+    launcher: Launcher,
+    /// Where the units that load dumps are described.
+    run_dir: PathBuf,
+}
+
+impl Loader {
+    /// Load a dump into the empty database `into`, as the user of `spec`.
+    ///
+    /// A dump is a program: SQL text may hold lines that `psql` runs as
+    /// commands of the server it is on, and any dump may hold statements
+    /// that try to become another database user. So on a server it is
+    /// loaded by a process that is nobody there, and that is logged in to
+    /// PostgreSQL as the database's own user and nothing more: all it can
+    /// reach is what the app of that database reaches anyway.
+    async fn load(
+        &self,
+        spec: &DatabaseSpec,
+        into: &str,
+        archive: &Path,
+        sql_file: Option<&Path>,
+    ) -> Result<Loaded> {
+        if !self.launcher.isolates() {
+            if sandbox::privileged() {
+                bail!(
+                    "This server has no systemd, so a backup cannot be loaded without what is in it having the run of the server"
+                );
+            }
+            // The agent of somebody's own machine: everything on it runs
+            // as the one user already.
+            return load_directly(into, &spec.name, archive, sql_file).await;
+        }
+        // Dumps made elsewhere mention owners and extensions this server
+        // does not have. Those statements are skipped and counted, not
+        // fatal.
+        let (program, command) = match sql_file {
+            None => (
+                "pg_restore",
+                "exec pg_restore --no-owner --no-acl --dbname \"$PGDATABASE\" >/dev/null",
+            ),
+            Some(_) => ("psql", "exec psql -X -q -f - >/dev/null"),
+        };
+        let mut env = login(spec, port().await?);
+        env.insert("PGDATABASE".to_string(), into.to_string());
+        let step = self
+            .launcher
+            .guarded(&Guarded {
+                id: spec.id,
+                command,
+                env: &env,
+                run_dir: &self.run_dir,
+                input: sql_file.unwrap_or(archive),
+                limit: TRANSFER_LIMIT,
+            })
+            .await;
+        let result = async {
+            let mut step = step.with_context(|| format!("`{program}` could not be started"))?;
+            let stderr = step.errors().context("no error output")?;
+            let counting = tokio::spawn(count_errors(stderr));
+            let status = tokio::time::timeout(TRANSFER_LIMIT, step.ended())
+                .await
+                .with_context(|| format!("`{program}` did not finish in time"))??;
+            let (loaded, ignored_only, last) = counting.await.context("reading errors failed")?;
+            // pg_restore ends with an error status when it skipped
+            // statements; any other failure means the dump was not loaded.
+            if !status.success() && !ignored_only {
+                bail!("`{program}` failed: {last}");
+            }
+            Ok(loaded)
+        }
+        .await;
+        // The unit's description holds the database's password.
+        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
+        result
+    }
+}
+
+/// Load a dump as a child of the agent, through the agent's own login.
+async fn load_directly(
+    into: &str,
+    role: &str,
+    archive: &Path,
+    sql_file: Option<&Path>,
+) -> Result<Loaded> {
     let (program, args): (&str, Vec<String>) = match sql_file {
         None => (
             "pg_restore",
@@ -723,50 +900,12 @@ async fn load(into: &str, role: &str, archive: &Path, sql_file: Option<&Path>) -
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("`{program}` could not be started"))?;
-    // The tool may print an error for every statement of a huge file: they
-    // are counted as they pass, never collected.
     let stderr = child.stderr.take().context("no error output")?;
-    let counting = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut loaded = Loaded {
-            errors: 0,
-            first: None,
-        };
-        let mut ignored_only = false;
-        let mut last = String::new();
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            // Lines are cut at a fixed length on the way in.
-            let mut limited = (&mut reader).take(16 * 1024);
-            match limited.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            if text.contains("ERROR:") || text.contains("error:") {
-                loaded.errors += 1;
-                if loaded.first.is_none() {
-                    loaded.first = Some(without_path(text).chars().take(300).collect());
-                }
-            }
-            if text.contains("errors ignored on restore") {
-                ignored_only = true;
-            }
-            last = text.chars().take(300).collect();
-        }
-        (loaded, ignored_only, last)
-    });
+    let counting = tokio::spawn(count_errors(stderr));
     let status = tokio::time::timeout(TRANSFER_LIMIT, child.wait())
         .await
         .with_context(|| format!("`{program}` did not finish in time"))??;
     let (loaded, ignored_only, last) = counting.await.context("reading errors failed")?;
-    // pg_restore ends with an error status when it skipped statements; any
-    // other failure means the dump was not loaded.
     if !status.success() && !ignored_only {
         bail!("`{program}` failed: {last}");
     }
@@ -777,6 +916,7 @@ async fn load(into: &str, role: &str, archive: &Path, sql_file: Option<&Path>) -
 /// `spec`'s. Until the very last step the database is untouched and in use;
 /// when anything fails before, it stays exactly as it was.
 async fn replace_with<F, Fut>(
+    loader: &Loader,
     spec: &DatabaseSpec,
     file: &Path,
     sql_file: Option<&Path>,
@@ -795,11 +935,12 @@ where
     let prepared = async {
         sql(&format!("COMMENT ON DATABASE {quoted_new} IS '{}'", stamp(spec.id))).await?;
         sql(&format!("REVOKE ALL ON DATABASE {quoted_new} FROM PUBLIC")).await?;
-        let loaded = load(&new, name, file, sql_file).await?;
+        let loaded = loader.load(spec, &new, file, sql_file).await?;
         if loaded.errors > 0 {
             // Statements that did not apply are normal for a dump from
             // elsewhere. A file of which nothing applied is not a dump.
-            let objects = sql_in(
+            let objects = sql_as_owner(
+                spec,
                 &new,
                 "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'",
             )
@@ -875,7 +1016,7 @@ where
 }
 
 impl Databases {
-    pub fn new(client: ServerClient, data_dir: &Path) -> Arc<Self> {
+    pub fn new(client: ServerClient, data_dir: &Path, launcher: Launcher) -> Arc<Self> {
         let work_dir = data_dir.join("databases");
         let jobs_dir = data_dir.join("database-jobs");
         // Dumps left by an agent that was stopped in the middle.
@@ -891,6 +1032,10 @@ impl Databases {
             busy: Mutex::new(HashSet::new()),
             started: Mutex::new(HashSet::new()),
             turn: tokio::sync::Mutex::new(()),
+            loader: Loader {
+                launcher,
+                run_dir: data_dir.join("database-run"),
+            },
         })
     }
 
@@ -1037,7 +1182,7 @@ impl Databases {
             );
         }
         let result = async {
-            dump(&spec.name, &file).await?;
+            dump(spec, &file).await?;
             self.client.upload_backup(id, &file).await
         }
         .await;
@@ -1148,7 +1293,7 @@ impl Databases {
         if !journal.saved {
             let before = self.scratch(job.safety_backup)?;
             let saved = async {
-                dump(&spec.name, &before).await?;
+                dump(spec, &before).await?;
                 self.client.upload_backup(job.safety_backup, &before).await
             }
             .await;
@@ -1169,8 +1314,10 @@ impl Databases {
             self.write_journal(job.id, journal)?;
         }
 
-        let result =
-            replace_with(spec, &file, sql_file.as_deref(), || self.may_switch(job.id)).await;
+        let result = replace_with(&self.loader, spec, &file, sql_file.as_deref(), || {
+            self.may_switch(job.id)
+        })
+        .await;
         cleanup().await;
         result.map_err(unchanged)
     }
@@ -1319,6 +1466,40 @@ mod tests {
         let error = inspect(&file).await.unwrap_err();
         assert!(format!("{error:#}").contains("not a PostgreSQL dump"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tool_logs_in_as_the_database_it_works_on() {
+        let spec = DatabaseSpec {
+            id: Uuid::new_v4(),
+            name: "shop".to_string(),
+            engine: database::POSTGRES.to_string(),
+            password: "secret".to_string(),
+            status: database::READY.to_string(),
+            backups: Vec::new(),
+            restores: Vec::new(),
+        };
+        let env = login(&spec, 5433);
+        assert_eq!(env["PGUSER"], "shop");
+        assert_eq!(env["PGPASSWORD"], "secret");
+        assert_eq!(env["PGHOST"], "127.0.0.1");
+        assert_eq!(env["PGPORT"], "5433");
+        // Never the agent's login with another role put on: a statement
+        // could take that off again.
+        assert!(!env.contains_key("PGOPTIONS"));
+    }
+
+    #[tokio::test]
+    async fn errors_of_a_load_are_counted_not_kept() {
+        let output = b"psql:<stdin>:3: ERROR:  must be superuser\n\nNOTICE: fine\npsql:<stdin>:9: ERROR:  no such role\npg_restore: warning: errors ignored on restore: 2\n";
+        let (loaded, ignored_only, last) = count_errors(&output[..]).await;
+        assert_eq!(loaded.errors, 2);
+        assert_eq!(
+            loaded.first.as_deref(),
+            Some("line 3: ERROR:  must be superuser")
+        );
+        assert!(ignored_only);
+        assert!(last.contains("errors ignored"));
     }
 
     #[test]

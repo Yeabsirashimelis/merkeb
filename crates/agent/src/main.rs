@@ -219,7 +219,7 @@ async fn run(config: AgentConfig) -> Result<()> {
     tokio::spawn(jobs::deliver(ctx.jobs.clone(), client.clone()));
 
     tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
-    let databases = database::Databases::new(client.clone(), &config.data_dir);
+    let databases = database::Databases::new(client.clone(), &config.data_dir, launcher);
 
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();
     let mut leaving: HashMap<Uuid, JoinHandle<()>> = HashMap::new();

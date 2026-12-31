@@ -653,6 +653,13 @@ is how you move an existing database in. Statements a dump from elsewhere
 contains that do not apply here, such as other owners, are skipped and
 reported.
 
+A dump is a program: SQL text can hold lines that run commands on the
+machine that loads it. On your server a dump is loaded by a process that is
+no user of the server, sees it read-only, and is logged in to PostgreSQL as
+the database's own user. Whatever a dump holds, it reaches that one
+database and nothing else: not the server, not merkeb, not the databases of
+other people on it.
+
 ### Backups outside the server
 
 An administrator names a bucket at any storage service that speaks the S3

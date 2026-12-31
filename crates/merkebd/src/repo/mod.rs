@@ -4,6 +4,7 @@ pub mod apps;
 pub mod audit;
 pub mod databases;
 pub mod domains;
+pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod mounts;

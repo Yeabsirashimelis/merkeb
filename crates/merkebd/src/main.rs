@@ -357,6 +357,12 @@ async fn main() -> std::io::Result<()> {
             let _ =
                 repo::metrics::prune(&backup_state.db, chrono::Utc::now() - repo::metrics::kept())
                     .await;
+            // Runs of jobs that were asked for of a server that never came.
+            let _ = repo::jobs::prune_requests(
+                &backup_state.db,
+                chrono::Utc::now() - chrono::Duration::days(1),
+            )
+            .await;
             // A year of who did what.
             let _ = repo::audit::prune(&backup_state.db, chrono::Duration::days(365)).await;
         }

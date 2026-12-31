@@ -3,6 +3,7 @@ pub mod agent_api;
 pub mod alerts;
 pub mod apps;
 pub mod databases;
+pub mod jobs;
 pub mod offsite;
 pub mod servers;
 pub mod settings;
@@ -78,6 +79,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/apps/{id}/rollback", web::post().to(apps::rollback))
         .route("/apps/{id}/logs", web::get().to(apps::get_logs))
         .route("/apps/{id}/metrics", web::get().to(apps::get_metrics))
+        .route("/apps/{id}/jobs", web::get().to(jobs::list))
+        .route("/apps/{id}/jobs/{name}/run", web::post().to(jobs::run))
+        .route("/apps/{id}/jobs/{name}/runs", web::get().to(jobs::runs))
         .route("/apps/{id}/releases", web::get().to(apps::list_releases))
         .route("/apps/{id}/releases", web::post().to(apps::create_release))
         .route(
@@ -183,6 +187,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/agent/spec", web::get().to(agent_api::spec))
         .route("/agent/report", web::post().to(agent_api::report))
         .route("/agent/logs", web::post().to(agent_api::push_logs))
+        .route("/agent/jobs/runs", web::post().to(agent_api::job_run))
         .route(
             "/agent/releases/{id}/artifact",
             web::get().to(agent_api::download_artifact),

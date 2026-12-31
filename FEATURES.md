@@ -66,6 +66,9 @@ to use the features listed as done.
 - [x] Redis: a server of its own for each database, with its own port,
       password, system user and files, every write kept on disk, and the
       same backups and restores
+- [x] MongoDB: merkeb's own copy from MongoDB's downloads, checked
+      against checksums, as a replica set of one so transactions work,
+      with a user for each database and the same backups and restores
 - [x] A restored dump is loaded shut off from the server, as the
       database's own user
 - [x] Backups, running releases and the server's own data copied to S3
@@ -136,7 +139,6 @@ to use the features listed as done.
 
 - [ ] One-command server install on Windows (the agent already runs there
       when started by hand)
-- [ ] MongoDB
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
 - [ ] Teams and roles beyond administrator and user

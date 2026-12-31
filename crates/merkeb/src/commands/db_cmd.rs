@@ -134,6 +134,13 @@ fn address_names(engine: &str) -> &'static str {
     }
 }
 
+/// Whether a server turned a kind of database down as one it has never
+/// heard of. The kinds this merkeb does not know are refused before the
+/// server is asked, so the server is then older than this merkeb.
+fn refused_as_unknown(message: &str) -> bool {
+    message.contains("is not a kind of database merkeb makes")
+}
+
 /// Ask the server for a new database and wait until it can be used.
 ///
 /// A server from before merkeb made anything but PostgreSQL does not know
@@ -161,7 +168,18 @@ async fn make(
             },
         )
         .await
-        .map_err(explain_old_server)?;
+        .map_err(explain_old_server)
+        .map_err(|error| {
+            if refused_as_unknown(&error.to_string()) {
+                // This merkeb makes the kind: the server is the one behind.
+                anyhow::anyhow!(
+                    "This server runs an older merkeb that does not make {} databases yet. Upgrade it with `merkeb server upgrade user@host`, then try again.",
+                    database::engine_title(engine)
+                )
+            } else {
+                error
+            }
+        })?;
     if made.engine != engine {
         let _: Result<DatabaseInfo> = client.delete_json(&format!("/databases/{name}")).await;
         bail!(

@@ -853,6 +853,33 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["db", "list"]);
     assert!(!out.contains("docs"), "{out}");
 
+    // ── A Dockerfile ────────────────────────────────────────────────────────
+    // A project merkeb cannot build is set up from its Dockerfile. This
+    // agent is run by hand, and cannot build one: that is said before
+    // anything is uploaded, and no app is left half made on the way.
+    let box_dir = root.join("box");
+    std::fs::create_dir_all(&box_dir).unwrap();
+    std::fs::write(box_dir.join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(
+        box_dir.join("Dockerfile"),
+        "FROM eclipse-temurin:21\nVOLUME /data\nEXPOSE 8123\nCMD [\"java\", \"-jar\", \"app.jar\"]\n",
+    )
+    .unwrap();
+    let out = platform.merkeb(&box_dir, &["deploy", "--no-domain"]);
+    assert!(!out.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("for a Dockerfile project"), "{said}");
+    assert!(said.contains("cannot build a Dockerfile"), "{said}");
+    let written = std::fs::read_to_string(box_dir.join("merkeb.toml")).unwrap();
+    assert!(written.contains("dockerfile = \"Dockerfile\""), "{written}");
+    assert!(written.contains("port = 8123"), "{written}");
+    assert!(written.contains("persist = [\"/data\"]"), "{written}");
+    platform.ok(&box_dir, &["delete", "--yes"]);
+
     // ── Scheduled jobs ──────────────────────────────────────────────────────
     let out = platform.ok(&app_dir, &["jobs"]);
     assert!(out.contains("web has no scheduled jobs"), "{out}");

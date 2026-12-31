@@ -98,6 +98,10 @@ pub struct Engine {
     root: String,
     run: String,
     driver: String,
+    /// The program that is the first process of every container. It
+    /// passes a stop on to the app, which as the first process itself
+    /// would not be stopped by one it does not handle.
+    init: Option<String>,
 }
 
 /// One container to run.
@@ -221,6 +225,7 @@ fn parse(text: &str) -> Option<Engine> {
         root: setting("root")?,
         run: setting("run")?,
         driver: setting("driver")?,
+        init: setting("init"),
     })
 }
 
@@ -354,6 +359,9 @@ impl Engine {
             first = run.first_id
         ));
         script.push_str(" --security-opt no-new-privileges --cap-drop NET_RAW");
+        if let Some(init) = &self.init {
+            script.push_str(&format!(" --init --init-path {}", quoted(init)));
+        }
         if let Some(megabytes) = run.memory_mb.filter(|megabytes| *megabytes > 0) {
             // Memory, not memory and then the disk.
             script.push_str(&format!(
@@ -513,7 +521,7 @@ mod tests {
 
     fn engine() -> Engine {
         parse(
-            "root=/var/lib/merkeb/containers/storage\nrun=/run/merkeb/containers\ndriver=overlay\n",
+            "root=/var/lib/merkeb/containers/storage\nrun=/run/merkeb/containers\ndriver=overlay\ninit=/usr/libexec/podman/catatonit\n",
         )
         .unwrap()
     }
@@ -521,7 +529,16 @@ mod tests {
     #[test]
     fn settings_are_read_whole_or_not_at_all() {
         assert_eq!(engine().driver, "overlay");
+        assert_eq!(
+            engine().init.as_deref(),
+            Some("/usr/libexec/podman/catatonit")
+        );
         assert_eq!(parse("root=/a\nrun=/b\n"), None);
+        // Without a first process to give them, containers still run.
+        assert_eq!(
+            parse("root=/a\nrun=/b\ndriver=vfs\ninit=\n").unwrap().init,
+            None
+        );
         assert_eq!(parse("root=/a\nrun=/b\ndriver=\n"), None);
     }
 
@@ -573,6 +590,7 @@ mod tests {
             " --cgroups=split --network host --pull=never ",
             " --uidmap 0:1879113728:65536 --gidmap 0:1879113728:65536 ",
             " --memory 256m --memory-swap 256m ",
+            " --init --init-path '/usr/libexec/podman/catatonit' ",
             " --env-file '/run/x/it'\\''s.vars' --env KEY ",
             " -v 'merkeb-00000000000000000000000000000000-app_uploads-",
             ":'/app/uploads' ",

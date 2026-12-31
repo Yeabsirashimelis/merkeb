@@ -911,6 +911,7 @@ done
 step "A project with a Dockerfile is built and run as a container"
 # Whether this machine had Podman before merkeb: one that was there stays.
 had_podman="$(remote 'command -v podman || true')"
+had_init="$(remote 'command -v catatonit || ls /usr/libexec/podman/catatonit /usr/lib/podman/catatonit 2>/dev/null || true')"
 BOX="$WORK/st-box"
 mkdir -p "$BOX"
 cat > "$BOX/serve.py" <<'EOF'
@@ -996,11 +997,14 @@ grep -qx 'dockerfile = "Dockerfile"' "$BOX/merkeb.toml" || die "merkeb.toml does
 grep -qx 'port = 18092' "$BOX/merkeb.toml" || die "the port the Dockerfile exposes was not taken: $(cat "$BOX/merkeb.toml")"
 grep -qx 'persist = \["/srv/kept"\]' "$BOX/merkeb.toml" || die "the volume of the Dockerfile is not kept: $(cat "$BOX/merkeb.toml")"
 grep -qx 'database = "postgres"' "$BOX/merkeb.toml" || die "the database of the project was not seen: $(cat "$BOX/merkeb.toml")"
-box() { answer "${2:-18092}" / | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+# Where the app listens: the port its Dockerfile names, until it has none
+# of its own.
+BOX_PORT=18092
+box() { answer "${2:-$BOX_PORT}" / | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 box_is() {
     local name
     for name in "$@"; do
-        [ "$(box "${name%%=*}")" = "${name#*=}" ] || die "the container answers $(answer 18092 /), and not $name"
+        [ "$(box "${name%%=*}")" = "${name#*=}" ] || die "the container answers $(answer "$BOX_PORT" /), and not $name"
     done
 }
 # It runs as the image says, reaches its database on the server, sees
@@ -1011,6 +1015,22 @@ box_is version=1 user=1234 stage=built-in-a-stage greeting=from-the-image db=rea
 # On the server it is a process of the app's unit, as a user from a range
 # that is nobody's on this machine.
 box_pid() { remote "pgrep -f '[p]ython3 serve.py\$' | head -n 1" || true; }
+# The port the container was told to listen on, and the same once only
+# one container of the app is left.
+box_port_now() {
+    remote "tr '\\0' '\\n' < /proc/\$(pgrep -f '[p]ython3 serve.py\$' | head -n 1)/environ 2>/dev/null | sed -n 's/^PORT=//p'" || true
+}
+box_port() {
+    local port=""
+    for _ in $(seq 1 40); do
+        if [ "$(remote "pgrep -fc '[p]ython3 serve.py\$'" || true)" = "1" ]; then
+            port="$(box_port_now)"
+            [ -z "$port" ] || break
+        fi
+        sleep 1
+    done
+    printf '%s' "$port"
+}
 pid="$(box_pid)"
 [ -n "$pid" ] || die "the process of the container is not on the server"
 owner="$(remote "stat -c %u /proc/$pid")"
@@ -1041,6 +1061,7 @@ dockerfile = "Dockerfile"
 release = "sh setup.sh"
 port = 18092
 memory = 64
+stop_timeout = 30
 persist = ["/srv/kept"]
 database = "postgres"
 id = "$box_app"
@@ -1063,27 +1084,40 @@ inside "$BOX" m jobs run note || die "the job of the container app did not run"
 box_is noted=note
 inside "$BOX" m metrics >/dev/null || die "\`merkeb metrics\` failed for the container app"
 
-# Without a port of its own it listens where it is told, and a release
-# takes over from the one before while that one still answers.
-sed -i.bak '/^port = /d; s/^memory = 64$/memory = 96/' "$BOX/merkeb.toml" && rm -f "$BOX/merkeb.toml.bak"
-inside "$BOX" m deploy || die "the release on a port the server chose did not deploy"
-chosen=""
-for _ in $(seq 1 30); do
-    if [ "$(remote "pgrep -fc '[p]ython3 serve.py\$'" || true)" = "1" ]; then
-        chosen="$(remote "tr '\\0' '\\n' < /proc/$(box_pid)/environ | sed -n 's/^PORT=//p'")"
-        [ -z "$chosen" ] || break
-    fi
+# Stopping it does not take the 30 seconds it is given: the stop reaches
+# the app, which is not the first process of its container.
+stopped_at="$(date +%s)"
+inside "$BOX" m restart || die "the container app did not restart"
+for _ in $(seq 1 60); do
+    [ "$(box starts)" != "3" ] || break
     sleep 1
 done
-[ -n "$chosen" ] && [ "$chosen" != "18092" ] || die "the container did not move to a port the server chose: '$chosen'"
-[ "$(box version "$chosen")" = "2" ] || die "on port $chosen the container answers: $(answer "$chosen" /)"
+took="$(( $(date +%s) - stopped_at ))"
+box_is version=2 starts=3
+[ "$took" -lt 25 ] || die "restarting the container took $took s: the stop did not reach the app"
+
+# Without a port of its own it keeps the one it has, and from then on a
+# release is started beside the one before, which answers until the new
+# one does.
+sed -i.bak '/^port = /d; s/^memory = 64$/memory = 96/' "$BOX/merkeb.toml" && rm -f "$BOX/merkeb.toml.bak"
+inside "$BOX" m deploy || die "the release without a port of its own did not deploy"
+BOX_PORT="$(box_port)"
+[ "$BOX_PORT" = "18092" ] || die "the container did not keep its port: '$BOX_PORT'"
+box_is version=2 released=yes
+sed -i.bak 's/version=2/version=3/' "$BOX/serve.py" && rm -f "$BOX/serve.py.bak"
+inside "$BOX" m deploy || die "the release beside the one before did not deploy"
+BOX_PORT="$(box_port)"
+[ -n "$BOX_PORT" ] && [ "$BOX_PORT" != "18092" ] || die "the release was not started beside the one before: port '$BOX_PORT'"
+box_is version=3 released=yes key=3 seed=from-the-image
 [ "$(status_of 18092 /)" != "200" ] || die "the release before still answers on its port"
 
 # Back to the release before: its image is still here.
 inside "$BOX" m rollback || die "the container app did not go back a release"
+BOX_PORT="$(box_port)"
 for _ in $(seq 1 30); do
     [ "$(box version)" != "2" ] || break
     sleep 1
+    BOX_PORT="$(box_port)"
 done
 box_is version=2 released=yes key=3
 
@@ -1629,7 +1663,7 @@ came_back=no
 for _ in $(seq 1 30); do
     if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ] \
         && [ "$(answer 18090 /)" = "$MOVED" ] && [ "$(answer 18091 /)" = "$TWICE" ] \
-        && [ "$(box version)" = "2" ] && [ "$(box seed)" = "from-the-image" ]; then
+        && [ "$(box version "$(box_port_now)")" = "2" ]; then
         came_back=yes
         break
     fi
@@ -1714,6 +1748,7 @@ remote '
     [ ! -e /run/merkeb ] || left="$left /run/merkeb"
     ! pgrep -f "[p]ython3 serve.py" >/dev/null 2>&1 || left="$left container-running"
     ! pgrep -x conmon >/dev/null 2>&1 || [ -n "'"$had_podman"'" ] || left="$left conmon-running"
+    [ -n "'"$had_init"'" ] || [ -n "'"$had_podman"'" ] || ! command -v catatonit >/dev/null 2>&1 || left="$left catatonit"
     ! pgrep -x redis-server >/dev/null 2>&1 && ! pgrep -x valkey-server >/dev/null 2>&1 || [ -n "'"$had_redis"'" ] || left="$left redis-running"
     if command -v psql >/dev/null 2>&1; then
         stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"

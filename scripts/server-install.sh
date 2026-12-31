@@ -1212,6 +1212,35 @@ if ! command -v podman >/dev/null 2>&1; then
     grep -qxF podman /etc/merkeb/installed 2>/dev/null || echo podman >> /etc/merkeb/installed
 fi
 
+# The first process of every container: it passes a stop on to the app,
+# which as the first process itself would sit out one it does not handle.
+find_init() {
+    for candidate in /usr/libexec/podman/catatonit /usr/lib/podman/catatonit \
+        /usr/local/libexec/podman/catatonit /usr/local/lib/podman/catatonit \
+        /usr/bin/catatonit /usr/sbin/catatonit; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    command -v catatonit 2>/dev/null || true
+}
+init="$(find_init)"
+if [ -z "$init" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y catatonit >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y catatonit >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm --needed catatonit >/dev/null 2>&1 || true
+    fi
+    init="$(find_init)"
+    if [ -n "$init" ]; then
+        grep -qxF catatonit /etc/merkeb/installed 2>/dev/null || echo catatonit >> /etc/merkeb/installed
+    fi
+fi
+
 # An image named without a registry is looked for where Docker looks.
 mkdir -p /etc/merkeb
 cat > /etc/merkeb/registries.conf <<'CONF'
@@ -1267,6 +1296,7 @@ cat > "$SETTINGS.new" <<CONF
 root=$STORE/storage
 run=$RUN
 driver=$driver
+init=$init
 CONF
 mv -f "$SETTINGS.new" "$SETTINGS"
 INSTALLER
@@ -1732,6 +1762,15 @@ remove_containers() {
             semanage fcontext -d -e /var/lib/containers "$store" >/dev/null 2>&1 || true
         fi
         say "Removed the images and containers of the apps"
+    fi
+    if was_installed catatonit; then
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y catatonit >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null; then
+            dnf remove -y catatonit >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null; then
+            pacman -Rns --noconfirm catatonit >/dev/null 2>&1 || true
+        fi
     fi
     was_installed podman || return 0
     command -v podman >/dev/null 2>&1 || return 0

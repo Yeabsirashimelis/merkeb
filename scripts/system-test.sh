@@ -1014,16 +1014,16 @@ box_is version=1 user=1234 stage=built-in-a-stage greeting=from-the-image db=rea
 
 # On the server it is a process of the app's unit, as a user from a range
 # that is nobody's on this machine.
-box_pid() { remote "pgrep -f '[p]ython3 serve.py\$' | head -n 1" || true; }
+box_pid() { remote "pgrep -f '^python3 serve.py\$' | head -n 1" || true; }
 # The port the container was told to listen on, and the same once only
 # one container of the app is left.
 box_port_now() {
-    remote "tr '\\0' '\\n' < /proc/\$(pgrep -f '[p]ython3 serve.py\$' | head -n 1)/environ 2>/dev/null | sed -n 's/^PORT=//p'" || true
+    remote "tr '\\0' '\\n' < /proc/\$(pgrep -f '^python3 serve.py\$' | head -n 1)/environ 2>/dev/null | sed -n 's/^PORT=//p'" || true
 }
 box_port() {
     local port=""
     for _ in $(seq 1 40); do
-        if [ "$(remote "pgrep -fc '[p]ython3 serve.py\$'" || true)" = "1" ]; then
+        if [ "$(remote "pgrep -fc '^python3 serve.py\$'" || true)" = "1" ]; then
             port="$(box_port_now)"
             [ -z "$port" ] || break
         fi
@@ -1094,7 +1094,12 @@ for _ in $(seq 1 60); do
 done
 took="$(( $(date +%s) - stopped_at ))"
 box_is version=2 starts=3
-[ "$took" -lt 25 ] || die "restarting the container took $took s: the stop did not reach the app"
+box_slow=""
+if [ "$took" -ge 25 ]; then
+    box_slow="restarting the container took $took s: the stop did not reach the app"
+    # What there is to go by.
+    remote "cat /etc/merkeb/containers; podman --version; ls -l /usr/bin/catatonit /usr/libexec/podman /usr/lib/podman 2>&1; ps -eo pid,ppid,user,label,args | grep -E 'serve.py|catatonit|podman-init|/dev/init|conmon' | grep -v grep | cut -c1-260; grep -E '^Sig(Ign|Cgt|Blk)' /proc/\$(pgrep -f '^python3 serve.py\$' | head -n 1)/status; cat /var/lib/merkeb/agent/apps/$box_app/run/*.stop 2>&1 | head -n 40; dmesg 2>/dev/null | grep -i apparmor | tail -n 12" || true
+fi
 
 # Without a port of its own it keeps the one it has, and from then on a
 # release is started beside the one before, which answers until the new
@@ -1120,6 +1125,8 @@ for _ in $(seq 1 30); do
     BOX_PORT="$(box_port)"
 done
 box_is version=2 released=yes key=3
+
+[ -z "$box_slow" ] || die "$box_slow"
 
 # A Dockerfile that does not build changes nothing.
 cp "$BOX/Dockerfile" "$WORK/Dockerfile.good"

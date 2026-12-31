@@ -128,7 +128,7 @@ impl Launcher {
     }
 
     /// The `-p` settings shared by builds and apps.
-    fn properties(&self, job: &Job<'_>, env_file: &Path) -> Vec<String> {
+    fn properties(&self, job: &Job<'_>, env_file: &Path, unit: &str) -> Vec<String> {
         let mut properties = vec![
             format!("WorkingDirectory={}", job.dir.display()),
             format!("EnvironmentFile={}", env_file.display()),
@@ -139,23 +139,36 @@ impl Launcher {
             // Each app's own output must not be dropped for being chatty;
             // the agent limits what it forwards.
             "LogRateLimitIntervalSec=0".to_string(),
-            format!("TimeoutStopSec={}", job.stop_timeout.as_secs().max(1)),
         ];
         // From 258 on the processor is always counted, and asking for it
         // is answered with a warning in what the command prints.
         if self.systemd.is_some_and(|version| version < 258) {
             properties.push("CPUAccounting=yes".to_string());
         }
+        let grace = job.stop_timeout.as_secs().max(1);
         if job.contained {
             // Podman puts the container into a part of the unit's own
-            // group, which the unit has to be let divide. A stop goes to
-            // Podman, which passes it on to the container; what is left
-            // when the time is up is killed. Podman sees the server as it
-            // is: what it mounts must be there for the agent too.
+            // group, which the unit has to be let divide. Podman sees the
+            // server as it is: what it mounts must be there for the
+            // agent too.
             properties.push("Delegate=yes".to_string());
+            // A stop is put to the container by a command of the unit's
+            // own, once, and waited for there. Left to Podman to pass on,
+            // it did not reach the app on every system: on Ubuntu a stop
+            // took all the time it was given.
+            properties.push(format!(
+                "Environment={PIDFILE_ENV}={}",
+                Self::pidfile(job, unit).display()
+            ));
+            properties.push(format!(
+                "ExecStop=/bin/sh {}",
+                Self::stop_file(job, unit).display()
+            ));
             properties.push("KillMode=mixed".to_string());
+            properties.push(format!("TimeoutStopSec={}", grace + 10));
             return properties;
         }
+        properties.push(format!("TimeoutStopSec={grace}"));
         properties.push("NoNewPrivileges=yes".to_string());
         properties.push("PrivateTmp=yes".to_string());
         if let Some(user) = job.user {
@@ -172,9 +185,30 @@ impl Launcher {
         properties
     }
 
+    /// Where Podman writes which process on the server is the first of
+    /// the container.
+    fn pidfile(job: &Job<'_>, unit: &str) -> PathBuf {
+        job.run_dir.join(format!("{unit}.pid"))
+    }
+
+    fn stop_file(job: &Job<'_>, unit: &str) -> PathBuf {
+        job.run_dir.join(format!("{unit}.stop"))
+    }
+
     /// Write what a unit runs and the environment it runs with.
     async fn describe(job: &Job<'_>, unit: &str) -> Result<(PathBuf, PathBuf)> {
         tokio::fs::create_dir_all(job.run_dir).await?;
+        if job.contained {
+            // What an earlier container of this name left names a process
+            // that is somebody else's by now.
+            let pidfile = Self::pidfile(job, unit);
+            tokio::fs::remove_file(&pidfile).await.ok();
+            tokio::fs::write(
+                Self::stop_file(job, unit),
+                stop_script(&pidfile, unit, job.stop_timeout),
+            )
+            .await?;
+        }
         let script = job.run_dir.join(format!("{unit}.sh"));
         let env_file = job.run_dir.join(format!("{unit}.env"));
         tokio::fs::write(&script, format!("{}\n", job.command)).await?;
@@ -199,7 +233,7 @@ impl Launcher {
             &Uuid::new_v4().simple().to_string()[..8]
         );
         let (script, env_file) = Self::describe(job, &unit).await?;
-        let properties = self.properties(job, &env_file);
+        let properties = self.properties(job, &env_file, &unit);
         Self::relayed(&unit, job.run_dir, &script, properties).await
     }
 
@@ -341,7 +375,7 @@ impl Launcher {
         let (script, env_file) = Self::describe(job, &unit).await?;
         let mut cmd = Command::new("systemd-run");
         cmd.args(["--quiet", "--unit", &unit, "--slice", APPS_SLICE]);
-        for property in self.properties(job, &env_file) {
+        for property in self.properties(job, &env_file, &unit) {
             cmd.arg("-p").arg(property);
         }
         if job.memory_mb.is_some_and(|megabytes| megabytes > 0) {
@@ -432,6 +466,50 @@ pub fn unit_name(app_id: Uuid) -> String {
 pub fn app_of_unit(unit: &str) -> Option<Uuid> {
     let rest = unit.strip_prefix("merkeb-app-")?;
     Uuid::parse_str(rest.get(..32)?).ok()
+}
+
+/// The name Podman's script finds the place for its pidfile under.
+pub const PIDFILE_ENV: &str = "MERKEB_PIDFILE";
+
+/// What stops the container of a unit: its first process is asked to end,
+/// once, and given `grace` to do so. Then it is killed, which ends every
+/// process of the container. Podman is waited for after that, so that
+/// nothing is left for systemd to signal.
+fn stop_script(pidfile: &Path, unit: &str, grace: Duration) -> String {
+    let unit = unit.trim_end_matches(".service");
+    let tries = grace.as_secs().max(1) * 5;
+    format!(
+        "pid=\"$(cat {pidfile} 2>/dev/null || true)\"\n\
+case \"$pid\" in '' | *[!0-9]*) exit 0 ;; esac\n\
+# Only a process of this unit is this container.\n\
+grep -qF {unit} \"/proc/$pid/cgroup\" 2>/dev/null || exit 0\n\
+# A first process that does not handle the request would never see it:\n\
+# the kernel keeps it from the first process of a container. What the\n\
+# request does to any other process that does not handle it is done.\n\
+caught=\"$(sed -n 's/^SigCgt:[[:space:]]*//p' \"/proc/$pid/status\" 2>/dev/null)\"\n\
+case \"$caught\" in\n\
+    *[4567cdefCDEF]???) kill -TERM \"$pid\" 2>/dev/null || exit 0 ;;\n\
+    ?*) kill -KILL \"$pid\" 2>/dev/null || exit 0 ;;\n\
+    *) kill -TERM \"$pid\" 2>/dev/null || exit 0 ;;\n\
+esac\n\
+n=0\n\
+while kill -0 \"$pid\" 2>/dev/null; do\n\
+    n=$((n + 1))\n\
+    if [ \"$n\" -gt {tries} ]; then\n\
+        kill -KILL \"$pid\" 2>/dev/null\n\
+        break\n\
+    fi\n\
+    sleep 0.2\n\
+done\n\
+n=0\n\
+while [ -n \"${{MAINPID:-}}\" ] && kill -0 \"$MAINPID\" 2>/dev/null && [ \"$n\" -lt 40 ]; do\n\
+    n=$((n + 1))\n\
+    sleep 0.2\n\
+done\n\
+exit 0\n",
+        pidfile = quoted(pidfile),
+        unit = quoted(Path::new(unit)),
+    )
 }
 
 /// The environment in the form systemd reads from a file: one `NAME="value"`
@@ -688,6 +766,26 @@ impl Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_is_stopped_by_its_first_process_and_only_in_its_unit() {
+        let script = stop_script(
+            Path::new("/run/x/merkeb-app-1.pid"),
+            "merkeb-app-1.service",
+            Duration::from_secs(10),
+        );
+        assert!(
+            script.starts_with("pid=\"$(cat '/run/x/merkeb-app-1.pid' 2>/dev/null || true)\"\n")
+        );
+        assert!(script.contains("grep -qF 'merkeb-app-1' \"/proc/$pid/cgroup\""));
+        assert!(script.contains("kill -TERM \"$pid\""));
+        // SIGTERM is the fifteenth: the 4 in the fourth digit from the end.
+        assert!(script.contains("*[4567cdefCDEF]???) kill -TERM"));
+        assert!(script.contains("?*) kill -KILL \"$pid\""));
+        // Ten seconds, looked at five times a second.
+        assert!(script.contains("if [ \"$n\" -gt 50 ]; then\nkill -KILL \"$pid\""));
+        assert!(script.contains("${MAINPID:-}"));
+    }
 
     #[test]
     fn unit_names_carry_the_app() {

@@ -354,6 +354,8 @@ impl Engine {
         // In the unit it is started from, so that what the unit is limited
         // to and what is measured of it are the container's.
         script.push_str(" --cgroups=split --network host --pull=never --log-driver none");
+        // Which process on the server it is, for the unit's stop.
+        script.push_str(&format!(" --pidfile \"${}\"", crate::launch::PIDFILE_ENV));
         script.push_str(&format!(
             " --uidmap 0:{first}:{IDS} --gidmap 0:{first}:{IDS}",
             first = run.first_id
@@ -587,7 +589,7 @@ mod tests {
             "exec env HOME=/root CONTAINERS_REGISTRIES_CONF=/etc/merkeb/registries.conf podman '--root' '/var/lib/merkeb/containers/storage' '--runroot' '/run/merkeb/containers' '--tmpdir' '/run/merkeb/containers/libpod' '--storage-driver' 'overlay' '--events-backend' 'none' run --rm --replace --name 'merkeb-app-x' "
         ), "{script}");
         for part in [
-            " --cgroups=split --network host --pull=never ",
+            " --cgroups=split --network host --pull=never --log-driver none --pidfile \"$MERKEB_PIDFILE\" ",
             " --uidmap 0:1879113728:65536 --gidmap 0:1879113728:65536 ",
             " --memory 256m --memory-swap 256m ",
             " --init --init-path '/usr/libexec/podman/catatonit' ",

@@ -1101,20 +1101,30 @@ if [ "$took" -ge 25 ]; then
     remote "cat /etc/merkeb/containers; podman --version; ls -l /usr/bin/catatonit /usr/libexec/podman /usr/lib/podman 2>&1; ps -eo pid,ppid,user,label,args | grep -E 'serve.py|catatonit|podman-init|/dev/init|conmon' | grep -v grep | cut -c1-260; grep -E '^Sig(Ign|Cgt|Blk)' /proc/\$(pgrep -f '^python3 serve.py\$' | head -n 1)/status; cat /var/lib/merkeb/agent/apps/$box_app/run/*.stop 2>&1 | head -n 40; dmesg 2>/dev/null | grep -i apparmor | tail -n 12" || true
 fi
 
-# Without a port of its own it keeps the one it has, and from then on a
-# release is started beside the one before, which answers until the new
-# one does.
+# With an address, and without a port of its own, a release is started
+# beside the one before, which answers until the new one does. Then the
+# address leads to the new one.
+inside "$BOX" m domain add st-box.localhost || die "could not give the container app an address"
+through_proxy() {
+    remote "curl -sk --max-time 10 --resolve st-box.localhost:443:127.0.0.1 https://st-box.localhost/" | tr ' ' '\n' | sed -n 's/^version=//p' || true
+}
+for _ in $(seq 1 30); do
+    [ "$(through_proxy)" != "2" ] || break
+    sleep 1
+done
+[ "$(through_proxy)" = "2" ] || die "the container app does not answer at its address: '$(through_proxy)'"
 sed -i.bak '/^port = /d; s/^memory = 64$/memory = 96/' "$BOX/merkeb.toml" && rm -f "$BOX/merkeb.toml.bak"
-inside "$BOX" m deploy || die "the release without a port of its own did not deploy"
-BOX_PORT="$(box_port)"
-[ "$BOX_PORT" = "18092" ] || die "the container did not keep its port: '$BOX_PORT'"
-box_is version=2 released=yes
 sed -i.bak 's/version=2/version=3/' "$BOX/serve.py" && rm -f "$BOX/serve.py.bak"
 inside "$BOX" m deploy || die "the release beside the one before did not deploy"
 BOX_PORT="$(box_port)"
 [ -n "$BOX_PORT" ] && [ "$BOX_PORT" != "18092" ] || die "the release was not started beside the one before: port '$BOX_PORT'"
 box_is version=3 released=yes key=3 seed=from-the-image
 [ "$(status_of 18092 /)" != "200" ] || die "the release before still answers on its port"
+for _ in $(seq 1 30); do
+    [ "$(through_proxy)" != "3" ] || break
+    sleep 1
+done
+[ "$(through_proxy)" = "3" ] || die "the address of the container app leads to: '$(through_proxy)'"
 
 # Back to the release before: its image is still here.
 inside "$BOX" m rollback || die "the container app did not go back a release"

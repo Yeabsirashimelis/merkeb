@@ -719,6 +719,37 @@ pub fn inner_host(app_id: Uuid) -> String {
 }
 pub const INNER_DOMAIN: &str = "merkeb.internal";
 
+/// The name a server takes connections to its databases under, from the
+/// other servers of the apps that use them.
+pub const DOOR_HOST: &str = "door.merkeb.internal";
+
+/// What a connection through a server's door asks to be turned into.
+pub const DOOR_PROTOCOL: &str = "merkeb-database";
+
+/// A database on this server that other servers reach.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Door {
+    pub database: Uuid,
+    /// Where the database listens, on 127.0.0.1.
+    pub port: i64,
+    /// What a server that asks for it has to know.
+    pub token: String,
+}
+
+/// A database on another server that apps here reach on a port of
+/// 127.0.0.1.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Tunnel {
+    pub database: Uuid,
+    /// The port on this server.
+    pub listen: i64,
+    /// The server the database is on. Without one it is the machine of
+    /// the control server.
+    #[serde(default)]
+    pub to: Option<String>,
+    pub token: String,
+}
+
 /// What a server proves itself to the others with, and checks them by.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Mesh {
@@ -810,6 +841,12 @@ pub struct SpecResponse {
     /// Given when an app here runs on other servers too.
     #[serde(default)]
     pub mesh: Option<Mesh>,
+    /// Databases here that the other servers of an app reach.
+    #[serde(default)]
+    pub doors: Vec<Door>,
+    /// Databases on other servers that apps here reach.
+    #[serde(default)]
+    pub tunnels: Vec<Tunnel>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]

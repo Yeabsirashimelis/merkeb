@@ -59,6 +59,27 @@ fn new_server(server: &str, authority_key: &str) -> Result<(String, String), Str
     Ok((cert.pem(), key.serialize_pem()))
 }
 
+/// What a server has to know to be let through to `database` on another:
+/// told to the two servers and to nobody else. It follows from the
+/// authority's key, so it is the same every time it is asked for.
+pub async fn pass(state: &AppState, database: Uuid) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let sealed = settings::get(&state.db, CA_KEY)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the servers have nothing to know each other by yet")?;
+    let key = state.vault.unseal(&sealed)?;
+    let mut hash = Sha256::new();
+    hash.update(b"merkeb database door\n");
+    hash.update(key.as_bytes());
+    hash.update(database.as_bytes());
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// What `agent_id` proves itself with, made now if it has none yet.
 pub async fn identity(state: &AppState, agent_id: Uuid) -> Result<Mesh, String> {
     // One at a time: two servers asking at once must get the one authority.

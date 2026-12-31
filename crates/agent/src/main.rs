@@ -13,6 +13,7 @@ mod release;
 mod runtime;
 mod sandbox;
 mod supervisor;
+mod tunnel;
 
 use crate::client::ServerClient;
 use crate::config::AgentConfig;
@@ -207,6 +208,21 @@ async fn run(config: AgentConfig) -> Result<()> {
         .caddy_dir
         .clone()
         .map(|dir| proxy::Proxy::new(dir, config.caddy_reload.clone()));
+    // The ways between servers to the databases of apps on several.
+    let mut passages = match &config.caddy_dir {
+        Some(dir) => Some(
+            tunnel::Passages::start(
+                &config.server,
+                proxy::MeshFiles::within(dir),
+                config.data_dir.join("passages.json"),
+            )
+            .await,
+        ),
+        None => None,
+    };
+    if let (Some(proxy), Some(passages)) = (&proxy, &passages) {
+        proxy.open(passages.door_port());
+    }
     let routes = Arc::new(Routes::new(proxy.is_some()));
     let ctx = Arc::new(Context {
         releases: Releases::new(
@@ -292,6 +308,10 @@ async fn run(config: AgentConfig) -> Result<()> {
                     && let Err(e) = proxy.trust(spec.mesh.as_ref())
                 {
                     eprintln!("Could not store what the servers know each other by: {e}");
+                }
+                if let (Some(proxy), Some(passages)) = (&proxy, &mut passages) {
+                    passages.apply(spec.doors, spec.tunnels).await;
+                    proxy.open(passages.door_port());
                 }
                 databases.apply(spec.databases);
                 ctx.jobs.note(spec.job_requests);

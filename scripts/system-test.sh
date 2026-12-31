@@ -1534,7 +1534,7 @@ if [ -n "${SECOND:-}" ]; then
         || die "the second server could not be added"
     m server list || die "could not list the servers"
     expect "st-second"
-    [ "$(remote 'hostname')" != "$(remote2 'hostname')" ] \
+    [ "$(remote 'uname -n')" != "$(remote2 'uname -n')" ] \
         || die "the second server is the first one: the test needs two machines"
 
     SPREAD="$WORK/spread"
@@ -1663,17 +1663,165 @@ EOF
 
     # What it prints says which server printed it.
     inside "$SPREAD" m logs -n 300 || die "could not read the logs of the app"
-    expect "[st-second] spread is up on $(remote2 'hostname')"
-    expect "[main] spread is up on $(remote 'hostname')"
+    expect "[st-second] spread is up on $(remote2 'uname -n')"
+    expect "[main] spread is up on $(remote 'uname -n')"
 
-    # A database of merkeb's answers on its own server only: an app on
-    # two servers is not given one, and one that has one stays on one.
-    if inside "$SPREAD" m db create; then die "an app on two servers was given a database"; fi
-    expect "also runs on the server 'st-second'"
-    sed -i.bak '/^name = /a also_on = ["st-second"]' "$PROJECT/api/merkeb.toml"
-    if inside "$PROJECT/api" m deploy; then die "an app with a database was put on two servers"; fi
-    expect "uses the database 'stshop_api'"
-    mv "$PROJECT/api/merkeb.toml.bak" "$PROJECT/api/merkeb.toml"
+    # An app on two servers uses its databases from both: they stay on
+    # the first server, and the second reaches them through ports of its
+    # own, over the port the two already ask each other on.
+    cat > "$SPREAD/server.py" <<'PY'
+import http.server, os, socket, struct, threading, urllib.parse
+
+lock = threading.Lock()
+redis = None
+connects = 0
+
+def talk(conn, *words):
+    conn.sendall(("*%d\r\n" % len(words) + "".join("$%d\r\n%s\r\n" % (len(w), w) for w in words)).encode())
+    line = b""
+    while not line.endswith(b"\r\n"):
+        part = conn.recv(1)
+        if not part:
+            raise OSError("closed")
+        line += part
+    return line.decode().strip()
+
+def count():
+    """Count one up in Redis, over one connection kept for as long as it lasts."""
+    global redis, connects
+    with lock:
+        for attempt in (1, 2):
+            try:
+                if redis is None:
+                    redis = socket.create_connection(
+                        (os.environ["REDIS_HOST"], int(os.environ["REDIS_PORT"])), timeout=10)
+                    connects += 1
+                    talk(redis, "AUTH", os.environ["REDIS_PASSWORD"])
+                return talk(redis, "INCR", "hits").lstrip(":")
+            except OSError:
+                redis = None
+                if attempt == 2:
+                    raise
+
+def postgres():
+    """What PostgreSQL says when asked whether it speaks TLS: S or N."""
+    url = urllib.parse.urlparse(os.environ["DATABASE_URL"])
+    conn = socket.create_connection((url.hostname, url.port), timeout=10)
+    conn.sendall(struct.pack("!II", 8, 80877103))
+    answer = conn.recv(1).decode()
+    conn.close()
+    return "%s@%d" % (answer, url.port)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/count":
+            try:
+                body = "count=%s machine=%s connects=%d redis=%s postgres=%s" % (
+                    count(), socket.gethostname(), connects, os.environ["REDIS_PORT"], postgres())
+            except Exception as e:
+                body = "failed machine=%s %r" % (socket.gethostname(), e)
+        else:
+            body = "version=3 machine=%s asked=%s for=%s" % (
+                socket.gethostname(), self.headers.get("Host", ""),
+                self.headers.get("X-Forwarded-For", "").replace(" ", ""))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+print("spread is up on " + socket.gethostname(), flush=True)
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+PY
+    printf 'database = ["postgres", "redis"]\n' >> "$SPREAD/merkeb.toml"
+    inside "$SPREAD" m deploy || die "an app on two servers could not be given databases"
+    expect "Running on 'st-second'"
+    got="$(shared_out 2)" || die "with databases the two servers do not both answer: $got"
+    [ "$(versions "$got")" = "3 " ] || die "a server still answers with the release before the databases: $got"
+
+    first_name="$(remote 'uname -n')"
+    second_name="$(remote2 'uname -n')"
+    counted_twelve() {
+        remote 'for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -sk --max-time 30 --resolve st-spread.localhost:443:127.0.0.1 https://st-spread.localhost/count || true; echo; done' || true
+    }
+    # Twelve counts in a row, from both machines, none lost and none twice.
+    counted() {
+        local got="" numbers=""
+        for _ in $(seq 1 30); do
+            got="$(counted_twelve)"
+            numbers="$(printf '%s\n' "$got" | sed -n 's/^count=\([0-9][0-9]*\) .*/\1/p' | sort -n | uniq)"
+            if [ "$(printf '%s\n' "$numbers" | grep -c .)" = 12 ] \
+                && [ "$(( $(printf '%s\n' "$numbers" | tail -n 1) - $(printf '%s\n' "$numbers" | head -n 1) ))" = 11 ] \
+                && [ "$(machines "$got")" = 2 ]; then
+                printf '%s\n' "$got"
+                return 0
+            fi
+            sleep 2
+        done
+        printf '%s\n' "$got"
+        return 1
+    }
+    # One word of the newest answer of a machine.
+    said_by() { printf '%s\n' "$1" | grep " machine=$2 " | tail -n 1 | tr ' ' '\n' | sed -n "s/^$3=//p"; }
+    got="$(counted)" || die "the two servers do not count in one database: $got"
+    # On its own server the database is where it always was; on the other
+    # it is behind a port kept for that.
+    redis_here="$(said_by "$got" "$first_name" redis)"
+    redis_there="$(said_by "$got" "$second_name" redis)"
+    [ "$redis_here" = "$(set_of st_spread_redis port)" ] || die "the first server reaches Redis on port $redis_here"
+    case "$redis_there" in
+        20[0-9][0-9][0-9]) ;;
+        *) die "the second server reaches Redis on port '$redis_there'" ;;
+    esac
+    [ "$redis_there" != "$redis_here" ] || die "the second server was given the first one's port"
+    for name in "$first_name" "$second_name"; do
+        case "$(said_by "$got" "$name" postgres)" in
+            S@*|N@*) ;;
+            *) die "PostgreSQL does not answer the app on $name: $got" ;;
+        esac
+    done
+    case "$(said_by "$got" "$second_name" postgres)" in
+        ?@20[0-9][0-9][0-9]) ;;
+        *) die "the second server does not reach PostgreSQL through a port of its own: $got" ;;
+    esac
+    [ "$(said_by "$got" "$second_name" connects)" = 1 ] || die "the second server needed more than one connection to count: $got"
+
+    # The door answers servers only: nobody who shows no certificate, and
+    # nobody who does not know what the two were told.
+    remote "grep -q 'https://door.merkeb.internal {' /etc/merkeb/caddy/apps.caddy" \
+        || die "the first server has no door for the second to reach the database through"
+    code="$(remote "curl -sk -o /dev/null --max-time 10 -w '%{http_code}' --resolve door.merkeb.internal:443:127.0.0.1 https://door.merkeb.internal/ || true")"
+    [ "$code" = 000 ] || die "the door to the databases answers one who proves nothing: $code"
+    # The second server has no database of the app, and no door.
+    remote2 "! grep -q 'door.merkeb.internal' /etc/merkeb/caddy/apps.caddy" \
+        || die "the second server opened a door though no database is there"
+    redis_id="$(basename "$(dirname "$(conf_of st_spread_redis)")")"
+    [ -n "$redis_id" ] || die "the Redis database of the app is not on the first server"
+    code="$(remote2 "curl -s -o /dev/null --max-time 10 -w '%{http_code}' --cacert /etc/merkeb/caddy/mesh/ca.pem --cert /etc/merkeb/caddy/mesh/cert.pem --key /etc/merkeb/caddy/mesh/key.pem --http1.1 --connect-to door.merkeb.internal:443:$ADDRESS:443 -H 'Connection: Upgrade' -H 'Upgrade: merkeb-database' -H 'Authorization: Bearer guessed' https://door.merkeb.internal/$redis_id || true")"
+    [ "$code" = 403 ] || die "a server that does not know the word for a database was answered $code"
+
+    # The proxy of the first server takes a new configuration, as at
+    # every deploy there. Not one count is lost; and a proxy that can
+    # leaves the connection to the database open.
+    inside "$SPREAD" m domain add st-spread-two.localhost || die "could not give the app a second address"
+    sleep 5
+    got="$(counted)" || die "after the proxy changed the two servers do not count in one database: $got"
+    again="$(said_by "$got" "$second_name" connects)"
+    caddy="$(remote 'caddy version' | sed 's/^v//' | cut -d' ' -f1)"
+    minor="$(printf '%s' "$caddy" | cut -d. -f2)"
+    if [ "$(printf '%s' "$caddy" | cut -d. -f1)" -gt 2 ] || [ "${minor:-0}" -ge 7 ]; then
+        [ "$again" = 1 ] || die "Caddy $caddy closed the connection to the database when its configuration changed: $got"
+        remote "grep -q 'stream_close_delay' /etc/merkeb/caddy/apps.caddy" || die "Caddy $caddy was not told to leave connections open"
+    else
+        [ "$again" -le 2 ] || die "the connection to the database was made $again times: $got"
+        echo "    Caddy $caddy ends open connections when its configuration changes: the app connected again"
+    fi
+
+    # The agent of the second server starts again, with nothing changed:
+    # the way to the databases is there at once.
+    remote2 'systemctl restart merkeb-agent' || die "could not restart the agent of the second server"
+    got="$(counted)" || die "after its agent started again the second server does not reach the database: $got"
 
     # Back on one server: the other lets go of it.
     sed -i.bak '/^also_on = /d' "$SPREAD/merkeb.toml" && rm -f "$SPREAD/merkeb.toml.bak"
@@ -1682,16 +1830,20 @@ EOF
     gone=no
     for _ in $(seq 1 30); do
         if ! remote2 "grep -q '$inner {' /etc/merkeb/caddy/apps.caddy" \
-            && ! remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ."; then
+            && ! remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ." \
+            && ! remote2 "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", $redis_there), 3)' 2>/dev/null" \
+            && ! remote "grep -q 'door.merkeb.internal' /etc/merkeb/caddy/apps.caddy"; then
             gone=yes
             break
         fi
         sleep 2
     done
-    [ "$gone" = yes ] || die "the second server still runs or answers for an app it was taken off"
+    [ "$gone" = yes ] || die "the second server still runs or answers for an app it was taken off, or still reaches its database"
     got="$(shared_out 1)" || die "the app does not answer from its one server: $got"
 
     inside "$SPREAD" m delete --yes || die "could not delete the app that was on two servers"
+    m db delete st_spread --yes || die "could not delete the database of the app that was on two servers"
+    m db delete st_spread_redis --yes || die "could not delete the Redis database of the app that was on two servers"
     m server remove st-second || die "could not remove the second server"
     m server uninstall "$SECOND" "${second_connection[@]}" --yes || die "the second server could not be uninstalled"
     remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ]' \

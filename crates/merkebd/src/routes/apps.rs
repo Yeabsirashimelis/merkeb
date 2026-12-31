@@ -246,17 +246,6 @@ pub async fn set_servers(
                 app.name
             )));
         }
-        // A database of merkeb's answers on its own server and nowhere
-        // else: the app on another server would not reach it.
-        if let Some(database) = crate::repo::databases::names_for_app(&state.db, app_id)
-            .await?
-            .first()
-        {
-            return Err(ApiError::bad_request(format!(
-                "'{}' uses the database '{database}', which is on the server '{first}' and answers only there. An app with a database made by merkeb runs on one server; one whose database is elsewhere (its address in a secret) can run on several.",
-                app.name
-            )));
-        }
         let agent = apps::agent_of(&state.db, app_id, user.id).await?;
         if let Some(agent) = agent
             && let Some(why) = crate::repo::agents::cannot_share(&state.db, agent).await?

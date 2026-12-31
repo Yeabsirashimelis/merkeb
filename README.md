@@ -705,10 +705,19 @@ out stops it there.
 - What an app keeps in `persist` is kept on each server by itself, and
   not copied between them: keep what must be shared in a database or in
   object storage.
-- A database made by merkeb answers on its own server only, so an app
-  that uses one runs on one server, and merkeb says so. An app whose
-  database is elsewhere, with its address in a secret, can run on
-  several. Previews run on the first server.
+- A [database](#databases) of the app stays on the first server, with
+  its backups, and the app uses it from every server. On the others the
+  app finds it on a port of `127.0.0.1` that leads to the first server,
+  again over port 443 and with the servers' certificates, and only for
+  the servers the app runs on. `DATABASE_URL` and the other variables
+  say the right port on each server, so the app needs no change. What
+  is said there travels to the first server and back, so a query from
+  another server takes that much longer.
+- When the first server's proxy takes a new configuration, at a deploy
+  of any app there, Caddy 2.7 and newer leave the open connections to
+  the database alone. An older Caddy ends them, and the app connects
+  again, as it does after any restart of a database.
+- Previews run on the first server.
 
 ### Projects with several services
 

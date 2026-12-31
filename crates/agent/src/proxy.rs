@@ -28,6 +28,12 @@ pub struct Proxy {
     refused: Mutex<Option<(String, Instant)>>,
     /// What this server proves itself to the others with, as last stored.
     trusted: Mutex<Option<Mesh>>,
+    /// Where the agent takes connections for databases here, while
+    /// other servers reach any.
+    door: Mutex<Option<u16>>,
+    /// Whether this Caddy can keep such connections over a change of
+    /// its configuration.
+    lasting: bool,
 }
 
 /// The files a server proves itself to the others with, where Caddy
@@ -40,7 +46,7 @@ pub struct MeshFiles {
 }
 
 impl MeshFiles {
-    fn within(dir: &std::path::Path) -> Self {
+    pub fn within(dir: &std::path::Path) -> Self {
         let dir = dir.join("mesh");
         Self {
             ca: dir.join("ca.pem"),
@@ -205,6 +211,62 @@ fn inner_site(spec: &AppSpec, port: i64, mesh: &MeshFiles) -> String {
     )
 }
 
+/// Where the other servers of an app reach the databases on this one:
+/// who shows a certificate of the authority is handed to the agent, which
+/// joins the connection to the database it asks for.
+fn door_site(mesh: &MeshFiles, door: u16, lasting: bool) -> String {
+    // A connection to a database is held open for hours. Caddy ends such
+    // ones when its configuration changes, which is at every deploy on
+    // this server, unless it is told to let them be.
+    let keep = match lasting {
+        true => " {\n\t\tstream_close_delay 8760h\n\t}",
+        false => "",
+    };
+    format!(
+        "# databases here, as the other servers of their apps reach them\n\
+         https://{host} {{\n\
+         \ttls {cert} {key} {{\n\
+         \t\tclient_auth {{\n\
+         \t\t\tmode require_and_verify\n\
+         \t\t\ttrusted_ca_cert_file {ca}\n\
+         \t\t}}\n\
+         \t}}\n\
+         \treverse_proxy 127.0.0.1:{door}{keep}\n\
+         }}\n",
+        host = shared::DOOR_HOST,
+        cert = mesh.cert.display(),
+        key = mesh.key.display(),
+        ca = mesh.ca.display(),
+    )
+}
+
+/// What `caddy version` says on this machine, if Caddy is here.
+fn installed_caddy() -> Option<String> {
+    let output = std::process::Command::new("caddy")
+        .arg("version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Whether a Caddy that calls itself `version` knows how to leave open
+/// connections alone when its configuration changes: from 2.7 on.
+fn keeps_connections(version: Option<&str>) -> bool {
+    let Some(version) = version else { return false };
+    let mut numbers = version
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|number| number.parse::<u32>().ok());
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (2, 7),
+        _ => false,
+    }
+}
+
 /// The site block of one app: its domains go to the app, except the paths
 /// other apps are mounted under, which go to those.
 fn site(spec: &AppSpec, way: &Way, ways: &HashMap<&str, Way>) -> String {
@@ -242,7 +304,15 @@ impl Proxy {
             applied: Mutex::new(None),
             refused: Mutex::new(None),
             trusted: Mutex::new(None),
+            door: Mutex::new(None),
+            lasting: keeps_connections(installed_caddy().as_deref()),
         }
+    }
+
+    /// Say where the agent takes connections for databases here, or that
+    /// no other server reaches any.
+    pub fn open(&self, door: Option<u16>) {
+        *self.door.lock().unwrap() = door;
     }
 
     /// Keep what this server proves itself to the others with where
@@ -283,7 +353,11 @@ impl Proxy {
     /// is then put back to the last one Caddy accepted, so a later restart
     /// of Caddy still finds a configuration that works.
     pub async fn apply(&self, specs: &[AppSpec], routes: &HashMap<Uuid, i64>) -> Option<String> {
-        let config = render(specs, routes, self.mesh().as_ref());
+        let mesh = self.mesh();
+        let mut config = render(specs, routes, mesh.as_ref());
+        if let (Some(mesh), Some(door)) = (&mesh, *self.door.lock().unwrap()) {
+            config.push_str(&door_site(mesh, door, self.lasting));
+        }
         if self.applied.lock().unwrap().as_deref() == Some(config.as_str()) {
             return None;
         }
@@ -648,6 +722,38 @@ mod tests {
         );
         assert!(config.contains(&format!("https://{inner} {{")), "{config}");
         assert_eq!(config.matches('{').count(), config.matches('}').count());
+    }
+
+    #[test]
+    fn databases_here_are_reached_through_the_agent_by_servers_alone() {
+        let old = door_site(&mesh(), 40123, false);
+        assert_eq!(
+            old,
+            "# databases here, as the other servers of their apps reach them\n\
+             https://door.merkeb.internal {\n\
+             \ttls /m/cert.pem /m/key.pem {\n\
+             \t\tclient_auth {\n\
+             \t\t\tmode require_and_verify\n\
+             \t\t\ttrusted_ca_cert_file /m/ca.pem\n\
+             \t\t}\n\
+             \t}\n\
+             \treverse_proxy 127.0.0.1:40123\n\
+             }\n"
+        );
+        // A Caddy that can is told to leave open connections alone.
+        let new = door_site(&mesh(), 40123, true);
+        assert!(
+            new.contains("\treverse_proxy 127.0.0.1:40123 {\n\t\tstream_close_delay 8760h\n\t}\n"),
+            "{new}"
+        );
+        assert!(keeps_connections(Some("v2.7.0 h1:abc=")));
+        assert!(keeps_connections(Some("v2.11.9 h1:abc=")));
+        assert!(keeps_connections(Some("2.10.0")));
+        assert!(keeps_connections(Some("v3.0.0")));
+        assert!(!keeps_connections(Some("2.6.2")));
+        assert!(!keeps_connections(Some("v2.6.4 h1:abc=")));
+        assert!(!keeps_connections(Some("unknown")));
+        assert!(!keeps_connections(None));
     }
 
     #[cfg(unix)]

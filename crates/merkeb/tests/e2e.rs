@@ -112,6 +112,73 @@ fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<
     }
 }
 
+/// Where alerts are sent in this test: keeps the body of every POST.
+struct Receiver {
+    port: u16,
+    got: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Receiver {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = got.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let body = loop {
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break body.to_string();
+                        }
+                    }
+                    match stream.read(&mut buffer) {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                        _ => break String::new(),
+                    }
+                };
+                kept.lock().unwrap().push(body);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        Receiver { port, got }
+    }
+
+    fn count(&self, part: &str) -> usize {
+        self.got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body.contains(part))
+            .count()
+    }
+
+    /// The first body that holds `part`, waited for.
+    fn wait_for(&self, what: &str, part: &str) -> String {
+        wait_for(what, Duration::from_secs(120), || {
+            self.got
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|body| body.contains(part))
+                .cloned()
+        })
+    }
+}
+
 struct Platform {
     root: PathBuf,
     api_port: u16,
@@ -624,6 +691,103 @@ fn deploy_lifecycle_through_the_cli() {
     stop(&mut dashboard);
     assert!(http_request(dashboard_port, "GET / HTTP/1.0\r\n\r\n").is_none());
 
+    // ── Alerts ──────────────────────────────────────────────────────────────
+    let out = platform.ok(&root, &["alerts"]);
+    assert!(out.contains("You are not told"), "{out}");
+    let receiver = Receiver::start();
+    let hook = format!("http://127.0.0.1:{}/hook", receiver.port);
+    // Nothing listens there: the test message does not arrive, and the
+    // alert is not added.
+    let dead = format!("http://127.0.0.1:{}/hook", free_port());
+    let out = platform.merkeb(&root, &["alerts", "add", &dead]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("so the alert was not added"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = platform.ok(&root, &["alerts", "add", &hook, "--name", "hook"]);
+    assert!(out.contains("Alert 'hook' added"), "{out}");
+    assert!(!out.contains("/hook"), "the address is shown: {out}");
+    let test = receiver.wait_for("the test message", "\"event\":\"test\"");
+    assert!(test.contains("this is where admin is told"), "{test}");
+    let out = platform.merkeb(&root, &["alerts", "add", &hook, "--name", "hook"]);
+    assert!(!out.status.success(), "two alerts of one name");
+    let out = platform.ok(&root, &["alerts"]);
+    assert!(
+        out.contains("hook") && out.contains("json") && out.contains("127.0.0.1"),
+        "{out}"
+    );
+    assert!(!out.contains("/hook"), "the address is listed: {out}");
+    platform.ok(&root, &["alerts", "test"]);
+    assert_eq!(receiver.count("\"event\":\"test\""), 2);
+    let out = platform.merkeb(&root, &["alerts", "test", "nothing"]);
+    assert!(!out.status.success());
+
+    // Somebody who is not an administrator cannot have the server post to
+    // itself or its network, nor hear of other people's apps.
+    for (args, why) in [
+        (&["alerts", "add", hook.as_str()][..], "https://"),
+        (
+            &["alerts", "add", "https://localhost:1/hook"],
+            "only an administrator's alerts may go",
+        ),
+        (
+            &["alerts", "add", "https://localhost:1/hook", "--all"],
+            "Only an administrator",
+        ),
+    ] {
+        let out = platform.merkeb_as("bob", &root, args);
+        assert!(!out.status.success(), "bob ran {args:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(why), "{args:?}: {said}");
+    }
+    let out = platform.merkeb_as("bob", &root, &["alerts"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("You are not told"));
+    let out = platform.merkeb_as("bob", &root, &["alerts", "remove", "hook"]);
+    assert!(!out.status.success(), "bob removed the alert of another");
+
+    // The app stops by itself and is started again: that is told.
+    http_get(app_port, "/crash");
+    let restarted = receiver.wait_for("word of the restart", "\"event\":\"app_restarted\"");
+    assert!(
+        restarted.contains("\"app\":\"web\"") && restarted.contains("\"server\":\"box\""),
+        "{restarted}"
+    );
+    wait_for("the app to be back", Duration::from_secs(30), || {
+        http_get(app_port, "/")
+    });
+
+    // A release that does not start: the one before keeps answering, and
+    // that is told. With one that starts again, that too.
+    fs::write(app_dir.join("server.js"), "process.exit(3);\n").unwrap();
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(
+        !out.status.success(),
+        "a release that exits at once deployed"
+    );
+    let failed = receiver.wait_for("word of the failed release", "\"event\":\"release_failed\"");
+    assert!(failed.contains("keeps answering"), "{failed}");
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("goodbye from the app")
+    );
+    fs::write(app_dir.join("server.js"), SERVER_JS).unwrap();
+    platform.ok(&app_dir, &["deploy"]);
+    let recovered = receiver.wait_for("word of the recovery", "\"event\":\"app_recovered\"");
+    assert!(
+        recovered.contains("web is running again on box."),
+        "{recovered}"
+    );
+    assert_eq!(receiver.count("\"event\":\"release_failed\""), 1);
+    assert_eq!(receiver.count("\"event\":\"app_down\""), 0);
+    let out = platform.ok(&root, &["alerts"]);
+    assert!(!out.contains("did not arrive"), "{out}");
+
+    platform.ok(&root, &["alerts", "remove", "hook"]);
+    let out = platform.ok(&root, &["alerts"]);
+    assert!(out.contains("You are not told"), "{out}");
+
     // ── Delete ──────────────────────────────────────────────────────────────
     platform.ok(&app_dir, &["delete", "--yes"]);
     wait_for("the deleted app to stop", Duration::from_secs(30), || {
@@ -639,6 +803,8 @@ fn deploy_lifecycle_through_the_cli() {
         "deployed the app 'web'",
         "rolled the app 'web' back",
         "deleted the app 'web'",
+        "added the alert 'hook'",
+        "removed the alert 'hook'",
         // What was refused is kept too, with who tried.
         "added the server  [refused: not allowed]",
         "added the domain 'not a domain' to the app 'web'  [refused (400)]",

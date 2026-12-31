@@ -48,12 +48,18 @@ pub async fn spec(
     for app in &mut apps {
         // Where the app's database is, under every name apps look for it,
         // unless merkeb.toml or a secret says otherwise.
-        if let Some(stored) = databases::ready_for_app(&state.db, app.app_id).await? {
+        // With databases of several engines, the first is the one the
+        // names that belong to no engine speak of.
+        let mut addressed = false;
+        for stored in databases::ready_for_app(&state.db, app.app_id).await? {
             match crate::routes::databases::variables(&state, &stored) {
                 Ok(variables) => {
                     for (name, value) in variables {
                         if name == shared::database::URL_ENV {
-                            app.config.env.insert(name.to_string(), value);
+                            if !addressed {
+                                app.config.env.insert(name.to_string(), value);
+                                addressed = true;
+                            }
                         } else {
                             app.config.env.entry(name.to_string()).or_insert(value);
                         }

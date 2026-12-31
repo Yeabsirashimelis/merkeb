@@ -1436,18 +1436,49 @@ fn is_local_database(url: &str) -> bool {
     !host.contains('.') || host.starts_with("127.")
 }
 
-/// The database the project in `dir` needs merkeb to create: `postgres`
-/// when it uses PostgreSQL and is not already set up with one hosted
-/// elsewhere.
-pub fn database(dir: &Path) -> Option<&'static str> {
-    let address = [".env", ".env.example", ".env.sample"]
+/// The databases the project in `dir` needs merkeb to create: the kinds
+/// it uses, unless it is already set up with one hosted elsewhere.
+pub fn databases(dir: &Path) -> Vec<&'static str> {
+    use shared::database::{MYSQL, POSTGRES};
+    let variables: BTreeMap<String, String> = [".env", ".env.example", ".env.sample"]
         .iter()
         .filter_map(|file| crate::dotenv::read(&dir.join(file)))
-        .find_map(|content| crate::dotenv::parse(&content).remove(shared::database::URL_ENV))
-        .filter(|address| !address.is_empty());
-    if let Some(address) = &address {
-        let postgres = address.starts_with("postgres");
-        return (postgres && is_local_database(address)).then_some(shared::database::POSTGRES);
+        .map(|content| crate::dotenv::parse(&content))
+        .fold(BTreeMap::new(), |mut all, file| {
+            // The first file that sets a name is the one that counts.
+            for (name, value) in file {
+                all.entry(name).or_insert(value);
+            }
+            all
+        });
+    // The address used in development says more than the packages do.
+    if let Some(address) = variables
+        .get(shared::database::URL_ENV)
+        .filter(|address| !address.is_empty())
+    {
+        let engine = if address.starts_with("postgres") {
+            Some(POSTGRES)
+        } else if address.starts_with("mysql") || address.starts_with("mariadb") {
+            Some(MYSQL)
+        } else {
+            None
+        };
+        return engine
+            .filter(|_| is_local_database(address))
+            .into_iter()
+            .collect();
+    }
+    // Frameworks that name the kind and the host apart, Laravel first.
+    if let Some(kind) = variables.get("DB_CONNECTION") {
+        let engine = match kind.trim().to_ascii_lowercase().as_str() {
+            "pgsql" | "postgres" | "postgresql" => Some(POSTGRES),
+            "mysql" | "mariadb" => Some(MYSQL),
+            _ => None,
+        };
+        let local = variables
+            .get("DB_HOST")
+            .is_none_or(|host| host.is_empty() || is_local_database(&format!("x://{host}/")));
+        return engine.filter(|_| local).into_iter().collect();
     }
 
     let mut schemas: Vec<String> = ["prisma/schema.prisma", "schema.prisma"]
@@ -1461,29 +1492,57 @@ pub fn database(dir: &Path) -> Option<&'static str> {
                 .filter_map(|entry| fs::read_to_string(entry.path()).ok()),
         );
     }
-    let prisma = schemas
-        .iter()
-        .flat_map(|schema| schema.lines())
-        .any(|line| {
-            let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            line == "provider=\"postgresql\"" || line == "provider=\"postgres\""
-        });
-
-    let node = Package::read(dir).has_any(&["pg", "postgres", "pg-promise", "@prisma/adapter-pg"]);
+    let provider = |names: &[&str]| {
+        schemas
+            .iter()
+            .flat_map(|schema| schema.lines())
+            .any(|line| {
+                let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                names
+                    .iter()
+                    .any(|name| line == format!("provider=\"{name}\""))
+            })
+    };
+    let package = Package::read(dir);
     let packages = python_packages(dir);
-    let python = ["psycopg2", "psycopg2-binary", "psycopg", "asyncpg"]
-        .iter()
-        .any(|package| packages.contains(*package));
-    let go = read(dir, "go.mod").is_some_and(|file| {
-        file.contains("github.com/lib/pq") || file.contains("github.com/jackc/pgx")
-    });
-    let rust = read(dir, "Cargo.toml").is_some_and(|file| {
-        file.contains("tokio-postgres")
-            || file.contains("\"postgres\"")
-            || file.contains("postgres =")
-    });
+    let python = |names: &[&str]| names.iter().any(|name| packages.contains(*name));
+    let go_mod = read(dir, "go.mod").unwrap_or_default();
+    let cargo = read(dir, "Cargo.toml").unwrap_or_default();
+    let composer = read(dir, "composer.json").unwrap_or_default();
 
-    (prisma || node || python || go || rust).then_some(shared::database::POSTGRES)
+    let postgres = provider(&["postgresql", "postgres"])
+        || package.has_any(&["pg", "postgres", "pg-promise", "@prisma/adapter-pg"])
+        || python(&["psycopg2", "psycopg2-binary", "psycopg", "asyncpg"])
+        || go_mod.contains("github.com/lib/pq")
+        || go_mod.contains("github.com/jackc/pgx")
+        || cargo.contains("tokio-postgres")
+        || cargo.contains("\"postgres\"")
+        || cargo.contains("postgres =")
+        || composer.contains("\"ext-pdo_pgsql\"")
+        || composer.contains("\"ext-pgsql\"");
+    let mysql = provider(&["mysql"])
+        || package.has_any(&["mysql", "mysql2", "mariadb", "@prisma/adapter-mariadb"])
+        || python(&[
+            "pymysql",
+            "mysqlclient",
+            "mysql-connector-python",
+            "aiomysql",
+            "asyncmy",
+        ])
+        || go_mod.contains("github.com/go-sql-driver/mysql")
+        || cargo.contains("mysql_async")
+        || cargo.contains("mysql =")
+        || composer.contains("\"ext-pdo_mysql\"")
+        || composer.contains("\"ext-mysqli\"");
+
+    let mut found = Vec::new();
+    if postgres {
+        found.push(POSTGRES);
+    }
+    if mysql {
+        found.push(MYSQL);
+    }
+    found
 }
 
 fn default_version(tool: &str) -> String {
@@ -2350,9 +2409,13 @@ mod tests {
     fn projects_that_use_postgres_get_a_database() {
         let found = |files: &[(&str, &str)]| {
             let dir = project(files);
-            let found = database(&dir);
+            let found = databases(&dir);
             fs::remove_dir_all(dir).ok();
-            found
+            match found.as_slice() {
+                [] => None,
+                [one] => Some(*one),
+                _ => Some("several"),
+            }
         };
         let prisma = "datasource db {\n  provider = \"postgresql\"\n}\n";
         assert_eq!(found(&[("prisma/schema.prisma", prisma)]), Some("postgres"));
@@ -2390,8 +2453,71 @@ mod tests {
             None
         );
         assert_eq!(
-            found(&[(".env", "DATABASE_URL=mysql://root@localhost/shop\n")]),
+            found(&[(".env", "DATABASE_URL=mongodb://localhost/shop\n")]),
             None
+        );
+    }
+
+    #[test]
+    fn projects_that_use_mysql_get_a_mysql_database() {
+        let found = |files: &[(&str, &str)]| {
+            let dir = project(files);
+            let found = databases(&dir);
+            fs::remove_dir_all(dir).ok();
+            found
+        };
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=mysql://root@localhost/shop\n")]),
+            ["mysql"]
+        );
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=mysql://u:p@db.example.com/shop\n")]),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            found(&[("package.json", r#"{"dependencies":{"mysql2":"3"}}"#)]),
+            ["mysql"]
+        );
+        assert_eq!(
+            found(&[("requirements.txt", "django\nmysqlclient==2.2\n")]),
+            ["mysql"]
+        );
+        assert_eq!(
+            found(&[(
+                "prisma/schema.prisma",
+                "datasource db {\n  provider = \"mysql\"\n}\n"
+            )]),
+            ["mysql"]
+        );
+        assert_eq!(
+            found(&[(
+                "go.mod",
+                "module shop\nrequire github.com/go-sql-driver/mysql v1.8.1\n"
+            )]),
+            ["mysql"]
+        );
+        // The way Laravel names its database.
+        let laravel = "DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=shop\n";
+        assert_eq!(found(&[(".env.example", laravel)]), ["mysql"]);
+        assert_eq!(
+            found(&[(".env", "DB_CONNECTION=pgsql\nDB_HOST=127.0.0.1\n")]),
+            ["postgres"]
+        );
+        assert_eq!(
+            found(&[(".env", "DB_CONNECTION=mysql\nDB_HOST=db.example.com\n")]),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            found(&[(".env", "DB_CONNECTION=sqlite\n")]),
+            Vec::<&str>::new()
+        );
+        // An app that talks to both gets both, PostgreSQL first.
+        assert_eq!(
+            found(&[(
+                "package.json",
+                r#"{"dependencies":{"mysql2":"3","pg":"8"}}"#
+            )]),
+            ["postgres", "mysql"]
         );
     }
 

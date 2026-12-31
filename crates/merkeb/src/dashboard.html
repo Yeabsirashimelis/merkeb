@@ -781,14 +781,15 @@ function secretsTab(section, id, app) {
 
 // ── Databases ───────────────────────────────────────────────────────────────
 function databasesView(main) {
-  const list = table("databases", ["Name", "Status", "Server", "Used by", "Last backup"],
+  const list = table("databases", ["Name", "Kind", "Status", "Server", "Used by", "Last backup"],
     ["No databases. An app that needs one gets it on its first ", el("code", null, "merkeb deploy"), "."]);
-  main.append(el("h1", null, "Databases"), el("p", { class: "dim" }, "PostgreSQL databases on your servers, and their backups."), list.panel);
+  main.append(el("h1", null, "Databases"), el("p", { class: "dim" }, "PostgreSQL and MySQL databases on your servers, and their backups."), list.panel);
   every(5000, async () => {
     const databases = await get("/databases");
     databases.sort((a, b) => a.name.localeCompare(b.name));
     list.fill(databases.map((db) => el("tr", { "data-database": db.name },
       el("td", null, el("a", { href: `#/databases/${db.name}` }, el("b", null, db.name))),
+      el("td", { "data-test": `kind-${db.name}` }, db.engine === "mysql" ? "MySQL" : "PostgreSQL"),
       el("td", null, badge(db.status)),
       el("td", null, db.server),
       el("td", null, db.apps.length ? db.apps.join(", ") : el("span", { class: "dim" }, "no app")),

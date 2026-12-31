@@ -346,13 +346,16 @@ pub enum EnvAction {
 
 #[derive(Debug, Subcommand)]
 pub enum DbAction {
-    /// Create a PostgreSQL database on the server. In an app's directory it is
+    /// Create a PostgreSQL or MySQL database on the server. In an app's directory it is
     /// named after the app and the app is given its address in DATABASE_URL
     Create {
         name: Option<String>,
         /// Server to create it on
         #[arg(short, long)]
         server: Option<String>,
+        /// The kind of database: postgres (the default) or mysql
+        #[arg(short, long, value_name = "KIND")]
+        engine: Option<String>,
     },
     /// List your databases
     List,
@@ -388,7 +391,7 @@ pub enum DbAction {
         /// Start of the backup's id, from `merkeb db backups`
         #[arg(long, conflicts_with = "file")]
         backup: Option<String>,
-        /// A dump on this computer: from `merkeb db download`, `pg_dump`, or SQL
+        /// A dump on this computer: from `merkeb db download`, `pg_dump`, `mysqldump`, or SQL
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
         /// Stop a restore that was asked for and has not replaced anything yet

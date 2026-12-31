@@ -587,9 +587,10 @@ ensure_build_tools() {
     fi
 }
 
-# The script the agent runs the first time a database is asked for. It
-# installs PostgreSQL and gives the agent a role in it that may create
-# databases and nothing more. Safe to run again: it only adds what is missing.
+# The scripts the agent runs the first time a database of a kind is asked
+# for. One installs PostgreSQL and gives the agent a role in it that may
+# create databases and nothing more, the other installs MariaDB for MySQL
+# databases. Safe to run again: they only add what is missing.
 ensure_database_installer() {
     mkdir -p "$LIB"
     cat > "$LIB/install-postgres" <<'INSTALLER'
@@ -682,6 +683,94 @@ INSTALLER
     sed -i "s/RUN_USER/$RUN_USER/g" "$LIB/install-postgres"
     chown root:root "$LIB" "$LIB/install-postgres"
     chmod 755 "$LIB" "$LIB/install-postgres"
+
+    cat > "$LIB/install-mysql" <<'INSTALLER'
+#!/bin/sh
+# Installs MariaDB, which serves merkeb's MySQL databases, and has it
+# listen on this machine only. Written by the merkeb installer; run by the
+# agent the first time a MySQL database is asked for.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+
+server=""
+for candidate in mariadbd mysqld /usr/sbin/mariadbd /usr/sbin/mysqld /usr/libexec/mariadbd /usr/libexec/mysqld; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        server="$candidate"
+        break
+    fi
+done
+
+fresh=no
+if [ -n "$server" ]; then
+    case "$("$server" --version 2>/dev/null || true)" in
+        *MariaDB*) ;;
+        *)
+            echo "This server has another MySQL installed. merkeb makes its MySQL databases with MariaDB, and the two cannot be installed side by side. Remove the other MySQL, or use a server without it." >&2
+            exit 1
+            ;;
+    esac
+else
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y mariadb-server mariadb-client >/dev/null
+        config=/etc/mysql/mariadb.conf.d/99-merkeb.cnf
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y mariadb-server mariadb >/dev/null
+        config=/etc/my.cnf.d/merkeb.cnf
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm --needed mariadb >/dev/null
+        [ -d /var/lib/mysql/mysql ] \
+            || mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql >/dev/null
+        config=/etc/my.cnf.d/merkeb.cnf
+    else
+        echo "MariaDB cannot be installed here: no apt-get, dnf or pacman" >&2
+        exit 1
+    fi
+    # Noted, so that removing merkeb can remove it again.
+    mkdir -p /etc/merkeb
+    grep -qxF mariadb /etc/merkeb/installed 2>/dev/null || echo mariadb >> /etc/merkeb/installed
+    # The databases are for the apps on this server: nothing outside it
+    # has a way in. A MariaDB that was here before keeps its own setup.
+    mkdir -p "$(dirname "$config")"
+    printf '%s\n' "# Written by merkeb: its databases are for the apps on this server." \
+        "[mysqld]" "bind-address = 127.0.0.1" > "$config"
+    systemctl enable mariadb >/dev/null 2>&1 || true
+    systemctl restart mariadb >/dev/null 2>&1 || true
+    fresh=yes
+fi
+systemctl enable --now mariadb >/dev/null 2>&1 || true
+
+run_sql() {
+    if command -v mariadb >/dev/null 2>&1; then
+        mariadb --batch --skip-column-names "$@"
+    else
+        mysql --batch --skip-column-names "$@"
+    fi
+}
+
+tries=0
+until echo "SELECT 1" | run_sql >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 60 ]; then
+        echo "MariaDB did not start, or does not let the system's administrator in without a password" >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+# Some systems set MariaDB up with users without a name, who log in
+# without a password, and a database open to everybody. Neither is for a
+# server that runs other people's apps.
+if [ "$fresh" = "yes" ]; then
+    printf '%s\n' "SELECT CONCAT('DROP USER IF EXISTS ''''@''', host, ''';') FROM mysql.user WHERE user = ''" \
+        | run_sql | run_sql >/dev/null 2>&1 || true
+    printf '%s\n' "DROP DATABASE IF EXISTS test; DELETE FROM mysql.db WHERE Db LIKE 'test%'; FLUSH PRIVILEGES" \
+        | run_sql >/dev/null 2>&1 || true
+fi
+INSTALLER
+    chown root:root "$LIB/install-mysql"
+    chmod 755 "$LIB/install-mysql"
 
     # The agent used to be let run that script through sudo. It is root now.
     rm -f /etc/sudoers.d/merkeb-databases
@@ -962,6 +1051,75 @@ remove_databases() {
     fi
 }
 
+# Run SQL as MariaDB's administrator; quiet when there is no MariaDB.
+my() {
+    if command -v mariadb >/dev/null 2>&1; then
+        mariadb --batch --skip-column-names 2>/dev/null
+    elif command -v mysql >/dev/null 2>&1; then
+        mysql --batch --skip-column-names 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+# The MySQL databases and users merkeb made are written down in a table
+# of its own: those go, and nothing else in a MariaDB that may hold other
+# people's data.
+remove_mysql_databases() {
+    echo "SELECT 1" | my >/dev/null || return 0
+    local name host others used=no
+    if [ "$(echo "SELECT COUNT(*) FROM information_schema.TABLES WHERE table_schema = 'merkeb' AND table_name = 'owned'" | my)" = "1" ]; then
+        used=yes
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            {
+                echo "DROP DATABASE IF EXISTS \`${name}_mkb_new\`;"
+                for host in localhost 127.0.0.1 ::1; do
+                    echo "DROP USER IF EXISTS '${name}'@'${host}';"
+                    echo "DROP USER IF EXISTS '${name}_mkb_load'@'${host}';"
+                done
+            } | my || true
+            if echo "DROP DATABASE IF EXISTS \`${name}\`" | my; then
+                say "Removed the MySQL database $name"
+            else
+                LEFT+=("the MySQL database $name, which could not be dropped")
+            fi
+        done < <(echo "SELECT name FROM merkeb.owned" | my)
+        echo "DROP TABLE IF EXISTS merkeb.owned" | my || true
+        # The database that held the table, unless something else moved in.
+        if [ "$(echo "SELECT COUNT(*) FROM information_schema.TABLES WHERE table_schema = 'merkeb'" | my)" = "0" ]; then
+            echo "DROP DATABASE IF EXISTS merkeb" | my || true
+        fi
+    fi
+
+    # MariaDB itself goes only when merkeb brought it and nothing else has
+    # come to live in it. `test` is what some systems make with it, empty.
+    others="$(echo "SELECT COUNT(*) FROM information_schema.SCHEMATA s WHERE s.schema_name NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') AND NOT (s.schema_name = 'test' AND NOT EXISTS (SELECT 1 FROM information_schema.TABLES t WHERE t.table_schema = 'test'))" | my || echo 1)"
+    if was_installed mariadb && [ "$others" = "0" ]; then
+        say "Removing MariaDB, which merkeb installed and nothing else uses"
+        systemctl disable --now mariadb >/dev/null 2>&1 || true
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y \
+                'mariadb-server*' 'mariadb-client*' mariadb-common >/dev/null 2>&1 \
+                || LEFT+=("the MariaDB packages, which could not be removed: apt-get purge 'mariadb-*'")
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove -y >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null; then
+            dnf remove -y mariadb-server mariadb >/dev/null 2>&1 \
+                || LEFT+=("the MariaDB packages, which could not be removed: dnf remove mariadb-server")
+        elif command -v pacman >/dev/null; then
+            pacman -Rns --noconfirm mariadb >/dev/null 2>&1 \
+                || LEFT+=("the MariaDB package, which could not be removed: pacman -Rns mariadb")
+        fi
+        # What is left holds no database of anybody's.
+        rm -rf /var/lib/mysql /etc/mysql/mariadb.conf.d/99-merkeb.cnf /etc/my.cnf.d/merkeb.cnf
+        rmdir /etc/mysql/mariadb.conf.d /etc/mysql /etc/my.cnf.d 2>/dev/null || true
+    elif was_installed mariadb; then
+        LEFT+=("MariaDB, which now holds $others database(s) that are not merkeb's")
+    elif [ "$used" = "yes" ]; then
+        LEFT+=("MariaDB, which is not known to have come with merkeb (remove it yourself if nothing else uses it)")
+    fi
+}
+
 # Take merkeb's lines out of the Caddyfile, and Caddy itself when merkeb
 # brought it.
 remove_proxy() {
@@ -1077,9 +1235,10 @@ uninstall() {
 
     if [ "$KEEP_DATA" = "yes" ]; then
         LEFT+=("$DATA and $ETC, with every release, backup, setting and key (kept: --keep-data)")
-        LEFT+=("the PostgreSQL databases of the apps (kept: --keep-data)")
+        LEFT+=("the PostgreSQL and MySQL databases of the apps (kept: --keep-data)")
     else
         remove_databases
+        remove_mysql_databases
     fi
     remove_proxy
     close_ports

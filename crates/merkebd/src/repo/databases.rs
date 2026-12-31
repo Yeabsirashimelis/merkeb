@@ -38,11 +38,32 @@ pub async fn name_taken(db: &Db, name: &str) -> Result<bool, Error> {
     Ok(row.is_some())
 }
 
+/// A PostgreSQL database.
+#[cfg(test)]
 pub async fn create(
     db: &Db,
     user_id: Uuid,
     agent_id: Uuid,
     name: &str,
+    sealed_password: &[u8],
+) -> Result<Uuid, Error> {
+    create_with(
+        db,
+        user_id,
+        agent_id,
+        name,
+        database::POSTGRES,
+        sealed_password,
+    )
+    .await
+}
+
+pub async fn create_with(
+    db: &Db,
+    user_id: Uuid,
+    agent_id: Uuid,
+    name: &str,
+    engine: &str,
     sealed_password: &[u8],
 ) -> Result<Uuid, Error> {
     let id = Uuid::new_v4();
@@ -55,7 +76,7 @@ pub async fn create(
     .bind(user_id)
     .bind(agent_id)
     .bind(name)
-    .bind(database::POSTGRES)
+    .bind(engine)
     .bind(sealed_password)
     .bind(database::CREATING)
     .bind(now)
@@ -184,17 +205,24 @@ pub async fn delete(db: &Db, id: Uuid) -> Result<(), Error> {
 
 // ── Apps given the address ─────────────────────────────────────────────────
 
-/// Connect an app to a database, in place of any it was connected to.
+/// Connect an app to a database, in place of any of the same engine it was
+/// connected to: an app has one database of each engine at most.
 pub async fn attach(db: &Db, id: Uuid, app_id: Uuid) -> Result<(), Error> {
+    let mut tx = db.begin().await?;
     sqlx::query(
-        "INSERT INTO database_apps (app_id, database_id) VALUES ($1, $2)
-         ON CONFLICT (app_id) DO UPDATE SET database_id = excluded.database_id",
+        "DELETE FROM database_apps WHERE app_id = $1 AND database_id <> $2 AND database_id IN
+            (SELECT id FROM databases WHERE engine = (SELECT engine FROM databases WHERE id = $2))",
     )
     .bind(app_id)
     .bind(id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    sqlx::query("INSERT OR IGNORE INTO database_apps (app_id, database_id) VALUES ($1, $2)")
+        .bind(app_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 pub async fn detach(db: &Db, id: Uuid, app_id: Uuid) -> Result<u64, Error> {
@@ -213,18 +241,21 @@ pub async fn attached_apps(db: &Db, id: Uuid) -> Result<Vec<Uuid>, Error> {
         .await
 }
 
-/// The database an app is connected to, once it is ready to be used.
-pub async fn ready_for_app(db: &Db, app_id: Uuid) -> Result<Option<Stored>, Error> {
-    let row = sqlx::query(
+/// The databases an app is connected to that are ready to be used. The
+/// one `DATABASE_URL` speaks of comes first.
+pub async fn ready_for_app(db: &Db, app_id: Uuid) -> Result<Vec<Stored>, Error> {
+    let rows = sqlx::query(
         "SELECT d.id, d.agent_id, d.name, d.engine, d.password, d.port, d.status
          FROM database_apps l JOIN databases d ON d.id = l.database_id
          WHERE l.app_id = $1 AND d.status = $2",
     )
     .bind(app_id)
     .bind(database::READY)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
-    row.as_ref().map(stored).transpose()
+    let mut ready = rows.iter().map(stored).collect::<Result<Vec<_>, _>>()?;
+    ready.sort_by_key(|stored| (database::rank(&stored.engine), stored.name.clone()));
+    Ok(ready)
 }
 
 // ── Backups ────────────────────────────────────────────────────────────────
@@ -846,12 +877,46 @@ mod tests {
         let app = apps::create(&db, user, "web", agent).await.unwrap();
         attach(&db, id, app).await.unwrap();
 
-        assert!(ready_for_app(&db, app).await.unwrap().is_none());
+        assert!(ready_for_app(&db, app).await.unwrap().is_empty());
         set_status(&db, id, database::READY, None, Some(5433))
             .await
             .unwrap();
-        let ready = ready_for_app(&db, app).await.unwrap().unwrap();
-        assert_eq!((ready.name.as_str(), ready.port), ("shop", Some(5433)));
+        let ready = ready_for_app(&db, app).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            (ready[0].name.as_str(), ready[0].port),
+            ("shop", Some(5433))
+        );
+
+        // A MySQL database beside it: the app has both, PostgreSQL first.
+        let mysql = create_with(&db, user, agent, "shop_mysql", database::MYSQL, b"sealed")
+            .await
+            .unwrap();
+        attach(&db, mysql, app).await.unwrap();
+        set_status(&db, mysql, database::READY, None, Some(3306))
+            .await
+            .unwrap();
+        let ready = ready_for_app(&db, app).await.unwrap();
+        let names: Vec<&str> = ready.iter().map(|stored| stored.name.as_str()).collect();
+        assert_eq!(names, ["shop", "shop_mysql"]);
+        assert_eq!(ready[1].engine, database::MYSQL);
+        // Connected a second time, nothing changes.
+        attach(&db, mysql, app).await.unwrap();
+        assert_eq!(ready_for_app(&db, app).await.unwrap().len(), 2);
+        // Another of the same engine takes the place of the first of it,
+        // and leaves the other engine's alone.
+        let other = create(&db, user, agent, "other", b"sealed").await.unwrap();
+        set_status(&db, other, database::READY, None, Some(5433))
+            .await
+            .unwrap();
+        attach(&db, other, app).await.unwrap();
+        let ready = ready_for_app(&db, app).await.unwrap();
+        let names: Vec<&str> = ready.iter().map(|stored| stored.name.as_str()).collect();
+        assert_eq!(names, ["other", "shop_mysql"]);
+        assert!(get(&db, id).await.unwrap().apps.is_empty());
+        attach(&db, id, app).await.unwrap();
+        detach(&db, mysql, app).await.unwrap();
+        detach(&db, other, app).await.unwrap();
 
         let info = get(&db, id).await.unwrap();
         assert_eq!(info.apps, ["web"]);

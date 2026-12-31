@@ -438,7 +438,12 @@ async fn backup_before_release(
     let Some((version, app)) = releases::about_to_run(&state.db, release_id).await? else {
         return Ok(());
     };
-    let Some(stored) = databases::ready_for_app(&state.db, app_id).await? else {
+    // The one the app's migrations speak to: its first.
+    let Some(stored) = databases::ready_for_app(&state.db, app_id)
+        .await?
+        .into_iter()
+        .next()
+    else {
         return Ok(());
     };
     // The agent waits for the copy, and it makes the copies of the

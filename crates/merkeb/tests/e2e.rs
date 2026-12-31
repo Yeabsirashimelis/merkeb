@@ -784,6 +784,48 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(!out.contains("did not arrive"), "{out}");
 
+    // ── Kinds of database ───────────────────────────────────────────────────
+    // A kind merkeb does not make is said before anything is asked of the
+    // server, in merkeb.toml and on the command line.
+    let before_database = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    fs::write(
+        app_dir.join("merkeb.toml"),
+        format!("database = \"oracle\"\n{before_database}"),
+    )
+    .unwrap();
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(
+        !out.status.success(),
+        "an unknown kind of database must be refused"
+    );
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("'oracle', which is not a kind of database merkeb makes"),
+        "{said}"
+    );
+    assert!(said.contains("postgres, mysql"), "{said}");
+    fs::write(app_dir.join("merkeb.toml"), &before_database).unwrap();
+    let out = platform.merkeb(&root, &["db", "create", "things", "--engine", "oracle"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("'oracle' is not a kind of database merkeb makes"),
+        "{said}"
+    );
+    // The names a restore works under are nobody's to take.
+    let out = platform.merkeb(
+        &root,
+        &["db", "create", "shop_mkb_new", "--engine", "mysql"],
+    );
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains("working copies"), "{said}");
+    let out = platform.ok(&root, &["db", "list"]);
+    assert!(
+        !out.contains("things") && !out.contains("shop_mkb_new"),
+        "{out}"
+    );
+
     // ── Scheduled jobs ──────────────────────────────────────────────────────
     let out = platform.ok(&app_dir, &["jobs"]);
     assert!(out.contains("web has no scheduled jobs"), "{out}");

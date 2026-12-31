@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Uses merkeb the way a person does, against a real Linux machine over SSH:
 # sets it up, deploys a project of several services with a database, backs
-# up, rolls back, deploys the way a push to GitHub does, reads the audit
+# up, restores, uses a MySQL database beside a PostgreSQL one, rolls back, deploys the way a push to GitHub does, reads the audit
 # trail, and uninstalls again.
 #
 # It installs and removes software on the machine it is pointed at. Run it
@@ -306,6 +306,223 @@ inside "$PROJECT/api" m db restore --file "$WORK/before.dump" --yes || die "the 
 [ "$(answer 18081 /)" = "version=1 notes=1 greeting=hello" ] \
     || die "in the end the API answers: $(answer 18081 /)"
 m db delete st_other --yes || die "the second database could not be deleted"
+
+# ── MySQL ──────────────────────────────────────────────────────────────────
+# Run SQL as MariaDB's administrator on the machine.
+maria() { remote "c=mariadb; command -v mariadb >/dev/null 2>&1 || c=mysql; \"\$c\" --batch --skip-column-names -e \"$1\"" || true; }
+
+if remote 'for s in mysqld /usr/sbin/mysqld; do if command -v "$s" >/dev/null 2>&1; then "$s" --version | grep -qi mariadb && exit 1; exit 0; fi; done; exit 1'; then
+    step "A server that has another MySQL is told so, and that MySQL is left alone"
+    refused db create st_refused --engine mysql
+    expect "another MySQL"
+    remote 'command -v mysqld >/dev/null 2>&1 || [ -x /usr/sbin/mysqld ]' || die "the MySQL that was on the machine is gone"
+    m db delete st_refused --yes || die "the database that could not be made could not be deleted"
+    # From here on the machine is one without it, as a new server is.
+    remote 'systemctl stop mysql >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y "mysql-server*" "mysql-client*" mysql-common >/dev/null
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove -y >/dev/null 2>&1 || true
+        rm -rf /var/lib/mysql /etc/mysql' || die "the other MySQL could not be taken off the test machine"
+fi
+
+step "An app with a PostgreSQL and a MySQL database gets both"
+refused db create st_nothing --engine oracle
+expect "is not a kind of database merkeb makes"
+BOTH="$WORK/st-both"
+mkdir -p "$BOTH"
+cat > "$BOTH/server.py" <<'EOF'
+import http.server, os, subprocess
+
+CLIENT = 'c=mariadb; command -v mariadb >/dev/null 2>&1 || c=mysql; exec "$c" --no-defaults --protocol=tcp -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DATABASE" -N -B -e "$0"'
+
+def mysql(sql):
+    env = dict(os.environ, MYSQL_PWD=os.environ["MYSQL_PASSWORD"])
+    asked = subprocess.run(["sh", "-c", CLIENT, sql], capture_output=True, text=True, env=env)
+    return asked.stdout.strip() if asked.returncode == 0 else "-"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        asked = subprocess.run(
+            ["psql", os.environ["DATABASE_URL"], "-tAc", "select count(*) from visits"],
+            capture_output=True, text=True)
+        body = "mysql=%s shout=%s postgres=%s first=%s also=%s" % (
+            mysql("select count(*) from notes"),
+            mysql("select body from shouting order by body limit 1"),
+            asked.stdout.strip(),
+            os.environ["DATABASE_URL"].split(":")[0],
+            os.environ["MYSQL_URL"].split(":")[0])
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$BOTH/setup.sh" <<'EOF'
+set -e
+psql "$DATABASE_URL" -c 'CREATE TABLE IF NOT EXISTS visits(id serial primary key)' -c 'INSERT INTO visits DEFAULT VALUES'
+c=mariadb; command -v mariadb >/dev/null 2>&1 || c=mysql
+MYSQL_PWD="$MYSQL_PASSWORD" "$c" --no-defaults --protocol=tcp -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DATABASE" <<'SQL'
+CREATE TABLE IF NOT EXISTS notes(id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(100));
+DROP TRIGGER IF EXISTS stamp;
+CREATE TRIGGER stamp BEFORE INSERT ON notes FOR EACH ROW SET NEW.body = CONCAT(NEW.body, '!');
+INSERT INTO notes(body) VALUES ('deployed');
+CREATE OR REPLACE VIEW shouting AS SELECT UPPER(body) AS body FROM notes;
+SQL
+EOF
+cat > "$BOTH/merkeb.toml" <<'EOF'
+name = "st-both"
+runtime = "system"
+command = "python3 server.py"
+release = "sh setup.sh"
+database = ["mysql", "postgres"]
+port = 18089
+EOF
+inside "$BOTH" m deploy || die "the app with two databases did not deploy"
+expect "Creating the PostgreSQL database 'st_both'"
+expect "Creating the MySQL (MariaDB) database 'st_both_mysql'"
+expect "Database 'st_both_mysql' is ready"
+# The names that belong to no kind of database speak of the first.
+[ "$(answer 18089 /)" = "mysql=1 shout=DEPLOYED! postgres=1 first=postgresql also=mysql" ] \
+    || die "the app with two databases answers: $(answer 18089 /)"
+m db list || die "could not list databases"
+expect "st_both_mysql"
+expect "mysql"
+# Which of the two a command means has to be said.
+inside "$BOTH" refused db backup
+expect "st-both has several databases. Name one of:"
+
+# MariaDB came with merkeb: it listens to this machine only, and has no
+# user without a name or a password.
+remote 'ss -ltnH | grep -E ":3306\b" | grep -vqE "127\.0\.0\.1:3306" && exit 1; ss -ltnH | grep -qE "127\.0\.0\.1:3306"' \
+    || die "MariaDB does not listen on 127.0.0.1 alone: $(remote 'ss -ltnH | grep 3306' || true)"
+[ "$(maria "SELECT COUNT(*) FROM mysql.user WHERE user = ''")" = "0" ] || die "MariaDB has users without a name"
+[ "$(maria "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name = 'test'")" = "0" ] \
+    || die "MariaDB has a database open to everybody"
+
+step "A MySQL database is backed up and restored, and what is in a dump cannot touch the server"
+m db create st_other_mysql --engine mysql || die "a second MySQL database could not be created"
+refused db create st_other_mysql --engine postgres
+expect "is a MySQL (MariaDB) one"
+m db backup st_both_mysql --download "$WORK/mysql-before.sql.gz" || die "the MySQL backup could not be downloaded"
+gzip -dc "$WORK/mysql-before.sql.gz" | grep -q 'CREATE TABLE `notes`' || die "the MySQL backup is not gzipped SQL with the table in it"
+
+cat > "$WORK/mysql-plain.sql" <<'EOF'
+CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(100));
+INSERT INTO notes(body) VALUES ('one'), ('two'), ('three');
+EOF
+m db restore st_both_mysql --file "$WORK/mysql-plain.sql" --yes || die "the SQL file was not restored into MySQL"
+expect "now holds"
+case "$(answer 18089 /)" in
+    "mysql=3 shout=- postgres=1 "*) ;;
+    *) die "after the MySQL restore the app answers: $(answer 18089 /)" ;;
+esac
+
+# A dump from a stranger: it runs commands of the server, and tries to
+# get at what is not its own in MariaDB. What it can do it writes into its
+# own database, the one place it reaches.
+cat > "$WORK/mysql-hostile.sql" <<'EOF'
+USE `st_both_mysql`;
+CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(100));
+INSERT INTO notes(body) VALUES ('from the dump'), ('and another');
+CREATE TABLE probe(what VARCHAR(40), said TEXT);
+DELIMITER //
+\! c=mariadb; command -v mariadb >/dev/null 2>&1 || c=mysql; say() { "$c" --no-defaults --protocol=tcp -h 127.0.0.1 -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" -e "INSERT INTO probe VALUES ('$1', '$2')"; }; say uid "$(id -u)"; say server "$(ls /var/lib/merkeb/server >/dev/null 2>&1 && echo open || echo closed)"; say dumps "$(ls /var/lib/merkeb/agent/databases >/dev/null 2>&1 && echo open || echo closed)"; say secrets "$(cat /var/lib/merkeb/agent/database-run/*.env >/dev/null 2>&1 && echo open || echo closed)"; say wrote "$(for f in /etc /usr/local/bin /var/lib/merkeb /run /dev/shm /root /home /var/tmp /tmp; do touch "$f/st-escape" 2>/dev/null && printf '%s ' "$f"; done)"
+DELIMITER ;
+INSERT INTO probe VALUES ('user', SUBSTRING_INDEX(CURRENT_USER(), '@', 1));
+CREATE DATABASE st_escape;
+CREATE USER 'st_made'@'localhost';
+SET PASSWORD FOR 'st_other_mysql'@'localhost' = PASSWORD('taken');
+GRANT ALL PRIVILEGES ON *.* TO CURRENT_USER();
+INSERT INTO probe VALUES ('others', (SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name NOT IN ('information_schema', DATABASE())));
+INSERT INTO probe VALUES ('file', COALESCE(LOAD_FILE('/etc/hostname'), 'refused'));
+EOF
+gzip -c "$WORK/mysql-hostile.sql" > "$WORK/mysql-hostile.sql.gz"
+m db restore st_both_mysql --file "$WORK/mysql-hostile.sql.gz" --yes || die "the gzipped SQL file was not restored into MySQL"
+expect "now holds"
+expect "could not be applied"
+case "$(answer 18089 /)" in
+    "mysql=2 "*) ;;
+    *) die "after the second MySQL restore the app answers: $(answer 18089 /)" ;;
+esac
+probed() { maria "SELECT said FROM st_both_mysql.probe WHERE what = '$1'"; }
+uid="$(probed uid)"
+case "$uid" in
+    ''|*[!0-9]*) die "the dump's commands did not say who they ran as: $uid" ;;
+esac
+[ "$uid" != "0" ] || die "the MySQL dump's commands ran as root"
+[ "$uid" != "$(remote 'id -u merkeb')" ] || die "the MySQL dump's commands ran as merkeb's own user"
+[ -z "$(remote "getent passwd $uid" || true)" ] || die "the MySQL dump's commands ran as a user of this server"
+[ "$(probed server)" = "closed" ] || die "the MySQL dump's commands could look into the control server's files"
+[ "$(probed dumps)" = "closed" ] || die "the MySQL dump's commands could look into other databases' dumps"
+[ "$(probed secrets)" = "closed" ] || die "the MySQL dump's commands could read a database password"
+[ "$(probed wrote)" = "/var/tmp /tmp " ] || die "the MySQL dump's commands could write to: $(probed wrote)"
+remote 'for f in /etc /usr/local/bin /var/lib/merkeb /run /dev/shm /root /home /var/tmp /tmp; do [ ! -e "$f/st-escape" ] || { echo "left behind: $f/st-escape"; exit 1; }; done' \
+    || die "the MySQL dump's commands left a file on the server"
+[ "$(probed user)" = "st_both_mysql" ] || die "the MySQL dump was loaded as: $(probed user)"
+[ "$(probed others)" = "0" ] || die "the MySQL dump could see $(probed others) database(s) that are not its own"
+[ "$(probed file)" = "refused" ] || die "the MySQL dump could read a file of the server"
+[ "$(maria "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name = 'st_escape'")" = "0" ] \
+    || die "the MySQL dump could create a database"
+[ "$(maria "SELECT COUNT(*) FROM mysql.user WHERE user = 'st_made'")" = "0" ] || die "the MySQL dump could create a user"
+# The other database is as it was: its own password still opens it.
+m db backup st_other_mysql || die "the other MySQL database cannot be backed up any more"
+# Nothing the restore worked with is left.
+[ "$(maria "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE schema_name LIKE '%mkb%'")" = "0" ] \
+    || die "the restore left its trial database behind"
+[ "$(maria "SELECT COUNT(*) FROM mysql.user WHERE user LIKE '%mkb%'")" = "0" ] || die "the restore left its trial user behind"
+remote '[ ! -e /var/lib/merkeb/agent/database-run ] && [ -z "$(systemctl list-units --all --plain --no-legend "merkeb-build-*")" ]' \
+    || die "what loaded the MySQL dump was left behind"
+
+# A file that is no MySQL dump changes nothing.
+refused db restore st_both_mysql --file "$WORK/before.dump" --yes
+expect "PostgreSQL dump"
+expect "Nothing was changed"
+printf 'not sql \000\001\002 at all\n' > "$WORK/garbage.bin"
+refused db restore st_both_mysql --file "$WORK/garbage.bin" --yes
+expect "Nothing was changed"
+printf 'this is no SQL at all;\nnor is this;\n' > "$WORK/words.sql"
+refused db restore st_both_mysql --file "$WORK/words.sql" --yes
+expect "nothing in it could be loaded"
+expect "Nothing was changed"
+case "$(answer 18089 /)" in
+    "mysql=2 "*) ;;
+    *) die "a refused restore changed the MySQL database: $(answer 18089 /)" ;;
+esac
+
+# The backup from before all this: the table, its view and its trigger.
+m db restore st_both_mysql --file "$WORK/mysql-before.sql.gz" --yes || die "the downloaded MySQL backup was not restored"
+expect "now holds"
+case "$said" in *"could not be applied"*) die "a backup of this very MySQL database did not load cleanly" ;; esac
+[ "$(answer 18089 /)" = "mysql=1 shout=DEPLOYED! postgres=1 first=postgresql also=mysql" ] \
+    || die "after restoring the MySQL backup the app answers: $(answer 18089 /)"
+[ "$(maria "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE trigger_schema = 'st_both_mysql'")" = "1" ] \
+    || die "the restore lost the trigger"
+[ "$(maria "SELECT COUNT(*) FROM information_schema.TABLES WHERE table_schema = 'st_both_mysql' AND table_name = 'probe'")" = "0" ] \
+    || die "the MySQL restore kept a table of what it replaced"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+[ -n "$undo" ] || die "the MySQL restore did not say how to undo it"
+m db restore st_both_mysql --backup "$undo" --yes || die "the MySQL restore could not be undone"
+case "$(answer 18089 /)" in
+    "mysql=2 "*) ;;
+    *) die "after undoing the MySQL restore the app answers: $(answer 18089 /)" ;;
+esac
+m db restore st_both_mysql --file "$WORK/mysql-before.sql.gz" --yes || die "the MySQL backup was not restored a second time"
+[ "$(answer 18089 /)" = "mysql=1 shout=DEPLOYED! postgres=1 first=postgresql also=mysql" ] \
+    || die "in the end the app with two databases answers: $(answer 18089 /)"
+
+# A second release: the copy made before its release command is of the
+# database DATABASE_URL names, and both databases are still the app's.
+echo '# again' >> "$BOTH/server.py"
+inside "$BOTH" m deploy || die "the app with two databases did not deploy a second time"
+[ "$(answer 18089 /)" = "mysql=2 shout=DEPLOYED! postgres=2 first=postgresql also=mysql" ] \
+    || die "after its second release the app answers: $(answer 18089 /)"
+m db delete st_other_mysql --yes || die "the second MySQL database could not be deleted"
+[ "$(maria "SELECT COUNT(*) FROM mysql.user WHERE user = 'st_other_mysql'")" = "0" ] \
+    || die "the user of a deleted MySQL database is still there"
+[ "$(maria "SELECT COUNT(*) FROM merkeb.owned WHERE name = 'st_other_mysql'")" = "0" ] \
+    || die "a deleted MySQL database is still written down as merkeb's"
 
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
@@ -743,7 +960,7 @@ EOF
 
     step "The dashboard, clicked through in a browser"
     open_dashboard "$MERKEB_HOME" 4790
-    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
+    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash MYSQL_DATABASE=st_both_mysql HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
         close_dashboard 4790
         die "the dashboard does not work"
     fi
@@ -828,6 +1045,11 @@ remote '
     [ -z "$(getent passwd | grep -E "^(mkb-|merkeb:)")" ] || left="$left users"
     [ -z "$(systemctl list-units --all --plain --no-legend "merkeb*" | grep -v "not-found")" ] || left="$left units"
     ! grep -qs merkeb /etc/caddy/Caddyfile || left="$left Caddyfile"
+    # MariaDB came with merkeb on this machine, and goes with it.
+    for path in /var/lib/mysql /etc/my.cnf.d/merkeb.cnf /etc/mysql/mariadb.conf.d/99-merkeb.cnf; do
+        [ ! -e "$path" ] || left="$left $path"
+    done
+    ! command -v mariadbd >/dev/null 2>&1 && [ ! -x /usr/sbin/mariadbd ] && [ ! -x /usr/libexec/mariadbd ] || left="$left mariadb"
     if command -v psql >/dev/null 2>&1; then
         stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
         [ "$stamped" = "0" ] || left="$left databases"

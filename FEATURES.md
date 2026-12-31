@@ -103,6 +103,10 @@ to use the features listed as done.
       (`merkeb dashboard`)
 - [x] Password changes, resets, and a limit on wrong guesses
 - [x] An audit record of every change (`merkeb audit`)
+- [x] Alerts when an app goes down, a release does not start, an app
+      keeps being restarted or a server goes offline, and when it is
+      back: to Slack, Discord, Telegram, ntfy or any webhook, with
+      retries (`merkeb alerts`, and in the dashboard)
 - [x] The stored login encrypted on Windows
 - [x] Per-server agent keys, stored as digests, rotatable
 - [x] TLS between CLI, agents and control server, with a pinned self-signed

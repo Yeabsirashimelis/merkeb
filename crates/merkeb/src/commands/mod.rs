@@ -1,3 +1,4 @@
+pub mod alerts_cmd;
 pub mod app_cmd;
 pub mod auth_cmd;
 pub mod dashboard_cmd;

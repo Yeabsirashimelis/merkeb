@@ -19,6 +19,8 @@ const url = process.env.DASHBOARD_URL;
 const app = process.env.APP;
 const database = process.env.DATABASE;
 const role = process.env.ROLE || "admin";
+// An address on the server that takes alerts, for the Alerts page.
+const hook = process.env.HOOK;
 assert.ok(url && url.includes("#key="), "DASHBOARD_URL is not the address with the key");
 const base = url.split("#")[0];
 
@@ -122,6 +124,18 @@ if (role === "user") {
     await page.locator('table[data-test="databases"]').waitFor({ state: "attached" });
     assert.equal(await page.locator("#trouble").count(), 0, "the page reports a problem");
   });
+
+  if (hook) {
+    await step("somebody who is not an administrator cannot have the server post to itself", async () => {
+      await section("Alerts");
+      await page.locator('table[data-test="alerts"]').waitFor({ state: "attached" });
+      assert.equal(await page.locator('[data-test="alert-all"]').count(), 0, "offered everybody's apps");
+      await page.locator('[data-test="alert-address"]').fill(hook);
+      await page.locator('[data-test="add-alert"]').click();
+      await said("https://");
+      assert.equal(await page.locator("tr[data-alert]").count(), 0);
+    });
+  }
 } else {
   assert.ok(app && database, "APP and DATABASE are not set");
 
@@ -288,6 +302,43 @@ if (role === "user") {
     await record.getByText(`rolled the app '${app}' back`).first().waitFor();
     await record.getByText(`restored the database '${database}'`).first().waitFor();
   });
+
+  if (hook) {
+    await step("an alert is added once a test message arrived, tested, and removed", async () => {
+      await section("Alerts");
+      await page.locator('table[data-test="alerts"]').waitFor({ state: "attached" });
+      const address = page.locator('[data-test="alert-address"]');
+      assert.equal(await address.getAttribute("type"), "password", "the address is shown while typed");
+      assert.equal(await page.locator('[data-test="alert-all"]').count(), 1);
+      // Nothing listens there: it is not added.
+      await address.fill("http://127.0.0.1:18099/nothing-listens");
+      await page.locator('[data-test="add-alert"]').click();
+      await said("so the alert was not added");
+      assert.equal(await page.locator("tr[data-alert]").count(), 0);
+      await address.fill(hook);
+      await page.locator('[data-test="alert-name"]').fill("page");
+      await page.locator('[data-test="add-alert"]').click();
+      await said("the alert page was added");
+      const row = page.locator('tr[data-alert="page"]');
+      await row.waitFor();
+      const shown = await row.innerText();
+      assert.match(shown, /127\.0\.0\.1/);
+      assert.doesNotMatch(shown, /\/hook/, "the address is shown");
+      assert.equal(await address.inputValue(), "");
+      // A second of the same name is refused.
+      await address.fill(hook);
+      await page.locator('[data-test="alert-name"]').fill("page");
+      await page.locator('[data-test="add-alert"]').click();
+      await said("already have an alert named");
+      await page.locator('[data-test="test-alert-page"]').click();
+      await said("A test message was sent to page");
+      assert.equal(await row.locator('[data-test="alert-error"]').count(), 0);
+      await page.locator('[data-test="remove-alert-page"]').click();
+      await confirm();
+      await said("The alert page was removed");
+      await row.waitFor({ state: "detached" });
+    });
+  }
 
   await step("the app and its database are deleted", async () => {
     await section("Apps");

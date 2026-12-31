@@ -271,6 +271,145 @@ done
 inside "$PROJECT/api" refused metrics --hours 500
 expect "kept for a week"
 
+# ── Alerts ─────────────────────────────────────────────────────────────────
+step "Being told when an app goes down, and when it is back"
+# Where the alerts go: an app on the machine that keeps what it is sent.
+# It also holds a switch the other app reads when it starts.
+HOOK="$WORK/st-hook"
+FRAIL="$WORK/st-frail"
+mkdir -p "$HOOK" "$FRAIL"
+cat > "$HOOK/server.py" <<'EOF'
+import http.server, os
+
+got = []
+state = {"broken": "no"}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        if self.path == "/break":
+            state["broken"] = "yes"
+        elif self.path == "/mend":
+            state["broken"] = "no"
+        else:
+            got.append(body)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def do_GET(self):
+        body = state["broken"] if self.path == "/broken" else "\n".join(got)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$HOOK/merkeb.toml" <<'EOF'
+name = "st-hook"
+runtime = "system"
+command = "python3 server.py"
+port = 18086
+EOF
+# An app that stops when asked to, and does not start while the switch is on.
+cat > "$FRAIL/server.py" <<'EOF'
+import http.server, os, sys, urllib.request
+
+if urllib.request.urlopen("http://127.0.0.1:18086/broken", timeout=10).read() == b"yes":
+    print("the switch is on: not starting")
+    sys.exit(1)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"frail")
+        if self.path == "/crash":
+            self.wfile.flush()
+            os._exit(1)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$FRAIL/merkeb.toml" <<'EOF'
+name = "st-frail"
+runtime = "system"
+command = "python3 server.py"
+port = 18087
+EOF
+inside "$HOOK" m deploy || die "deploying the receiver of alerts failed"
+inside "$FRAIL" m deploy || die "deploying the app that is to go down failed"
+
+# Wait until the receiver was sent something that holds $1, asking $2 times.
+told() {
+    local got=""
+    for _ in $(seq 1 "${2:-60}"); do
+        got="$(answer 18086 /)"
+        case "$got" in *"$1"*) return 0 ;; esac
+        sleep 5
+    done
+    printf '%s\n' "$got" | sed 's/^/    /'
+    die "nothing was sent that holds: $1"
+}
+# How many of the messages the receiver was sent hold $1.
+times_told() { answer 18086 / | grep -c -- "$1" || true; }
+
+m alerts || die "\`merkeb alerts\` failed"
+expect "You are not told"
+refused alerts add http://127.0.0.1:18099/nothing-listens
+expect "so the alert was not added"
+MERKEB_ALERT_URL=http://127.0.0.1:18086/hook m alerts add --name hook || die "could not add an alert"
+expect "Alert 'hook' added"
+told '"event":"test"' 6
+m alerts || die "\`merkeb alerts\` failed"
+expect "127.0.0.1"
+case "$said" in *"/hook"*) die "the address of the alert is shown" ;; esac
+
+# It stops by itself once: it is started again, and that is told.
+answer 18087 /crash >/dev/null
+told '"event":"app_restarted"'
+[ "$(answer 18087 /)" = "frail" ] || die "the app was not started again"
+
+# It cannot start any more: after five tries it is down, and that is told.
+remote "curl -s --max-time 10 -X POST http://127.0.0.1:18086/break" >/dev/null
+answer 18087 /crash >/dev/null
+told '"event":"app_down"' 90
+told 'st-frail is down on'
+inside "$FRAIL" m status || die "\`merkeb status\` failed"
+expect "CRASHED"
+# What broke it is mended: it comes back by itself, and that is told.
+remote "curl -s --max-time 10 -X POST http://127.0.0.1:18086/mend" >/dev/null
+told '"event":"app_recovered"' 60
+[ "$(answer 18087 /)" = "frail" ] || die "the app did not come back"
+[ "$(times_told '"event":"app_down"')" = "1" ] || die "the app going down was told more than once"
+[ "$(times_told '"event":"app_recovered"')" = "1" ] || die "the app coming back was told more than once"
+
+step "Being told when a server goes offline, and when it is back"
+remote "systemctl stop merkeb-agent"
+told '"event":"server_offline"' 60
+told 'Its apps cannot be watched until it is back'
+# Its apps keep running meanwhile.
+[ "$(answer 18087 /)" = "frail" ] || die "the app stopped with the agent"
+remote "systemctl start merkeb-agent"
+told '"event":"server_online"' 36
+[ "$(times_told '"event":"server_offline"')" = "1" ] || die "the server going offline was told more than once"
+# Nothing else was made of it: no app went down for it.
+[ "$(times_told '"event":"app_down"')" = "1" ] || die "an app was told to be down while only the agent was away"
+m alerts || die "\`merkeb alerts\` failed"
+case "$said" in *"did not arrive"*) die "a message did not arrive" ;; esac
+
+m alerts test || die "\`merkeb alerts test\` failed"
+[ "$(times_told '"event":"test"')" = "2" ] || die "the test message did not arrive"
+m alerts remove hook || die "could not remove the alert"
+m alerts || die "\`merkeb alerts\` failed"
+expect "You are not told"
+inside "$FRAIL" m delete --yes || die "could not delete the app that went down"
+
 # ── The dashboard ──────────────────────────────────────────────────────────
 # Where a browser and scripts/dashboard-test.mjs can be run (DASHBOARD_TEST).
 if [ "${DASHBOARD_TEST:-}" = "yes" ]; then
@@ -330,7 +469,7 @@ EOF
 
     step "The dashboard, clicked through in a browser"
     open_dashboard "$MERKEB_HOME" 4790
-    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash node "$HERE/dashboard-test.mjs"; then
+    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
         close_dashboard 4790
         die "the dashboard does not work"
     fi
@@ -343,12 +482,13 @@ EOF
     MERKEB_HOME="$WORK/user-home" m login -u st-user --server "$server" --ca-cert "$runner/server.pem" \
         || die "the user could not log in"
     open_dashboard "$WORK/user-home" 4791
-    if ! DASHBOARD_URL="$dashboard_url" ROLE=user node "$HERE/dashboard-test.mjs"; then
+    if ! DASHBOARD_URL="$dashboard_url" ROLE=user HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
         close_dashboard 4791
         die "the dashboard of a user does not work"
     fi
     close_dashboard 4791
 fi
+inside "$HOOK" m delete --yes || die "could not delete the receiver of alerts"
 
 # ── After a restart, without the control server ────────────────────────────
 step "The apps come back after a restart while the control server is down"

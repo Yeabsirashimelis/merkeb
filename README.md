@@ -81,6 +81,9 @@ $ merkeb deploy
 - **Logs** streamed to your terminal with `merkeb logs -f`.
 - **Memory and processor use** of each app, kept for a week:
   `merkeb metrics`, and drawn in the dashboard.
+- **Alerts** in Slack, Discord, Telegram, ntfy or at any webhook
+  when an app goes down, a release does not start, or a server goes
+  offline, and again when it is back: `merkeb alerts add`.
 - **Static sites** served straight from the build output.
 - **Several servers and several users**. Each user sees only their own
   apps and databases, deploys only to the servers they were let onto, and
@@ -209,6 +212,7 @@ have 100 domains.
 | `merkeb user add -u name` / `list` / `password` / `remove` | Accounts (administrators only) |
 | `merkeb audit [-n 50] [--user name]` | Who did what (administrators only) |
 | `merkeb login` / `logout` / `whoami` / `password` | Your session and your password |
+| `merkeb alerts` / `add [address]` / `test [name]` / `remove name` | Where you are told when an app or a server goes down |
 | `merkeb token create name` / `list` / `remove` | Access tokens for scripts and CI, given as `MERKEB_TOKEN` |
 | `merkeb version` / `upgrade` | Show versions; update the CLI |
 
@@ -343,6 +347,51 @@ the week. CPU is the share of one processor: 200% is two kept busy. Where
 the app was not running the chart is empty. The dashboard draws the same
 readings. An app on a server whose agent was started by hand has none.
 
+### Alerts
+
+```console
+$ merkeb alerts add
+Address of the webhook (not shown):
+✔ Alert 'discord' added: a test message arrived at discord.com (discord).
+```
+
+Give it the address of a webhook, and you are told there when
+
+- an app is **down**: it stopped and could not be started again, five
+  times in a row;
+- a **release did not start**, and the one before keeps answering;
+- an app **stopped by itself and was started again** (at most once an
+  hour for each app);
+- it is **running again**;
+- a **server goes offline**, and when it is back.
+
+The kind of address is told from the address itself:
+
+| Address | What is sent |
+|---|---|
+| Slack incoming webhook (`hooks.slack.com/…`) | `{"text": …}` |
+| Discord webhook (`discord.com/api/webhooks/…`) | `{"content": …}` |
+| Telegram: `https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>` | the text, to that chat |
+| An ntfy topic (`https://ntfy.sh/<topic>`) | the text |
+| Anything else | JSON: `event`, `app`, `server`, `text`, `at` |
+
+`--format slack` (or `discord`, `telegram`, `ntfy`, `json`) says
+it for an address that does not tell, such as your own ntfy or Mattermost.
+The `event` is one of `app_down`, `release_failed`, `app_restarted`,
+`app_recovered`, `server_offline`, `server_online` and `test`.
+
+A test message is sent first, and the alert is added only when it arrived.
+Whoever has the address can post there, so it is asked for without being
+shown (or read from `MERKEB_ALERT_URL`), kept sealed on the server, and
+never shown again: `merkeb alerts` lists the host only, and when a message
+last arrived. A message that is refused is tried again for about an hour.
+
+You are told about your own apps and the servers they run on. An
+administrator is also told about every server, and with `--all` about
+everybody's apps. The address has to be `https://` and outside the server
+and its network, unless an administrator adds it. An app that was stopped
+with `merkeb stop` is not down, and nothing is said about it.
+
 ### The dashboard
 
 `merkeb dashboard` opens your apps, databases and servers in the browser:
@@ -362,6 +411,8 @@ $ merkeb dashboard
 - **Databases**: status, the apps that use each, its backups; back up now,
   put a backup back, delete.
 - **Servers**: which are online, what they run, when they were last heard.
+- **Alerts**: where you are told when something goes down; add one, send
+  a test, remove it.
 - **Activity** (administrators): who did what.
 
 What cannot be undone asks for the name to be typed first. Deploying stays

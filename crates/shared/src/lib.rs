@@ -202,6 +202,40 @@ pub struct CreateToken {
     pub name: String,
 }
 
+/// A place to be told when an app or a server goes down.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NewAlert {
+    /// What to call it. Without one it is called after its kind.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The address that takes the messages: a webhook.
+    pub url: String,
+    /// What it is sent: slack, discord, telegram, ntfy or json.
+    /// Without one it is told from the address.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// For an administrator: the apps of everybody, not only their own.
+    #[serde(default)]
+    pub everything: bool,
+}
+
+/// An alert as it is listed: without its address, which is a secret.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct AlertInfo {
+    pub name: String,
+    pub kind: String,
+    /// The host of the address.
+    pub host: String,
+    pub everything: bool,
+    pub created_at: DateTime<Utc>,
+    /// When a message last arrived there.
+    pub last_ok: Option<DateTime<Utc>>,
+    /// Why the last one did not, if it did not.
+    pub last_error: Option<String>,
+    /// Messages that are still being tried.
+    pub waiting: i64,
+}
+
 /// An access token as it is listed: without the token itself.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct TokenInfo {

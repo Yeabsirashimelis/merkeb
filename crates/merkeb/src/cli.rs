@@ -176,6 +176,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Be told when an app or a server goes down: in Slack, Discord,
+    /// Telegram, ntfy, or at any address that takes a POST
+    Alerts {
+        #[command(subcommand)]
+        action: Option<AlertAction>,
+    },
     /// Show who you are logged in as
     Whoami,
 
@@ -552,6 +558,33 @@ pub enum TokenAction {
     /// List your tokens and when each was last used
     List,
     /// Remove a token. Whatever used it stops working
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlertAction {
+    /// List your alerts and when a message last arrived at each
+    List,
+    /// Add an alert. A test message is sent first, and it is added only
+    /// when that arrived
+    Add {
+        /// The webhook's address. Whoever has it can post there: leave it
+        /// out to be asked for it, or put it in MERKEB_ALERT_URL
+        url: Option<String>,
+        /// What to call it. Without a name it is called after its kind
+        #[arg(long)]
+        name: Option<String>,
+        /// What the address takes, when it cannot be told from it: slack,
+        /// discord, telegram, ntfy or json
+        #[arg(long)]
+        format: Option<String>,
+        /// For an administrator: be told about everybody's apps
+        #[arg(long)]
+        all: bool,
+    },
+    /// Send a test message to one alert, or to all of yours
+    Test { name: Option<String> },
+    /// Remove an alert
     Remove { name: String },
 }
 

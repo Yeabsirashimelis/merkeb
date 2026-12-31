@@ -831,6 +831,59 @@ function serversView(main) {
   });
 }
 
+// ── Alerts ──────────────────────────────────────────────────────────────────
+function alertsView(main) {
+  const list = table("alerts", ["Name", "Kind", "Where", "For", "Last message", ">"],
+    "You are not told when an app or a server goes down. Add an address below.");
+  // Whoever has the address can post there: it is typed without being shown.
+  const address = el("input", { name: "address", type: "password", placeholder: "Address of a webhook: https://…", "aria-label": "Address of the webhook", autocomplete: "off", "data-test": "alert-address" });
+  const name = el("input", { name: "name", placeholder: "Name (optional)", "aria-label": "Name", autocomplete: "off", spellcheck: "false", style: "flex: 0 1 180px", "data-test": "alert-name" });
+  const all = el("input", { type: "checkbox", id: "alert-all", "data-test": "alert-all" });
+  const add = el("button", { class: "primary", "data-test": "add-alert" }, "Add");
+  let refresh = () => {};
+  const form = el("form", { class: "row", onsubmit: (event) => {
+    event.preventDefault();
+    act(add, async () => {
+      const url = address.value.trim();
+      if (!/^https?:\/\/\S+$/.test(url)) throw new Error("That is not an address. It starts with https://");
+      const added = await api("POST", "/alerts", { url, name: name.value.trim() || null, everything: all.checked });
+      address.value = ""; name.value = ""; all.checked = false;
+      say(`A test message arrived at ${added.host}: the alert ${added.name} was added`);
+      await refresh();
+    });
+  } }, address, name, session.is_admin && el("label", { for: "alert-all", style: "align-self:center" }, all, " Everybody's apps"), add);
+  list.panel.append(form);
+  main.append(el("h1", null, "Alerts"),
+    el("p", { class: "dim" }, "Where you are told when an app goes down, does not start after a deploy, keeps being restarted, or is back, and when a server goes offline."),
+    list.panel,
+    el("p", { class: "note" }, "A webhook of Slack, Discord or Telegram, an ntfy topic, or any address that takes a POST, which is sent JSON. A test message is sent first, and the alert is added only when that arrived. The address is kept sealed and never shown again."));
+  refresh = async () => {
+    const alerts = await get("/alerts");
+    list.fill(alerts.map((alert) => {
+      const test = el("button", { class: "small", "data-test": `test-alert-${alert.name}`, onclick: () => act(test, async () => {
+        await api("POST", `/alerts/${alert.name}/test`);
+        say(`A test message was sent to ${alert.name}`);
+        await refresh();
+      }) }, "Send a test");
+      const drop = el("button", { class: "small danger", "data-test": `remove-alert-${alert.name}`, onclick: () => act(drop, async () => {
+        if (!await ask({ title: `Remove ${alert.name}?`, text: `Nothing is sent to ${alert.host} any more.`, action: "Remove", danger: true })) return;
+        await api("DELETE", `/alerts/${alert.name}`);
+        say(`The alert ${alert.name} was removed`);
+        await refresh();
+      }) }, "Remove");
+      return el("tr", { "data-alert": alert.name },
+        el("td", null, el("b", null, alert.name)),
+        el("td", null, alert.kind),
+        el("td", { class: "mono" }, alert.host),
+        el("td", null, alert.everything ? "everybody's apps" : "your apps"),
+        el("td", null, alert.last_ok ? time(alert.last_ok) : "never",
+          alert.last_error && el("div", { class: "bad", style: "font-size:13px", "data-test": "alert-error" }, `The last one did not arrive: ${alert.last_error}`)),
+        el("td", { class: "right" }, el("div", { class: "actions", style: "margin:0;justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap" }, test, drop)));
+    }));
+  };
+  every(5000, () => refresh());
+}
+
 // ── Who did what ────────────────────────────────────────────────────────────
 function activityView(main) {
   const list = table("activity", ["When", "Who", "What", "Result", "From"], "Nothing has been done yet.");
@@ -857,6 +910,7 @@ const ROUTES = [
   [/^#\/databases$/, databasesView, "databases"],
   [/^#\/databases\/([a-z0-9_-]+)$/, databaseView, "databases"],
   [/^#\/servers$/, serversView, "servers"],
+  [/^#\/alerts$/, alertsView, "alerts"],
   [/^#\/activity$/, activityView, "activity"],
 ];
 let session = null;
@@ -867,7 +921,7 @@ function show() {
   const found = ROUTES.map(([pattern, view, section]) => [pattern.exec(location.hash), view, section]).find(([match]) => match);
   if (!found || (found[2] === "activity" && !session.is_admin)) { location.hash = "#/apps"; return; }
   const [match, view, section] = found;
-  const places = [["apps", "Apps"], ["databases", "Databases"], ["servers", "Servers"]];
+  const places = [["apps", "Apps"], ["databases", "Databases"], ["servers", "Servers"], ["alerts", "Alerts"]];
   if (session.is_admin) places.push(["activity", "Activity"]);
   $("nav").replaceChildren(...places.map(([place, label]) =>
     el("a", { href: `#/${place}`, class: place === section ? "here" : null }, label)));

@@ -180,7 +180,12 @@ fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(
         (method.as_str(), parts.as_slice()),
-        ("GET", ["apps" | "databases" | "servers" | "audit"])
+        (
+            "GET",
+            ["apps" | "databases" | "servers" | "audit" | "alerts"]
+        ) | ("POST", ["alerts"])
+            | ("POST", ["alerts", _, "test"])
+            | ("DELETE", ["alerts", _])
             | ("GET" | "DELETE", ["apps" | "databases", _])
             | (
                 "GET",

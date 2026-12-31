@@ -353,7 +353,7 @@ pub enum DbAction {
         /// Server to create it on
         #[arg(short, long)]
         server: Option<String>,
-        /// The kind of database: postgres (the default) or mysql
+        /// The kind of database: postgres (the default), mysql, mongodb or redis
         #[arg(short, long, value_name = "KIND")]
         engine: Option<String>,
     },
@@ -391,7 +391,7 @@ pub enum DbAction {
         /// Start of the backup's id, from `merkeb db backups`
         #[arg(long, conflicts_with = "file")]
         backup: Option<String>,
-        /// A dump on this computer: from `merkeb db download`, `pg_dump`, `mysqldump`, or SQL
+        /// A dump on this computer: from `merkeb db download`, `pg_dump`, `mysqldump`, `mongodump --archive`, SQL, or a Redis `dump.rdb`
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
         /// Stop a restore that was asked for and has not replaced anything yet

@@ -789,7 +789,7 @@ function databasesView(main) {
     databases.sort((a, b) => a.name.localeCompare(b.name));
     list.fill(databases.map((db) => el("tr", { "data-database": db.name },
       el("td", null, el("a", { href: `#/databases/${db.name}` }, el("b", null, db.name))),
-      el("td", { "data-test": `kind-${db.name}` }, db.engine === "mysql" ? "MySQL" : "PostgreSQL"),
+      el("td", { "data-test": `kind-${db.name}` }, { mysql: "MySQL", redis: "Redis", mongodb: "MongoDB" }[db.engine] || "PostgreSQL"),
       el("td", null, badge(db.status)),
       el("td", null, db.server),
       el("td", null, db.apps.length ? db.apps.join(", ") : el("span", { class: "dim" }, "no app")),

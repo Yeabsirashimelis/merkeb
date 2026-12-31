@@ -528,6 +528,385 @@ m db delete st_other_mysql --yes || die "the second MySQL database could not be 
 [ "$(maria "SELECT COUNT(*) FROM merkeb.owned WHERE name = 'st_other_mysql'")" = "0" ] \
     || die "a deleted MySQL database is still written down as merkeb's"
 
+step "An app that asks for Redis gets one of its own"
+# Whether this machine had a Redis before merkeb: one that was there stays.
+had_redis="$(remote 'command -v redis-server || command -v valkey-server || true')"
+CACHE="$WORK/st-cache"
+mkdir -p "$CACHE"
+cat > "$CACHE/server.py" <<'EOF'
+import http.server, os, subprocess
+
+CLIENT = 'c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli; exec "$c" -u "$REDIS_URL" --no-auth-warning "$@"'
+
+def redis(*words):
+    asked = subprocess.run(["sh", "-c", CLIENT, "sh", *words], capture_output=True, text=True)
+    return asked.stdout.strip() if asked.returncode == 0 else "-"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        env = os.environ
+        same = env["REDIS_URL"].endswith("@%s:%s" % (env["REDIS_HOST"], env["REDIS_PORT"]))
+        body = "deploys=%s greeting=%s url=%s names=%s database_url=%s" % (
+            redis("GET", "deploys"),
+            redis("GET", "greeting"),
+            env["REDIS_URL"].split(":")[0],
+            "agree" if same and env["REDIS_PASSWORD"] in env["REDIS_URL"] else "differ",
+            "yes" if "DATABASE_URL" in env else "no")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$CACHE/setup.sh" <<'EOF'
+set -e
+c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli
+"$c" -u "$REDIS_URL" --no-auth-warning INCR deploys >/dev/null
+"$c" -u "$REDIS_URL" --no-auth-warning SET greeting hello >/dev/null
+EOF
+cat > "$CACHE/merkeb.toml" <<'EOF'
+name = "st-cache"
+runtime = "system"
+command = "python3 server.py"
+release = "sh setup.sh"
+database = "redis"
+port = 18090
+EOF
+inside "$CACHE" m deploy || die "the app with Redis did not deploy"
+expect "Creating the Redis database 'st_cache_redis'"
+expect "Database 'st_cache_redis' is ready. The app is given its address as REDIS_URL"
+# Redis is kept beside a database, not in the place of one.
+CACHED="deploys=1 greeting=hello url=redis names=agree database_url=no"
+[ "$(answer 18090 /)" = "$CACHED" ] || die "the app with Redis answers: $(answer 18090 /)"
+m db list || die "could not list databases"
+expect "st_cache_redis"
+expect "redis"
+
+# What is on the machine for a Redis database: its settings, a line of
+# them, and a command put to it with or without its password.
+conf_of() { remote "grep -l \"database '$1'\" /var/lib/merkeb/agent/redis/*/redis.conf" || true; }
+set_of() { remote "sed -n 's/^$2 //p' '$(conf_of "$1")'" || true; }
+redis_cli='c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli'
+asked() { remote "$redis_cli; REDISCLI_AUTH='$(set_of "$1" requirepass)' \"\$c\" -h 127.0.0.1 -p '$(set_of "$1" port)' $2 2>&1" || true; }
+# Wait until the app with Redis answers what it should.
+cache_answers() {
+    for _ in $(seq 1 40); do
+        [ "$(answer 18090 /)" != "$1" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
+port="$(set_of st_cache_redis port)"
+[ -n "$port" ] || die "the Redis database has no settings on the machine"
+# It listens to this machine only, wants its password, and is not the one
+# the system starts for everybody.
+remote "ss -ltnH | grep -E ':$port\b' | grep -vqE '127\.0\.0\.1:$port' && exit 1; ss -ltnH | grep -qE '127\.0\.0\.1:$port'" \
+    || die "the Redis database does not listen on 127.0.0.1 alone: $(remote "ss -ltnH | grep $port" || true)"
+case "$(remote "$redis_cli; \"\$c\" -h 127.0.0.1 -p $port GET greeting 2>&1" || true)" in
+    *NOAUTH*) ;;
+    *) die "the Redis database answers without its password" ;;
+esac
+[ "$(asked st_cache_redis 'GET greeting')" = "hello" ] || die "the Redis database does not answer with its password"
+if [ -z "$had_redis" ]; then
+    remote "! ss -ltnH | grep -qE ':6379\b'" || die "a Redis open to everybody was left running on port 6379"
+fi
+# It runs as a user of its own, and its password is not for others to read.
+owner="$(remote "ps -o user:32= -p \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\"" || true)"
+case "$owner" in
+    mkb-*) ;;
+    *) die "the Redis database runs as '$owner', not as a user of its own" ;;
+esac
+remote "! runuser -u nobody -- cat '$(conf_of st_cache_redis)' >/dev/null 2>&1" \
+    || die "the settings of the Redis database, password included, can be read by anybody"
+# Whoever has the password can ask Redis to write its files elsewhere:
+# the old way from a Redis to the machine it runs on. There is nowhere.
+data="$(set_of st_cache_redis dir)"
+for target in /etc /usr/local/bin /root /var/lib/merkeb /var/spool/cron; do
+    asked st_cache_redis "CONFIG SET dir $target" >/dev/null
+    asked st_cache_redis "CONFIG SET dbfilename st-escape" >/dev/null
+    asked st_cache_redis "SAVE" >/dev/null
+    remote "[ ! -e $target/st-escape ]" || die "the Redis database wrote a file into $target"
+done
+asked st_cache_redis "CONFIG SET dir $data" >/dev/null
+asked st_cache_redis "CONFIG SET dbfilename dump.rdb" >/dev/null
+asked st_cache_redis "SAVE" >/dev/null
+[ "$(asked st_cache_redis 'CONFIG GET dir' | tail -n 1)" = "$data" ] || die "the Redis database is not back in its own directory"
+
+# Killed, it comes back by itself with what it held.
+sleep 2
+remote "kill -9 \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\""
+cache_answers "$CACHED" || die "after its Redis was killed the app answers: $(answer 18090 /)"
+
+step "A Redis database is backed up and restored"
+m db backup st_cache_redis --download "$WORK/redis-before.rdb" || die "the Redis backup could not be downloaded"
+[ "$(head -c 5 "$WORK/redis-before.rdb")" = "REDIS" ] || die "the Redis backup is not a snapshot"
+# A second release: its release command counts one more, after a copy.
+echo '# again' >> "$CACHE/server.py"
+inside "$CACHE" m deploy || die "the app with Redis did not deploy a second time"
+MOVED="deploys=2 greeting=hello url=redis names=agree database_url=no"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "after its second release the app with Redis answers: $(answer 18090 /)"
+m db backups st_cache_redis || die "could not list the backups of the Redis database"
+expect "before v2 of st-cache"
+
+# What is no snapshot is refused before anything is stopped: SQL, a dump
+# of another kind of database, and a snapshot that breaks off.
+refused db restore st_cache_redis --file "$WORK/words.sql" --yes
+expect "is not a Redis dump"
+expect "Nothing was changed"
+refused db restore st_cache_redis --file "$WORK/mysql-before.sql.gz" --yes
+expect "is not a Redis dump"
+head -c 40 "$WORK/redis-before.rdb" > "$WORK/redis-cut.rdb"
+refused db restore st_cache_redis --file "$WORK/redis-cut.rdb" --yes
+expect "is not a snapshot this server's Redis can read"
+expect "Nothing was changed"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "a refused restore changed the Redis database: $(answer 18090 /)"
+# And a snapshot is not taken for a dump of the other kinds.
+refused db restore st_both --file "$WORK/redis-before.rdb" --yes
+expect "Nothing was changed"
+refused db restore st_both_mysql --file "$WORK/redis-before.rdb" --yes
+expect "Nothing was changed"
+
+m db restore st_cache_redis --file "$WORK/redis-before.rdb" --yes || die "the Redis backup was not restored"
+cache_answers "$CACHED" || die "after the Redis restore the app answers: $(answer 18090 /)"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+[ -n "$undo" ] || die "the Redis restore did not say how to undo it"
+m db restore st_cache_redis --backup "$undo" --yes || die "the Redis restore could not be undone"
+cache_answers "$MOVED" || die "after undoing the Redis restore the app answers: $(answer 18090 /)"
+# What was restored is kept like anything else: every write is logged
+# again, so it is still there after the server is killed.
+[ "$(set_of st_cache_redis appendonly)" = "yes" ] || die "after a restore the Redis database no longer logs its writes"
+asked st_cache_redis "SET after-restore kept" >/dev/null
+sleep 2
+remote "kill -9 \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\""
+cache_answers "$MOVED" || die "after a restore and a kill the app with Redis answers: $(answer 18090 /)"
+[ "$(asked st_cache_redis 'GET after-restore')" = "kept" ] || die "a write made after a restore was lost when Redis was killed"
+
+# One whose service and user are gone, as after merkeb was taken off the
+# machine with the data kept and set up again, is given them back.
+unit="$(remote "systemctl list-units --plain --no-legend 'merkeb-redis-*' | awk '{print \$1}' | head -n 1")"
+remote "systemctl disable --now '$unit' >/dev/null 2>&1; rm -f '/etc/systemd/system/$unit'; systemctl daemon-reload; userdel '$owner'"
+cache_answers "$MOVED" || die "a Redis database that lost its service did not come back: $(answer 18090 /)"
+[ "$(asked st_cache_redis 'GET after-restore')" = "kept" ] || die "a Redis database that lost its service came back without its data"
+
+# A second one is another server: its own port, its own password, and
+# nothing of the first in it. Deleted, nothing of it is left.
+m db create st_other_redis --engine redis || die "a second Redis database could not be created"
+other_port="$(set_of st_other_redis port)"
+[ -n "$other_port" ] && [ "$other_port" != "$port" ] || die "two Redis databases share the port '$other_port'"
+[ "$(set_of st_other_redis requirepass)" != "$(set_of st_cache_redis requirepass)" ] || die "two Redis databases share a password"
+[ "$(asked st_other_redis 'DBSIZE')" = "0" ] || die "a new Redis database is not empty: $(asked st_other_redis 'DBSIZE')"
+other_dir="$(dirname "$(conf_of st_other_redis)")"
+m db delete st_other_redis --yes || die "the second Redis database could not be deleted"
+remote "[ ! -e '$other_dir' ] && ! ss -ltnH | grep -qE ':$other_port\b' && [ \"\$(systemctl list-units --all --plain --no-legend 'merkeb-redis-*' | grep -vc not-found)\" = 1 ] && [ \"\$(ls /etc/systemd/system/merkeb-redis-*.service | wc -l)\" = 1 ]" \
+    || die "a deleted Redis database left its files, its service or its port behind"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "deleting another Redis database changed this one: $(answer 18090 /)"
+
+step "An app that asks for MongoDB gets a database in merkeb's own MongoDB"
+DOCS="$WORK/st-docs"
+mkdir -p "$DOCS"
+cat > "$DOCS/server.py" <<'EOF'
+import http.server, os, subprocess
+
+SHELL = "/usr/local/lib/merkeb/mongodb/bin/mongosh"
+
+def mongo(script):
+    asked = subprocess.run([SHELL, os.environ["MONGODB_URI"], "--quiet", "--norc", "--eval", script],
+                           capture_output=True, text=True)
+    return asked.stdout.strip() if asked.returncode == 0 else "-"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        env = os.environ
+        same = all(env[name] == env["MONGODB_URI"] for name in ("MONGO_URL", "MONGO_URI", "DATABASE_URL"))
+        body = "visits=%s first=%s names=%s" % (
+            mongo("print(db.visits.countDocuments())"),
+            env["DATABASE_URL"].split(":")[0],
+            "agree" if same and env["MONGODB_DATABASE"] == env["MONGODB_USER"] else "differ")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$DOCS/setup.sh" <<'EOF'
+set -e
+/usr/local/lib/merkeb/mongodb/bin/mongosh "$MONGODB_URI" --quiet --norc --eval '
+  db.visits.insertOne({ at: new Date() });
+  db.visits.createIndex({ at: 1 }, { name: "by_time" });'
+EOF
+cat > "$DOCS/merkeb.toml" <<'EOF'
+name = "st-docs"
+runtime = "system"
+command = "python3 server.py"
+release = "sh setup.sh"
+database = "mongodb"
+port = 18091
+EOF
+inside "$DOCS" m deploy || die "the app with MongoDB did not deploy"
+expect "Creating the MongoDB database 'st_docs_mongodb'"
+expect "Database 'st_docs_mongodb' is ready. The app is given its address as DATABASE_URL and as MONGODB_URI"
+# Wait until the app with MongoDB answers what it should: its shell
+# takes a moment to start.
+docs_answer() {
+    for _ in $(seq 1 40); do
+        [ "$(answer 18091 /)" != "$1" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+ONCE="visits=1 first=mongodb names=agree"
+docs_answer "$ONCE" || die "the app with MongoDB answers: $(answer 18091 /)"
+m db list || die "could not list databases"
+expect "st_docs_mongodb"
+expect "mongodb"
+
+# Put a script to MongoDB on the machine: as merkeb's own user, as the
+# user of a database, or as nobody.
+mongosh=/usr/local/lib/merkeb/mongodb/bin/mongosh
+mongo_port="$(remote "sed -n 's/^port=//p' /etc/merkeb/mongodb")"
+[ -n "$mongo_port" ] || die "MongoDB's settings are not on the machine"
+as_merkeb() {
+    remote "MERKEB_URI=\"mongodb://merkeb:\$(sed -n 's/^password=//p' /etc/merkeb/mongodb)@127.0.0.1:$mongo_port/admin\" $mongosh --nodb --quiet --norc --eval 'const server = new Mongo(process.env.MERKEB_URI); $1'" || true
+}
+as_user() { remote "MERKEB_URI='$1' $mongosh --nodb --quiet --norc --eval 'const server = new Mongo(process.env.MERKEB_URI); $2'"; }
+docs_uri="$(cd "$WORK" && "$MERKEB" db url st_docs_mongodb 2>/dev/null </dev/null | grep -o 'mongodb://[^ ]*' | head -n 1)"
+[ -n "$docs_uri" ] || die "merkeb did not say where the MongoDB database is"
+
+# It listens to this machine only, and lets nobody in without a password.
+remote "ss -ltnH | grep -E ':$mongo_port\b' | grep -vqE '127\.0\.0\.1:$mongo_port' && exit 1; ss -ltnH | grep -qE '127\.0\.0\.1:$mongo_port'" \
+    || die "MongoDB does not listen on 127.0.0.1 alone: $(remote "ss -ltnH | grep $mongo_port" || true)"
+if remote "$mongosh --host 127.0.0.1 --port $mongo_port --quiet --norc --eval 'print(db.getSiblingDB(\"st_docs_mongodb\").visits.countDocuments())'" >/dev/null 2>&1; then
+    die "MongoDB answers without a login"
+fi
+# The user of a database reads and writes that database, and nothing else:
+# not what merkeb keeps, not another database, not the users.
+[ "$(as_user "$docs_uri" 'print(server.getDB("st_docs_mongodb").visits.countDocuments())')" = "1" ] \
+    || die "the user of the MongoDB database cannot read it"
+for reach in \
+    'server.getDB("merkeb").owned.find().toArray()' \
+    'server.getDB("admin").system.users.find().toArray()' \
+    'server.getDB("st_stranger").things.insertOne({ a: 1 })' \
+    'server.getDB("st_docs_mongodb").createUser({ user: "st_made", pwd: "x", roles: [{ role: "readWrite", db: "st_stranger" }] })' \
+    'server.getDB("admin").runCommand({ listDatabases: 1 }).databases.forEach((d) => { if (d.name !== "st_docs_mongodb") throw new Error("sees " + d.name); }); throw new Error("only its own")'; do
+    said_reach="$(as_user "$docs_uri" "$reach" 2>&1)" && die "the user of a MongoDB database got through with: $reach"
+    case "$said_reach" in
+        *"not authorized"* | *"requires authentication"* | *"only its own"* | *"Unauthorized"*) ;;
+        *) die "the user of a MongoDB database was turned down for another reason ($reach): $said_reach" ;;
+    esac
+done
+# Apps get transactions: MongoDB gives them to a replica set only.
+[ "$(as_user "$docs_uri" 'const session = server.startSession(); session.startTransaction(); session.getDatabase("st_docs_mongodb").visits.insertOne({ undone: true }); session.abortTransaction(); print(server.getDB("st_docs_mongodb").visits.countDocuments())' 2>&1 | tail -n 1)" = "1" ] \
+    || die "an app cannot use a transaction in its MongoDB database"
+# It runs as a user of its own, and its password is not for others to read.
+mongo_owner="$(remote "ps -o user:32= -p \"\$(ss -ltnpH | sed -n 's/.*:$mongo_port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\"" || true)"
+[ "$mongo_owner" = "merkeb-mongodb" ] || die "MongoDB runs as '$mongo_owner', not as a user of its own"
+remote "! runuser -u nobody -- cat /etc/merkeb/mongodb >/dev/null 2>&1 && ! runuser -u nobody -- ls /var/lib/merkeb/mongodb >/dev/null 2>&1" \
+    || die "MongoDB's password or its files can be read by anybody"
+
+# Killed, it comes back by itself with what it held.
+remote "kill -9 \"\$(ss -ltnpH | sed -n 's/.*:$mongo_port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\""
+docs_answer "$ONCE" || die "after MongoDB was killed the app answers: $(answer 18091 /)"
+
+step "A MongoDB database is backed up and restored"
+m db backup st_docs_mongodb --download "$WORK/mongo-before.archive.gz" || die "the MongoDB backup could not be downloaded"
+[ "$(gzip -dc "$WORK/mongo-before.archive.gz" | head -c 4 | od -An -tx1 | tr -d ' \n')" = "6de29981" ] \
+    || die "the MongoDB backup is not a gzipped archive of mongodump"
+# A second release: its release command counts one more, after a copy.
+echo '# again' >> "$DOCS/server.py"
+inside "$DOCS" m deploy || die "the app with MongoDB did not deploy a second time"
+TWICE="visits=2 first=mongodb names=agree"
+docs_answer "$TWICE" || die "after its second release the app with MongoDB answers: $(answer 18091 /)"
+m db backups st_docs_mongodb || die "could not list the backups of the MongoDB database"
+expect "before v2 of st-docs"
+
+# What is no archive is refused, and so is one that breaks off: it is
+# tried out beside the database first.
+refused db restore st_docs_mongodb --file "$WORK/words.sql" --yes
+expect "is not a MongoDB dump"
+expect "Nothing was changed"
+refused db restore st_docs_mongodb --file "$WORK/redis-before.rdb" --yes
+expect "is not a MongoDB dump"
+{ printf '\155\342\231\201'; head -c 300 /dev/urandom; } | gzip > "$WORK/mongo-broken.archive.gz"
+refused db restore st_docs_mongodb --file "$WORK/mongo-broken.archive.gz" --yes
+expect "could not be loaded"
+expect "Nothing was changed"
+docs_answer "$TWICE" || die "a refused restore changed the MongoDB database: $(answer 18091 /)"
+# And an archive is not taken for a dump of the other kinds.
+refused db restore st_both --file "$WORK/mongo-before.archive.gz" --yes
+expect "Nothing was changed"
+refused db restore st_cache_redis --file "$WORK/mongo-before.archive.gz" --yes
+expect "is not a Redis dump"
+
+m db restore st_docs_mongodb --file "$WORK/mongo-before.archive.gz" --yes || die "the MongoDB backup was not restored"
+docs_answer "$ONCE" || die "after the MongoDB restore the app answers: $(answer 18091 /)"
+[ "$(as_merkeb 'print(server.getDB("st_docs_mongodb").visits.getIndexes().map((i) => i.name).sort().join(","))')" = "_id_,by_time" ] \
+    || die "the MongoDB restore lost an index"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+[ -n "$undo" ] || die "the MongoDB restore did not say how to undo it"
+m db restore st_docs_mongodb --backup "$undo" --yes || die "the MongoDB restore could not be undone"
+docs_answer "$TWICE" || die "after undoing the MongoDB restore the app answers: $(answer 18091 /)"
+
+# A dump from elsewhere: of a database with another name, not gzipped,
+# with a second collection. It goes into this database all the same.
+as_merkeb 'const there = server.getDB("st_elsewhere"); there.visits.insertMany([{ n: 1 }, { n: 2 }, { n: 3 }]); there.extra.insertOne({ kept: true })' >/dev/null
+remote "umask 077; printf 'uri: \"mongodb://merkeb:%s@127.0.0.1:$mongo_port/?authSource=admin\"\n' \"\$(sed -n 's/^password=//p' /etc/merkeb/mongodb)\" > /root/st-mongo-login; /usr/local/lib/merkeb/mongodb/bin/mongodump --config=/root/st-mongo-login --db=st_elsewhere --archive=/root/st-elsewhere.archive --quiet; rm -f /root/st-mongo-login" \
+    || die "could not make a MongoDB dump of another database"
+remote "base64 -w0 /root/st-elsewhere.archive; rm -f /root/st-elsewhere.archive" | base64 -d > "$WORK/mongo-elsewhere.archive"
+as_merkeb 'server.getDB("st_elsewhere").dropDatabase()' >/dev/null
+m db restore st_docs_mongodb --file "$WORK/mongo-elsewhere.archive" --yes || die "the MongoDB dump from elsewhere was not restored"
+docs_answer "visits=3 first=mongodb names=agree" || die "after the dump from elsewhere the app answers: $(answer 18091 /)"
+[ "$(as_merkeb 'print(server.getDB("st_docs_mongodb").extra.countDocuments() + ":" + server.getDB("admin").runCommand({ listDatabases: 1 }).databases.map((d) => d.name).filter((n) => n === "st_elsewhere" || n.includes("_mkb_")).length)')" = "1:0" ] \
+    || die "the dump from elsewhere went somewhere else, or a restore left its working copy behind"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+m db restore st_docs_mongodb --backup "$undo" --yes || die "the second MongoDB restore could not be undone"
+docs_answer "$TWICE" || die "in the end the app with MongoDB answers: $(answer 18091 /)"
+[ "$(as_merkeb 'print(server.getDB("st_docs_mongodb").getCollectionNames().sort().join(","))')" = "visits" ] \
+    || die "a MongoDB restore kept a collection of what it replaced"
+[ "$(as_merkeb 'print(server.getDB("admin").system.users.countDocuments({ user: /_mkb_/ }))')" = "0" ] \
+    || die "a MongoDB restore left its working user behind"
+
+# A second one has its own user, and a name is one kind of database only.
+m db create st_other_mongodb --engine mongodb || die "a second MongoDB database could not be created"
+refused db create st_other_mongodb --engine postgres
+expect "is a MongoDB one"
+other_uri="$(cd "$WORK" && "$MERKEB" db url st_other_mongodb 2>/dev/null </dev/null | grep -o 'mongodb://[^ ]*' | head -n 1)"
+said_reach="$(as_user "$other_uri" 'server.getDB("st_docs_mongodb").visits.find().toArray()' 2>&1)" \
+    && die "the user of one MongoDB database reads another"
+case "$said_reach" in *"not authorized"*) ;; *) die "one MongoDB database was closed to another's user for another reason: $said_reach" ;; esac
+m db delete st_other_mongodb --yes || die "the second MongoDB database could not be deleted"
+[ "$(as_merkeb 'print(server.getDB("admin").system.users.countDocuments({ user: "st_other_mongodb" }) + ":" + server.getDB("merkeb").owned.countDocuments({ _id: "st_other_mongodb" }))')" = "0:0" ] \
+    || die "a deleted MongoDB database left its user behind, or is still written down as merkeb's"
+
+# A newer merkeb brings a newer MongoDB of the same line: the programs
+# are replaced and the data is as it was. One of another line is left be.
+remote "echo '9.0.0 0 0' > /usr/local/lib/merkeb/mongodb/version; /usr/local/lib/merkeb/install-mongodb" \
+    || die "MongoDB could not be brought up to date"
+[ "$(remote 'cut -d" " -f1 /usr/local/lib/merkeb/mongodb/version')" != "9.0.0" ] || die "bringing MongoDB up to date changed nothing"
+docs_answer "$TWICE" || die "after MongoDB was brought up to date the app answers: $(answer 18091 /)"
+kept_version="$(remote 'cat /usr/local/lib/merkeb/mongodb/version')"
+if remote "echo '8.0.1 0 0' > /usr/local/lib/merkeb/mongodb/version; /usr/local/lib/merkeb/install-mongodb" >/dev/null 2>"$WORK/mongo-line.txt"; then
+    die "a MongoDB of another release line was replaced without a word"
+fi
+grep -q "release line" "$WORK/mongo-line.txt" || die "refusing another release line said: $(cat "$WORK/mongo-line.txt")"
+remote "echo '$kept_version' > /usr/local/lib/merkeb/mongodb/version"
+docs_answer "$TWICE" || die "a refused change of release line stopped MongoDB: $(answer 18091 /)"
+
+# Its service gone, as after merkeb was taken off the machine with the
+# data kept and set up again: it is given it back, on the same files.
+remote "systemctl disable --now merkeb-mongodb >/dev/null 2>&1; rm -f /etc/systemd/system/merkeb-mongodb.service; systemctl daemon-reload"
+for _ in $(seq 1 90); do
+    [ "$(answer 18091 /)" != "$TWICE" ] || break
+    sleep 2
+done
+[ "$(answer 18091 /)" = "$TWICE" ] || die "a MongoDB that lost its service did not come back: $(answer 18091 /)"
+
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
 inside "$PROJECT/api" m deploy || die "the second deploy failed"
@@ -964,7 +1343,7 @@ EOF
 
     step "The dashboard, clicked through in a browser"
     open_dashboard "$MERKEB_HOME" 4790
-    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash MYSQL_DATABASE=st_both_mysql HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
+    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash MYSQL_DATABASE=st_both_mysql REDIS_DATABASE=st_cache_redis MONGODB_DATABASE=st_docs_mongodb HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
         close_dashboard 4790
         die "the dashboard does not work"
     fi
@@ -990,7 +1369,8 @@ step "The apps come back after a restart while the control server is down"
 remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/dev/null; systemctl start merkeb-agent"
 came_back=no
 for _ in $(seq 1 30); do
-    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ]; then
+    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ] \
+        && [ "$(answer 18090 /)" = "$MOVED" ] && [ "$(answer 18091 /)" = "$TWICE" ]; then
         came_back=yes
         break
     fi
@@ -1025,7 +1405,7 @@ inside "$JOBS" m delete --yes || die "could not delete the app with jobs"
 
 # ── Who did what ───────────────────────────────────────────────────────────
 step "The audit trail"
-m audit -n 100 || die "could not read the audit trail"
+m audit -n 1000 || die "could not read the audit trail"
 expect "created the app 'stshop-api'"
 expect "deployed the app 'stshop-api'"
 expect "rolled the app 'stshop-api' back"
@@ -1046,7 +1426,7 @@ remote '
         /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf; do
         [ ! -e "$path" ] || left="$left $path"
     done
-    [ -z "$(getent passwd | grep -E "^(mkb-|merkeb:)")" ] || left="$left users"
+    [ -z "$(getent passwd | grep -E "^(mkb-|merkeb[:-])")" ] || left="$left users"
     [ -z "$(systemctl list-units --all --plain --no-legend "merkeb*" | grep -v "not-found")" ] || left="$left units"
     ! grep -qs merkeb /etc/caddy/Caddyfile || left="$left Caddyfile"
     # MariaDB came with merkeb on this machine, and goes with it.
@@ -1054,6 +1434,18 @@ remote '
         [ ! -e "$path" ] || left="$left $path"
     done
     ! command -v mariadbd >/dev/null 2>&1 && [ ! -x /usr/sbin/mariadbd ] && [ ! -x /usr/libexec/mariadbd ] || left="$left mariadb"
+    # So did Redis, unless one was here before.
+    if [ -z "'"$had_redis"'" ]; then
+        ! command -v redis-server >/dev/null 2>&1 && ! command -v valkey-server >/dev/null 2>&1 || left="$left redis"
+        for path in /var/lib/redis /var/lib/valkey /etc/redis /etc/valkey; do
+            [ ! -e "$path" ] || left="$left $path"
+        done
+    fi
+    [ -z "$(ls /etc/systemd/system/merkeb-redis-*.service 2>/dev/null)" ] || left="$left redis-units"
+    # MongoDB came with merkeb, and is nobody else to keep.
+    [ ! -e /etc/systemd/system/merkeb-mongodb.service ] || left="$left mongodb-unit"
+    ! pgrep -x mongod >/dev/null 2>&1 || left="$left mongod-running"
+    ! pgrep -x redis-server >/dev/null 2>&1 && ! pgrep -x valkey-server >/dev/null 2>&1 || [ -n "'"$had_redis"'" ] || left="$left redis-running"
     if command -v psql >/dev/null 2>&1; then
         stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
         [ "$stamped" = "0" ] || left="$left databases"

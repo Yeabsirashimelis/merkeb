@@ -772,6 +772,408 @@ INSTALLER
     chown root:root "$LIB/install-mysql"
     chmod 755 "$LIB/install-mysql"
 
+    cat > "$LIB/install-redis" <<'INSTALLER'
+#!/bin/sh
+# Installs the programs of Redis, which merkeb starts once for each Redis
+# database, each on a port and with a password of its own. Where the
+# system's packages have Valkey in the place of Redis, that is installed:
+# it speaks the same protocol and keeps the same files. Written by the
+# merkeb installer; run by the agent the first time a Redis database is
+# asked for.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+
+# One that is here already is used as it is, and what it runs is left be.
+for program in redis-server valkey-server; do
+    if command -v "$program" >/dev/null 2>&1; then
+        exit 0
+    fi
+done
+
+# What an earlier Redis left behind here is somebody's, and stays.
+kept=""
+for dir in /var/lib/redis /var/lib/valkey; do
+    if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+        kept="$kept $dir"
+    fi
+done
+
+package=""
+if command -v apt-get >/dev/null 2>&1; then
+    apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+    for candidate in redis-server valkey-server; do
+        if apt-get -o DPkg::Lock::Timeout=600 install -y "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+elif command -v dnf >/dev/null 2>&1; then
+    for candidate in valkey redis; do
+        if dnf install -y "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+elif command -v pacman >/dev/null 2>&1; then
+    for candidate in valkey redis; do
+        if pacman -Sy --noconfirm --needed "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+else
+    echo "Redis cannot be installed here: no apt-get, dnf or pacman" >&2
+    exit 1
+fi
+if [ -z "$package" ]; then
+    echo "Neither Redis nor Valkey could be installed from this system's packages" >&2
+    exit 1
+fi
+
+# Noted, so that removing merkeb can remove it again.
+mkdir -p /etc/merkeb
+grep -qxF redis /etc/merkeb/installed 2>/dev/null || echo redis >> /etc/merkeb/installed
+grep -q '^redis-package ' /etc/merkeb/installed 2>/dev/null \
+    || echo "redis-package $package" >> /etc/merkeb/installed
+
+# Some systems start one for everybody as soon as it is installed: open to
+# every program on this machine, with no password. merkeb's are others.
+for service in redis-server redis valkey-server valkey; do
+    systemctl disable --now "$service" >/dev/null 2>&1 || true
+done
+# What that one wrote on its way out is a snapshot of nothing.
+for dir in /var/lib/redis /var/lib/valkey; do
+    case " $kept " in
+        *" $dir "*) continue ;;
+    esac
+    if [ -d "$dir" ]; then
+        find "$dir" -mindepth 1 -delete 2>/dev/null || true
+    fi
+done
+INSTALLER
+    chown root:root "$LIB/install-redis"
+    chmod 755 "$LIB/install-redis"
+
+    cat > "$LIB/install-mongodb" <<'INSTALLER'
+#!/bin/bash
+# Installs MongoDB for merkeb's MongoDB databases: the server, its dump
+# and restore tools and its shell, from MongoDB's own downloads, each
+# checked against the checksum written here. They are kept apart from
+# anything else on this machine, under /usr/local/lib/merkeb/mongodb, and
+# run as a service and a user of their own that listens on this machine
+# only and lets nobody in without a password. Written by the merkeb
+# installer; run by the agent the first time a MongoDB database is asked
+# for, and again when merkeb is upgraded.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+
+SERVER=9.0.9
+TOOLS=100.20.1
+SHELL_VERSION=2.14.4
+HOME_DIR=/usr/local/lib/merkeb/mongodb
+STATE_DIR=/var/lib/merkeb/mongodb
+DATA_DIR=$STATE_DIR/data
+KEY=$STATE_DIR/key
+SETTINGS=/etc/merkeb/mongodb
+UNIT=/etc/systemd/system/merkeb-mongodb.service
+RUN_AS=merkeb-mongodb
+
+fail() { echo "$*" >&2; exit 1; }
+
+case "$(uname -m)" in
+    x86_64) arch=x86_64; tools_arch=x86_64; shell_arch=x64 ;;
+    aarch64 | arm64) arch=aarch64; tools_arch=arm64; shell_arch=arm64 ;;
+    *) fail "MongoDB has no build for this kind of processor ($(uname -m))" ;;
+esac
+
+# MongoDB builds for some systems by name. Others run the build of the
+# system they are closest to.
+id=""; like=""; release=""
+if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    id="$(. /etc/os-release; echo "${ID:-}")"
+    # shellcheck disable=SC1091
+    like="$(. /etc/os-release; echo "${ID_LIKE:-}")"
+    # shellcheck disable=SC1091
+    release="$(. /etc/os-release; echo "${VERSION_ID:-}")"
+fi
+major="${release%%.*}"
+case "$major" in '' | *[!0-9]*) major=0 ;; esac
+target=""
+case " $id $like " in
+    *" ubuntu "*)
+        if [ "$id" != "ubuntu" ] || [ "$major" -lt 24 ]; then target=ubuntu2204
+        elif [ "$major" -lt 26 ]; then target=ubuntu2404
+        else target=ubuntu2604
+        fi
+        ;;
+    *" debian "*)
+        # For arm, MongoDB builds for Ubuntu only: the one as old as this.
+        if [ "$id" != "debian" ] || [ "$major" -lt 13 ]; then
+            target=debian12; [ "$arch" = "x86_64" ] || target=ubuntu2204
+        else
+            target=debian13; [ "$arch" = "x86_64" ] || target=ubuntu2404
+        fi
+        ;;
+    *" fedora "*| *" rhel "* | *" centos "*)
+        if [ "$id" = "fedora" ] || [ "$major" -ge 10 ]; then target=rhel10
+        elif [ "$major" -ge 9 ]; then target=rhel93
+        else target=rhel8
+        fi
+        ;;
+    *" arch "*) target=ubuntu2404 ;;
+esac
+[ -n "$target" ] || fail "MongoDB has no build for this system (${id:-unknown} ${release})"
+
+tools_target="$target"
+[ "$target" != "rhel8" ] || tools_target=rhel88
+case "$target" in rhel*) [ "$tools_arch" != "arm64" ] || tools_arch=aarch64 ;; esac
+
+server_sum=""; tools_sum=""; shell_sum=""
+case "$target-$arch" in
+    ubuntu2204-x86_64) server_sum=e7a4e090f012b2d9f44c4c9f5f035100e1833ea4aa0f2bf5419b52b335cb052c ;;
+    ubuntu2204-aarch64) server_sum=54e97fc3de99b2d89e1221d44fe4113b223e30931dd5dc791e5ace9dd3b28083 ;;
+    ubuntu2404-x86_64) server_sum=4014a778b3d8a9cbfa10d442309e81fc595abd924ddeb65e55a7e7b0db4ede59 ;;
+    ubuntu2404-aarch64) server_sum=cd364c518e463a7b13946fbf87384e0dff386a3d94a689661b48aeeb97b70071 ;;
+    ubuntu2604-x86_64) server_sum=423da0b5c1d434e242a3f13baaacd21bacb3b636380ea8ddfb5a45eea2c99088 ;;
+    ubuntu2604-aarch64) server_sum=cf9404d5779483ba59fd2e42ce3a322e51f52e3436de584b9168a0238631d56f ;;
+    debian12-x86_64) server_sum=8a038204c82d1c9f454b9fb0a22ce1be73450394fb9405c20c7e73c4a04501fd ;;
+    debian13-x86_64) server_sum=79541c7d62c0ad933fa9ee70d61a2bc80c273cdc7a3bd096c1ce7b5f358a0872 ;;
+    rhel8-x86_64) server_sum=0e247502080fcd6aa6af11b512aca8760fc75f7d4f0ac7df12b22bafc425d0cc ;;
+    rhel8-aarch64) server_sum=6175bbb5809a4777d3a025b327a84feac18ddbf5496be9818b2870da895c7210 ;;
+    rhel93-x86_64) server_sum=e4316d6e8173fd8a63b57d9b0c3e46833a6cf05b09f2a7c4861dd062ddb87f09 ;;
+    rhel93-aarch64) server_sum=b151371ac429f6e96570a02507a76b51c1c772687c47dd2d0ece6b9472caf4e8 ;;
+    rhel10-x86_64) server_sum=4cf1ae5d3ca0ae42f0a28601450ca88dfe67e7d3d8986e067e11899171525845 ;;
+    rhel10-aarch64) server_sum=334611dee856a2869b28cd297e75acc4fc9f7862b07b4c19b64b762cc56d1744 ;;
+esac
+case "$tools_target-$tools_arch" in
+    ubuntu2204-x86_64) tools_sum=2d56bb351383f7a42ffb866666631da8b7bcd82503b273e0c16d3be201ad12c1 ;;
+    ubuntu2204-arm64) tools_sum=02e492384155af7d0623148668bc9eaf228529c32555e33d450b3ec18c8dcdd0 ;;
+    ubuntu2404-x86_64) tools_sum=20f43dcaa37f5a4841ac5a91da685a488a5ebbd81113c018e25a6b544cc350ea ;;
+    ubuntu2404-arm64) tools_sum=7644e12e351bceea542921e60769e3ed658fc770dc09eed07bc5cc2a1ca2ca41 ;;
+    ubuntu2604-x86_64) tools_sum=5ff5b95a8acf653e8236d043cc168351faa56bb6f577ecf507531065ef11bac0 ;;
+    ubuntu2604-arm64) tools_sum=97f444222cbaf7bac2fd120fd2da939507aded712f55efc8941a3080f8d67985 ;;
+    debian12-x86_64) tools_sum=8f25dcd1d769560fae1b5e724dc0c5eba54f2410dd293a9bab62be055507e521 ;;
+    debian13-x86_64) tools_sum=5a74b5bebfe1421f338a25ecd80f8e6173f6d47241ea243564b0a1c9f2278b3b ;;
+    rhel88-x86_64) tools_sum=69de03f21d1c5db46b7082dd7929086d8b53ab3e3294b7c7c49402681a5e49f0 ;;
+    rhel88-aarch64) tools_sum=9e7a40f25e801b54da7be81a00791605293a54ac13cdbf717115b2de235bc23e ;;
+    rhel93-x86_64) tools_sum=8f87c72d896323d203cfc4355a7f8add274c16baf53aeea1de3882b77fb8603f ;;
+    rhel93-aarch64) tools_sum=6b121158b8a3a57a2c4f972d07d9501c7457450d7f281cb627fb0b2ba95f2ccf ;;
+    rhel10-x86_64) tools_sum=8936fac8b721ca5e91c1408ed63d36c89c413c4247ca53b72f817be8b34c3903 ;;
+    rhel10-aarch64) tools_sum=6bb51a1f0af4d7b69318ee3bddf9f73d7611105cd8014eab703bacb83cec290d ;;
+esac
+case "$shell_arch" in
+    x64) shell_sum=1af802ab2bc0230487001d1920fd7ef36bce7088812958e24e84d2b42e36c81d ;;
+    arm64) shell_sum=1709414191eee59c0066f8b343db25bc342978ba5bff141ce2d77f3d8e0a49bb ;;
+esac
+[ -n "$server_sum" ] && [ -n "$tools_sum" ] && [ -n "$shell_sum" ] \
+    || fail "MongoDB has no build for this system ($target on $arch)"
+
+wanted="$SERVER $TOOLS $SHELL_VERSION"
+have="$(cat "$HOME_DIR/version" 2>/dev/null || true)"
+fresh=no
+if [ "$have" != "$wanted" ] || [ ! -x "$HOME_DIR/bin/mongod" ] || [ ! -x "$HOME_DIR/bin/mongosh" ] \
+    || [ ! -x "$HOME_DIR/bin/mongodump" ] || [ ! -x "$HOME_DIR/bin/mongorestore" ]; then
+    # The files of one release line are not for the server of another:
+    # going from one to the next is a step to take with care, by hand.
+    if [ -n "$have" ] && [ -d "$DATA_DIR/journal" ]; then
+        old="${have%% *}"; new="$SERVER"
+        [ "${old%.*}" = "${new%.*}" ] \
+            || fail "This server's MongoDB is ${old}, and this merkeb brings ${new}. Going from one release line to the next is not done by itself."
+    fi
+
+    # What the programs need from the system. Most of it is there already.
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y curl ca-certificates tar gzip libcurl4 >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        command -v curl >/dev/null 2>&1 || dnf install -y curl >/dev/null 2>&1 || true
+        dnf install -y tar gzip libcurl openssl-libs xz-libs >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm --needed curl tar gzip openssl xz >/dev/null 2>&1 || true
+    fi
+    for program in curl tar gzip sha256sum; do
+        command -v "$program" >/dev/null 2>&1 || fail "MongoDB cannot be installed here: there is no $program"
+    done
+
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    # fetch <address> <checksum> <name>: download, check, unpack.
+    fetch() {
+        curl -fsSL --retry 3 --retry-delay 2 "$1" -o "$work/$3.tgz" \
+            || fail "Could not download $1"
+        echo "$2  $work/$3.tgz" | sha256sum -c - >/dev/null 2>&1 \
+            || fail "The download of $1 is not the file merkeb expects (its checksum differs). Nothing was installed."
+        mkdir -p "$work/$3"
+        tar -xzf "$work/$3.tgz" -C "$work/$3"
+    }
+    fetch "https://fastdl.mongodb.org/linux/mongodb-linux-$arch-$target-$SERVER.tgz" "$server_sum" server
+    fetch "https://fastdl.mongodb.org/tools/db/mongodb-database-tools-$tools_target-$tools_arch-$TOOLS.tgz" "$tools_sum" tools
+    fetch "https://downloads.mongodb.com/compass/mongosh-$SHELL_VERSION-linux-$shell_arch.tgz" "$shell_sum" shell
+    mkdir -p "$work/bin"
+    for pair in server:mongod tools:mongodump tools:mongorestore shell:mongosh; do
+        found="$(find "$work/${pair%%:*}" -type f -name "${pair##*:}" | head -n 1)"
+        [ -n "$found" ] || fail "The MongoDB download has no ${pair##*:} in it"
+        install -m 755 "$found" "$work/bin/${pair##*:}"
+    done
+
+    # They have to run here before they take the place of anything. A
+    # system that has moved on from a library they were built with still
+    # has it in a package of its own: found by the name of the file.
+    if command -v dnf >/dev/null 2>&1; then
+        for program in mongod mongodump mongorestore; do
+            for _ in 1 2 3 4 5; do
+                missing="$("$work/bin/$program" --version 2>&1 | sed -n 's/.*error while loading shared libraries: \([^:]*\):.*/\1/p' | head -n 1)"
+                [ -n "$missing" ] || break
+                dnf install -y "$missing()(64bit)" >/dev/null 2>&1 || break
+            done
+        done
+    fi
+    status=0
+    said="$("$work/bin/mongod" --version 2>&1)" || status=$?
+    if [ "$status" = "132" ]; then
+        fail "This server's processor is too old for MongoDB, which needs AVX on Intel and AMD, and ARMv8.2 on ARM."
+    elif [ "$status" != "0" ]; then
+        fail "MongoDB does not run on this system: $(printf '%s' "$said" | tail -n 3 | tr '\n' ' ')"
+    fi
+    for program in mongosh mongodump mongorestore; do
+        "$work/bin/$program" --version >/dev/null 2>&1 \
+            || fail "MongoDB's $program does not run on this system: $("$work/bin/$program" --version 2>&1 | tail -n 2 | tr '\n' ' ')"
+    done
+
+    systemctl stop merkeb-mongodb >/dev/null 2>&1 || true
+    mkdir -p "$HOME_DIR/bin"
+    for program in mongod mongosh mongodump mongorestore; do
+        install -m 755 -o root -g root "$work/bin/$program" "$HOME_DIR/bin/$program.new"
+        mv -f "$HOME_DIR/bin/$program.new" "$HOME_DIR/bin/$program"
+    done
+    echo "$wanted" > "$HOME_DIR/version"
+    chown -R root:root "$HOME_DIR"
+    chmod 755 "$HOME_DIR" "$HOME_DIR/bin"
+    fresh=yes
+fi
+
+# Noted, so that removing merkeb can remove it again.
+mkdir -p /etc/merkeb
+grep -qxF mongodb /etc/merkeb/installed 2>/dev/null || echo mongodb >> /etc/merkeb/installed
+
+getent passwd "$RUN_AS" >/dev/null 2>&1 \
+    || useradd --system --user-group --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$RUN_AS"
+mkdir -p "$DATA_DIR"
+# It runs as a replica set of one member, which is what gives apps
+# transactions and change streams. A member proves itself with this key.
+if [ ! -s "$KEY" ]; then
+    umask 077
+    head -c 96 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$KEY"
+    umask 022
+fi
+# Its files are its own, also when the user was made anew.
+chown -R "$RUN_AS:$RUN_AS" "$STATE_DIR"
+chmod 700 "$STATE_DIR" "$DATA_DIR"
+chmod 400 "$KEY"
+
+setting() { sed -n "s/^$1=//p" "$SETTINGS" 2>/dev/null | head -n 1; }
+port="$(setting port)"
+password="$(setting password)"
+if [ -z "$port" ]; then
+    # The usual port when nothing has it: a MongoDB of somebody's own does.
+    for candidate in 27017 $(seq 27018 27099); do
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/$candidate") 2>/dev/null; then
+            port="$candidate"
+            break
+        fi
+    done
+    [ -n "$port" ] || fail "No free port for MongoDB between 27017 and 27099"
+fi
+if [ -z "$password" ]; then
+    password="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+fi
+umask 077
+printf 'port=%s\npassword=%s\n' "$port" "$password" > "$SETTINGS.new"
+chown root:root "$SETTINGS.new"
+chmod 600 "$SETTINGS.new"
+mv -f "$SETTINGS.new" "$SETTINGS"
+umask 022
+
+# A quarter of the memory for what it keeps at hand, and never less than
+# it needs: apps live on this machine too.
+cache="$(awk '/^MemTotal:/ { gb = $2 / 1048576 * 0.25; if (gb < 0.25) gb = 0.25; printf "%.2f", gb }' /proc/meminfo)"
+unit="# Written by merkeb. Changes made here are lost.
+[Unit]
+Description=MongoDB for the databases merkeb makes
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/bin/sh -c 'exec $HOME_DIR/bin/mongod --dbpath $DATA_DIR --bind_ip 127.0.0.1 --port $port --replSet merkeb --keyFile $KEY --oplogSize 990 --nounixsocket --wiredTigerCacheSizeGB ${cache:-0.25}'
+User=$RUN_AS
+Group=$RUN_AS
+Restart=always
+RestartSec=2
+TimeoutStopSec=120
+LimitNOFILE=64000
+LimitNPROC=64000
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$DATA_DIR
+
+[Install]
+WantedBy=multi-user.target"
+if [ "$(cat "$UNIT" 2>/dev/null || true)" != "$unit" ]; then
+    printf '%s\n' "$unit" > "$UNIT"
+    systemctl daemon-reload
+    fresh=yes
+fi
+systemctl enable merkeb-mongodb >/dev/null 2>&1 || true
+if [ "$fresh" = "yes" ]; then
+    systemctl restart merkeb-mongodb
+else
+    systemctl start merkeb-mongodb
+fi
+
+# ask <script>: run it in the shell, logged in as nobody. The password
+# is handed over in the environment, never on a command line.
+ask() {
+    MERKEB_PASSWORD="$password" MERKEB_PORT="$port" "$HOME_DIR/bin/mongosh" --quiet --norc --host 127.0.0.1 --port "$port" --eval "$1" 2>&1
+}
+up=no
+for _ in $(seq 1 120); do
+    if ask 'db.runCommand({ ping: 1 }).ok' >/dev/null 2>&1; then
+        up=yes
+        break
+    fi
+    sleep 1
+done
+[ "$up" = "yes" ] \
+    || fail "MongoDB does not start: $(journalctl -u merkeb-mongodb -n 5 --no-pager -o cat 2>/dev/null | tr '\n' ' ')"
+
+# The one user that may do everything is merkeb's. Until it exists, and
+# only from this machine, MongoDB lets it be made without a login.
+login='new Mongo("mongodb://merkeb:" + process.env.MERKEB_PASSWORD + "@127.0.0.1:" + process.env.MERKEB_PORT + "/admin").getDB("admin").runCommand({ ping: 1 }).ok'
+if ! ask "$login" >/dev/null 2>&1; then
+    ask 'rs.initiate({ _id: "merkeb", members: [{ _id: 0, host: "127.0.0.1:" + process.env.MERKEB_PORT }] })' >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        [ "$(ask 'print(db.hello().isWritablePrimary)' 2>/dev/null | tail -n 1)" != "true" ] || break
+        sleep 1
+    done
+    ask 'db.getSiblingDB("admin").createUser({ user: "merkeb", pwd: process.env.MERKEB_PASSWORD, roles: ["root"] })' >/dev/null 2>&1 || true
+    ask "$login" >/dev/null 2>&1 \
+        || fail "MongoDB's own user could not be made: $(ask "$login" | tail -n 2 | tr '\n' ' ')"
+fi
+# After a restart it takes a moment to be the member that takes writes.
+for _ in $(seq 1 60); do
+    [ "$(ask 'print(db.hello().isWritablePrimary)' 2>/dev/null | tail -n 1)" != "true" ] || break
+    sleep 1
+done
+INSTALLER
+    chown root:root "$LIB/install-mongodb"
+    chmod 755 "$LIB/install-mongodb"
+
     # The agent used to be let run that script through sudo. It is root now.
     rm -f /etc/sudoers.d/merkeb-databases
 
@@ -945,6 +1347,11 @@ upgrade_agent() {
     ensure_user
     ensure_build_tools
     ensure_database_installer
+    # A MongoDB that merkeb runs here is brought to the release this
+    # merkeb comes with.
+    if [ -e "$ETC/mongodb" ]; then
+        "$LIB/install-mongodb" || warn "MongoDB could not be brought up to date; it runs as it was"
+    fi
     secure_agent_data
 
     # A server that serves app domains: the same care for Caddy as a new one.
@@ -1120,6 +1527,87 @@ remove_mysql_databases() {
     fi
 }
 
+# Every Redis database is a service of its own, and merkeb's to stop. The
+# programs go when merkeb brought them and nothing else runs on them.
+remove_redis() {
+    local file unit service package found=no used=""
+    for file in /etc/systemd/system/merkeb-redis-*.service; do
+        [ -e "$file" ] || continue
+        found=yes
+        unit="$(basename "$file")"
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+        rm -f "$file"
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    done
+    if [ "$found" = "yes" ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        say "Stopped the Redis databases"
+    fi
+    if [ "$KEEP_DATA" = "yes" ]; then
+        if [ "$found" = "yes" ]; then
+            LEFT+=("the Redis databases of the apps, stopped: setting merkeb up again starts them (kept: --keep-data)")
+        fi
+        return 0
+    fi
+    was_installed redis || return 0
+
+    # The one the system starts for everybody, which merkeb turned off:
+    # turned on again, or with something kept in it, it is somebody's.
+    for service in redis-server redis valkey-server valkey; do
+        # Only "enabled": a name that is another's alias, or a unit that
+        # cannot be turned on at all, is not somebody's choice.
+        if [ "$(systemctl is-enabled "$service" 2>/dev/null || true)" = "enabled" ] \
+            || systemctl is-active --quiet "$service" 2>/dev/null; then
+            used="its service $service is in use"
+        fi
+    done
+    for file in /var/lib/redis /var/lib/valkey; do
+        if [ -d "$file" ] && [ -n "$(ls -A "$file" 2>/dev/null)" ]; then
+            used="$file holds data"
+        fi
+    done
+    if [ -n "$used" ]; then
+        LEFT+=("Redis, which merkeb installed but something else uses now ($used)")
+        return 0
+    fi
+    package="$(sed -n 's/^redis-package //p' /etc/merkeb/installed 2>/dev/null | head -n 1)"
+    [ -n "$package" ] || return 0
+    say "Removing Redis, which merkeb installed and nothing else uses"
+    if command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y \
+            "$package" "${package%-server}-tools" >/dev/null 2>&1 \
+            || LEFT+=("the Redis packages, which could not be removed: apt-get purge $package")
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove -y >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null; then
+        dnf remove -y "$package" >/dev/null 2>&1 \
+            || LEFT+=("the Redis package, which could not be removed: dnf remove $package")
+    elif command -v pacman >/dev/null; then
+        pacman -Rns --noconfirm "$package" >/dev/null 2>&1 \
+            || LEFT+=("the Redis package, which could not be removed: pacman -Rns $package")
+    fi
+    # Empty, or they would have counted as in use.
+    rm -rf /var/lib/redis /var/lib/valkey /var/log/redis /var/log/valkey
+    rm -rf /etc/redis /etc/valkey 2>/dev/null || true
+}
+
+# MongoDB is merkeb's own on this machine: its programs, its service and
+# its user. Its files go with the rest of the data.
+remove_mongodb() {
+    [ -e /etc/systemd/system/merkeb-mongodb.service ] || getent passwd merkeb-mongodb >/dev/null 2>&1 || return 0
+    systemctl disable --now merkeb-mongodb >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/merkeb-mongodb.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed merkeb-mongodb >/dev/null 2>&1 || true
+    pkill -KILL -u merkeb-mongodb 2>/dev/null || true
+    userdel merkeb-mongodb 2>/dev/null || true
+    groupdel merkeb-mongodb 2>/dev/null || true
+    if [ "$KEEP_DATA" = "yes" ]; then
+        LEFT+=("the MongoDB databases of the apps, stopped: setting merkeb up again starts them (kept: --keep-data)")
+    else
+        say "Removed MongoDB and its databases"
+    fi
+}
+
 # Take merkeb's lines out of the Caddyfile, and Caddy itself when merkeb
 # brought it.
 remove_proxy() {
@@ -1240,6 +1728,8 @@ uninstall() {
         remove_databases
         remove_mysql_databases
     fi
+    remove_redis
+    remove_mongodb
     remove_proxy
     close_ports
 

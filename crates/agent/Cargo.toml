@@ -25,6 +25,8 @@ gethostname = "0.5"
 dirs = "5"
 sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+tokio-rustls = "0.24"
+rustls-pemfile = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -36,3 +38,6 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+rcgen = "0.14"

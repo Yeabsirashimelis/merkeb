@@ -1316,7 +1316,11 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 [ "$gone" = "yes" ] || die "the deleted preview left its app or its database behind"
-m db list || die "could not list databases"
+# It is listed as being deleted until the server hears that it is gone.
+for _ in $(seq 1 60); do
+    m db list >/dev/null || die "could not list databases"
+    case "$said" in *stshop_api_pr_5*) sleep 1 ;; *) break ;; esac
+done
 case "$said" in *stshop_api_pr_5*) die "the database of the deleted preview is still listed" ;; esac
 expect "stshop_api"
 on_runner preview delete pr-5 --yes || die "deleting a preview that is gone failed"

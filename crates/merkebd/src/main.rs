@@ -1,4 +1,5 @@
 mod address;
+mod alerts;
 mod audit;
 mod auth;
 mod config;
@@ -363,6 +364,8 @@ async fn main() -> std::io::Result<()> {
 
     // Copies of backups, and of this server's own data, outside it.
     tokio::spawn(offsite::run(state.clone()));
+    // Telling people when an app or a server goes down.
+    tokio::spawn(alerts::run(state.clone()));
 
     let server = HttpServer::new(move || {
         App::new()

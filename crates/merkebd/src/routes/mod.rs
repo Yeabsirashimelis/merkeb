@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod agent_api;
+pub mod alerts;
 pub mod apps;
 pub mod databases;
 pub mod offsite;
@@ -30,6 +31,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/auth/logout-everywhere",
             web::post().to(accounts::logout_everywhere),
         )
+        .route("/alerts", web::get().to(alerts::list))
+        .route("/alerts", web::post().to(alerts::add))
+        .route("/alerts/{name}/test", web::post().to(alerts::test))
+        .route("/alerts/{name}", web::delete().to(alerts::remove))
         .route("/auth/tokens", web::get().to(accounts::list_tokens))
         .route("/auth/tokens", web::post().to(accounts::create_token_route))
         .route(

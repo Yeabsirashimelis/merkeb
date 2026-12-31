@@ -17,11 +17,11 @@
 //! what the database held is put back.
 
 use super::{
-    INSTALL_TIMEOUT, Loaded, Loader, Owner, STATEMENT_LIMIT, TRANSFER_LIMIT, check, not_ours, tail,
-    tool,
+    INSTALL_TIMEOUT, Loaded, Loader, Owner, STATEMENT_LIMIT, TRANSFER_LIMIT, check, not_ours,
+    on_path, tail, tool,
 };
 use crate::sandbox;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use shared::database::DatabaseSpec;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,13 +52,6 @@ fn trial_user(name: &str) -> String {
 /// character unless they are escaped.
 fn pattern(name: &str) -> String {
     format!("`{}`", name.replace('_', "\\_").replace('%', "\\%"))
-}
-
-/// Whether a program is on the `PATH`.
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
-        .unwrap_or(false)
 }
 
 /// The command line client: `mariadb`, or `mysql` where it still has the
@@ -602,24 +595,6 @@ pub(super) async fn inspect(file: &Path) -> Result<PathBuf> {
     }
 }
 
-/// What to say when the real database could not be filled, after trying
-/// to put back what it held.
-pub(super) fn not_filled(
-    failure: anyhow::Error,
-    put_back: Result<()>,
-    safety_backup: Uuid,
-) -> anyhow::Error {
-    match put_back {
-        Ok(()) => anyhow!("{failure:#}. The database was put back as it was."),
-        Err(e) => {
-            let id = &safety_backup.simple().to_string()[..8];
-            anyhow!(
-                "{failure:#}. Putting back what the database held failed as well: {e:#}. What it held is backup {id}: bring it back with `merkeb db restore --backup {id}`."
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,15 +683,5 @@ mod tests {
         assert!(text.starts_with("CREATE TABLE t"));
         assert!(text.contains("Dump completed"));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_failed_restore_says_where_the_database_stands() {
-        let id = Uuid::parse_str("12345678-0000-0000-0000-000000000000").unwrap();
-        let back = not_filled(anyhow!("disk full"), Ok(()), id).to_string();
-        assert_eq!(back, "disk full. The database was put back as it was.");
-        let lost = not_filled(anyhow!("disk full"), Err(anyhow!("still full")), id).to_string();
-        assert!(lost.contains("still full"));
-        assert!(lost.contains("merkeb db restore --backup 12345678"));
     }
 }

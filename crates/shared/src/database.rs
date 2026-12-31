@@ -10,14 +10,19 @@ pub const POSTGRES: &str = "postgres";
 /// user for each.
 pub const MYSQL: &str = "mysql";
 
+/// Redis: an instance of its own for each database, with its own port,
+/// password and files.
+pub const REDIS: &str = "redis";
+
 /// The engines a database can be made with.
-pub const ENGINES: &[&str] = &[POSTGRES, MYSQL];
+pub const ENGINES: &[&str] = &[POSTGRES, MYSQL, REDIS];
 
 /// The engine a word stands for: its name, or another name people use.
 pub fn engine_named(word: &str) -> Option<&'static str> {
     match word.trim().to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" | "pg" => Some(POSTGRES),
         "mysql" | "mariadb" => Some(MYSQL),
+        "redis" | "valkey" => Some(REDIS),
         _ => None,
     }
 }
@@ -26,6 +31,7 @@ pub fn engine_named(word: &str) -> Option<&'static str> {
 pub fn engine_title(engine: &str) -> &'static str {
     match engine {
         MYSQL => "MySQL (MariaDB)",
+        REDIS => "Redis",
         _ => "PostgreSQL",
     }
 }
@@ -34,6 +40,7 @@ pub fn engine_title(engine: &str) -> &'static str {
 pub fn default_port(engine: &str) -> i64 {
     match engine {
         MYSQL => 3306,
+        REDIS => 6379,
         _ => 5432,
     }
 }
@@ -60,9 +67,25 @@ const GENERAL: &[&str] = &[
     "DATABASE_NAME",
 ];
 
+/// Whether an app looks for a database of this engine under the names
+/// that belong to no engine, `DATABASE_URL` first. Redis is kept beside
+/// a database, not in the place of one: it has its own names only.
+pub fn general(engine: &str) -> bool {
+    engine != REDIS
+}
+
 /// The names that belong to one engine alone.
 fn own_names(engine: &str) -> &'static [&'static str] {
     match engine {
+        REDIS => &[
+            "REDIS_URL",
+            "REDIS_HOST",
+            "REDIS_PORT",
+            "REDIS_PASSWORD",
+            "REDISHOST",
+            "REDISPORT",
+            "REDISPASSWORD",
+        ],
         MYSQL => &[
             "MYSQL_URL",
             "MYSQL_HOST",
@@ -105,6 +128,9 @@ pub fn provided_names() -> Vec<&'static str> {
 pub fn url(engine: &str, name: &str, password: &str, host: &str, port: i64) -> String {
     match engine {
         MYSQL => format!("mysql://{name}:{password}@{host}:{port}/{name}"),
+        // `default` is the user a password alone logs in as: named, the
+        // address is one every client and `redis-cli -u` take.
+        REDIS => format!("redis://default:{password}@{host}:{port}"),
         _ => format!("postgresql://{name}:{password}@{host}:{port}/{name}"),
     }
 }
@@ -120,7 +146,8 @@ pub fn provided(
     port: i64,
 ) -> Vec<(&'static str, String)> {
     let url = url(engine, name, password, host, port);
-    GENERAL
+    let general: &[&str] = if general(engine) { GENERAL } else { &[] };
+    general
         .iter()
         .chain(own_names(engine))
         .map(|variable| {
@@ -443,6 +470,27 @@ mod tests {
                 && names.contains(&"MYSQL_URL")
                 && names.contains(&"DATABASE_URL")
         );
+    }
+
+    #[test]
+    fn redis_is_announced_under_its_own_names_only() {
+        let given: std::collections::BTreeMap<_, _> =
+            provided(REDIS, "shop_redis", "pw", "127.0.0.1", 30123)
+                .into_iter()
+                .collect();
+        assert_eq!(given["REDIS_URL"], "redis://default:pw@127.0.0.1:30123");
+        assert_eq!(given["REDIS_HOST"], "127.0.0.1");
+        assert_eq!(given["REDISPORT"], "30123");
+        assert_eq!(given["REDIS_PASSWORD"], "pw");
+        assert_eq!(given.len(), 7);
+        // An app with Redis alone has no DATABASE_URL: Redis is not where
+        // its framework would look for tables.
+        assert!(!given.contains_key(URL_ENV));
+        assert!(!given.keys().any(|name| name.starts_with("DB_")));
+        assert!(!general(REDIS) && general(POSTGRES) && general(MYSQL));
+        assert_eq!(engine_named("Valkey"), Some(REDIS));
+        assert_eq!(name_for("shop-backend", REDIS), "shop_backend_redis");
+        assert!(provided_names().contains(&"REDIS_URL"));
     }
 
     #[test]

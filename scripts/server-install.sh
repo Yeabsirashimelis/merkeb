@@ -772,6 +772,89 @@ INSTALLER
     chown root:root "$LIB/install-mysql"
     chmod 755 "$LIB/install-mysql"
 
+    cat > "$LIB/install-redis" <<'INSTALLER'
+#!/bin/sh
+# Installs the programs of Redis, which merkeb starts once for each Redis
+# database, each on a port and with a password of its own. Where the
+# system's packages have Valkey in the place of Redis, that is installed:
+# it speaks the same protocol and keeps the same files. Written by the
+# merkeb installer; run by the agent the first time a Redis database is
+# asked for.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+
+# One that is here already is used as it is, and what it runs is left be.
+for program in redis-server valkey-server; do
+    if command -v "$program" >/dev/null 2>&1; then
+        exit 0
+    fi
+done
+
+# What an earlier Redis left behind here is somebody's, and stays.
+kept=""
+for dir in /var/lib/redis /var/lib/valkey; do
+    if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+        kept="$kept $dir"
+    fi
+done
+
+package=""
+if command -v apt-get >/dev/null 2>&1; then
+    apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+    for candidate in redis-server valkey-server; do
+        if apt-get -o DPkg::Lock::Timeout=600 install -y "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+elif command -v dnf >/dev/null 2>&1; then
+    for candidate in valkey redis; do
+        if dnf install -y "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+elif command -v pacman >/dev/null 2>&1; then
+    for candidate in valkey redis; do
+        if pacman -Sy --noconfirm --needed "$candidate" >/dev/null 2>&1; then
+            package="$candidate"
+            break
+        fi
+    done
+else
+    echo "Redis cannot be installed here: no apt-get, dnf or pacman" >&2
+    exit 1
+fi
+if [ -z "$package" ]; then
+    echo "Neither Redis nor Valkey could be installed from this system's packages" >&2
+    exit 1
+fi
+
+# Noted, so that removing merkeb can remove it again.
+mkdir -p /etc/merkeb
+grep -qxF redis /etc/merkeb/installed 2>/dev/null || echo redis >> /etc/merkeb/installed
+grep -q '^redis-package ' /etc/merkeb/installed 2>/dev/null \
+    || echo "redis-package $package" >> /etc/merkeb/installed
+
+# Some systems start one for everybody as soon as it is installed: open to
+# every program on this machine, with no password. merkeb's are others.
+for service in redis-server redis valkey-server valkey; do
+    systemctl disable --now "$service" >/dev/null 2>&1 || true
+done
+# What that one wrote on its way out is a snapshot of nothing.
+for dir in /var/lib/redis /var/lib/valkey; do
+    case " $kept " in
+        *" $dir "*) continue ;;
+    esac
+    if [ -d "$dir" ]; then
+        find "$dir" -mindepth 1 -delete 2>/dev/null || true
+    fi
+done
+INSTALLER
+    chown root:root "$LIB/install-redis"
+    chmod 755 "$LIB/install-redis"
+
     # The agent used to be let run that script through sudo. It is root now.
     rm -f /etc/sudoers.d/merkeb-databases
 
@@ -1120,6 +1203,67 @@ remove_mysql_databases() {
     fi
 }
 
+# Every Redis database is a service of its own, and merkeb's to stop. The
+# programs go when merkeb brought them and nothing else runs on them.
+remove_redis() {
+    local file unit service package found=no used=""
+    for file in /etc/systemd/system/merkeb-redis-*.service; do
+        [ -e "$file" ] || continue
+        found=yes
+        unit="$(basename "$file")"
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+        rm -f "$file"
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    done
+    if [ "$found" = "yes" ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        say "Stopped the Redis databases"
+    fi
+    if [ "$KEEP_DATA" = "yes" ]; then
+        if [ "$found" = "yes" ]; then
+            LEFT+=("the Redis databases of the apps, stopped: setting merkeb up again starts them (kept: --keep-data)")
+        fi
+        return 0
+    fi
+    was_installed redis || return 0
+
+    # The one the system starts for everybody, which merkeb turned off:
+    # turned on again, or with something kept in it, it is somebody's.
+    for service in redis-server redis valkey-server valkey; do
+        if systemctl is-enabled --quiet "$service" 2>/dev/null \
+            || systemctl is-active --quiet "$service" 2>/dev/null; then
+            used="its service $service is in use"
+        fi
+    done
+    for file in /var/lib/redis /var/lib/valkey; do
+        if [ -d "$file" ] && [ -n "$(ls -A "$file" 2>/dev/null)" ]; then
+            used="$file holds data"
+        fi
+    done
+    if [ -n "$used" ]; then
+        LEFT+=("Redis, which merkeb installed but something else uses now ($used)")
+        return 0
+    fi
+    package="$(sed -n 's/^redis-package //p' /etc/merkeb/installed 2>/dev/null | head -n 1)"
+    [ -n "$package" ] || return 0
+    say "Removing Redis, which merkeb installed and nothing else uses"
+    if command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y \
+            "$package" "${package%-server}-tools" >/dev/null 2>&1 \
+            || LEFT+=("the Redis packages, which could not be removed: apt-get purge $package")
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove -y >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null; then
+        dnf remove -y "$package" >/dev/null 2>&1 \
+            || LEFT+=("the Redis package, which could not be removed: dnf remove $package")
+    elif command -v pacman >/dev/null; then
+        pacman -Rns --noconfirm "$package" >/dev/null 2>&1 \
+            || LEFT+=("the Redis package, which could not be removed: pacman -Rns $package")
+    fi
+    # Empty, or they would have counted as in use.
+    rm -rf /var/lib/redis /var/lib/valkey /var/log/redis /var/log/valkey
+    rm -rf /etc/redis /etc/valkey 2>/dev/null || true
+}
+
 # Take merkeb's lines out of the Caddyfile, and Caddy itself when merkeb
 # brought it.
 remove_proxy() {
@@ -1240,6 +1384,7 @@ uninstall() {
         remove_databases
         remove_mysql_databases
     fi
+    remove_redis
     remove_proxy
     close_ports
 

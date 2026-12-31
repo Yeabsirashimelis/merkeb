@@ -95,10 +95,10 @@ async fn wait_until_ready(client: &ApiClient, name: &str, engine: &str) -> Resul
             _ => {}
         }
         if !explained && started.elapsed() > Duration::from_secs(6) {
-            let server = if engine == database::MYSQL {
-                "MariaDB, which serves MySQL databases,"
-            } else {
-                "PostgreSQL"
+            let server = match engine {
+                database::MYSQL => "MariaDB, which serves MySQL databases,",
+                database::REDIS => "Redis",
+                _ => "PostgreSQL",
             };
             output::hint(&format!(
                 "{server} is being installed on the server. This happens once and takes a minute or two."
@@ -118,7 +118,19 @@ async fn wait_until_ready(client: &ApiClient, name: &str, engine: &str) -> Resul
 fn found_under(engine: &str) -> &'static str {
     match engine {
         database::MYSQL => "MYSQL_URL (and as MYSQL_HOST, DB_HOST and the like)",
+        database::REDIS => "REDIS_URL (and as REDIS_HOST, REDIS_PORT and REDIS_PASSWORD)",
         _ => "POSTGRES_URL (and as PGHOST, DB_HOST and the like)",
+    }
+}
+
+/// Where an app that is given a database finds its address, for a message.
+fn address_names(engine: &str) -> &'static str {
+    match engine {
+        database::MYSQL => {
+            "MYSQL_URL, and in DATABASE_URL unless it has a PostgreSQL database as well"
+        }
+        database::REDIS => "REDIS_URL",
+        _ => database::URL_ENV,
     }
 }
 
@@ -209,7 +221,7 @@ pub async fn ensure_for_app(
         make(client, &name, engine, None, Some(app_id)).await?;
         // With several, the first is the one the names that belong to no
         // kind of database speak of.
-        let under = if position == 0 {
+        let under = if position == 0 && database::general(engine) {
             format!("{} and as {}", database::URL_ENV, found_under(engine))
         } else {
             found_under(engine).to_string()
@@ -282,7 +294,7 @@ pub async fn create(
         Some(app) => output::hint(&format!(
             "{} finds it in {}. It is backed up every day.",
             app.name,
-            database::URL_ENV
+            address_names(&info.engine)
         )),
         None => output::hint(
             "Run `merkeb db connect` in an app's directory to give that app its address.",
@@ -363,7 +375,7 @@ pub async fn connect(name: Option<String>, connect: bool) -> Result<()> {
             "{} now finds '{}' in {}",
             app.name,
             db.name,
-            database::URL_ENV
+            address_names(&db.engine)
         ));
     } else {
         let _: DatabaseInfo = client.delete_json(&path).await?;
@@ -398,12 +410,13 @@ fn short(id: Uuid) -> String {
     id.simple().to_string()[..8].to_string()
 }
 
-/// A MySQL backup is gzipped SQL, a PostgreSQL one an archive of its own.
+/// A MySQL backup is gzipped SQL, a Redis one a snapshot, a PostgreSQL one
+/// an archive of its own.
 fn backup_file_name(db: &DatabaseInfo, backup: &BackupInfo) -> String {
-    let ending = if db.engine == database::MYSQL {
-        "sql.gz"
-    } else {
-        "dump"
+    let ending = match db.engine.as_str() {
+        database::MYSQL => "sql.gz",
+        database::REDIS => "rdb",
+        _ => "dump",
     };
     format!(
         "{}-{}.{ending}",
@@ -433,10 +446,14 @@ async fn download_to(
         path.display(),
         size(bytes as i64)
     ));
-    output::hint(if db.engine == database::MYSQL {
-        "Restore it anywhere with `gunzip -c <file> | mysql <database>`, or here with `merkeb db restore --file`."
-    } else {
-        "Restore it anywhere with `pg_restore`, or here with `merkeb db restore --file`."
+    output::hint(match db.engine.as_str() {
+        database::MYSQL => {
+            "Restore it anywhere with `gunzip -c <file> | mysql <database>`, or here with `merkeb db restore --file`."
+        }
+        database::REDIS => {
+            "It is a Redis snapshot: any Redis starts from it when it is its `dump.rdb`. Restore it here with `merkeb db restore --file`."
+        }
+        _ => "Restore it anywhere with `pg_restore`, or here with `merkeb db restore --file`.",
     });
     Ok(())
 }

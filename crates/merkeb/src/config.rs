@@ -68,9 +68,10 @@ pub struct MerkebConfig {
     /// one: the directories below it that are apps of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
-    /// `postgres` or `mysql` gives the app a database of that kind on its
-    /// server, created by the first deploy, with its address in
-    /// `DATABASE_URL`. A list gives it one of each kind named.
+    /// `postgres`, `mysql` or `redis` gives the app a database of that kind
+    /// on its server, created by the first deploy, with its address in
+    /// `DATABASE_URL` (`REDIS_URL` for Redis). A list gives it one of each
+    /// kind named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Wanted>,
     /// Paths of this app's address that another service of the project
@@ -167,7 +168,7 @@ impl Wanted {
         };
         if words.is_empty() {
             return Err(
-                "is an empty list. Remove it, or name a kind: \"postgres\" or \"mysql\""
+                "is an empty list. Remove it, or name a kind: \"postgres\", \"mysql\" or \"redis\""
                     .to_string(),
             );
         }
@@ -713,6 +714,13 @@ A_KEY = "one"
             ["postgres", "mysql"]
         );
         assert_eq!(with("database = [\"mysql\"]").unwrap().engines(), ["mysql"]);
+        assert_eq!(with("database = \"redis\"").unwrap().engines(), ["redis"]);
+        assert_eq!(
+            with("database = [\"valkey\", \"postgres\"]")
+                .unwrap()
+                .engines(),
+            ["postgres", "redis"]
+        );
 
         let refused = |line: &str| with(line).unwrap_err().to_string();
         assert!(

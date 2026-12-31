@@ -328,6 +328,12 @@ if (role === "user") {
         "MySQL",
       );
     }
+    if (process.env.REDIS_DATABASE) {
+      assert.equal(
+        (await page.locator(`[data-test="kind-${process.env.REDIS_DATABASE}"]`).innerText()).trim(),
+        "Redis",
+      );
+    }
     await page.locator(`tr[data-database="${database}"] td:first-child a`).click();
     await page.locator('[data-test="database-title"] .badge[data-status="READY"]').waitFor({ timeout: LONG });
     const byHand = page.locator('tr[data-reason="manual"]');

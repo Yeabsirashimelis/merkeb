@@ -803,7 +803,7 @@ fn deploy_lifecycle_through_the_cli() {
         said.contains("'oracle', which is not a kind of database merkeb makes"),
         "{said}"
     );
-    assert!(said.contains("postgres, mysql"), "{said}");
+    assert!(said.contains("postgres, mysql, redis"), "{said}");
     fs::write(app_dir.join("merkeb.toml"), &before_database).unwrap();
     let out = platform.merkeb(&root, &["db", "create", "things", "--engine", "oracle"]);
     assert!(!out.status.success());
@@ -825,6 +825,20 @@ fn deploy_lifecycle_through_the_cli() {
         !out.contains("things") && !out.contains("shop_mkb_new"),
         "{out}"
     );
+    // A Redis is a service of its own on a server. This machine is none:
+    // that is said, and what was asked for can be taken back.
+    let out = platform.merkeb(&root, &["db", "create", "cache", "--engine", "redis"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("Redis databases need a Linux server set up by merkeb"),
+        "{said}"
+    );
+    let out = platform.ok(&root, &["db", "list"]);
+    assert!(out.contains("cache") && out.contains("redis"), "{out}");
+    platform.ok(&root, &["db", "delete", "cache", "--yes"]);
+    let out = platform.ok(&root, &["db", "list"]);
+    assert!(!out.contains("cache"), "{out}");
 
     // ── Scheduled jobs ──────────────────────────────────────────────────────
     let out = platform.ok(&app_dir, &["jobs"]);

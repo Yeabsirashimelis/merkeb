@@ -528,6 +528,183 @@ m db delete st_other_mysql --yes || die "the second MySQL database could not be 
 [ "$(maria "SELECT COUNT(*) FROM merkeb.owned WHERE name = 'st_other_mysql'")" = "0" ] \
     || die "a deleted MySQL database is still written down as merkeb's"
 
+step "An app that asks for Redis gets one of its own"
+# Whether this machine had a Redis before merkeb: one that was there stays.
+had_redis="$(remote 'command -v redis-server || command -v valkey-server || true')"
+CACHE="$WORK/st-cache"
+mkdir -p "$CACHE"
+cat > "$CACHE/server.py" <<'EOF'
+import http.server, os, subprocess
+
+CLIENT = 'c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli; exec "$c" -u "$REDIS_URL" --no-auth-warning "$@"'
+
+def redis(*words):
+    asked = subprocess.run(["sh", "-c", CLIENT, "sh", *words], capture_output=True, text=True)
+    return asked.stdout.strip() if asked.returncode == 0 else "-"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        env = os.environ
+        same = env["REDIS_URL"].endswith("@%s:%s" % (env["REDIS_HOST"], env["REDIS_PORT"]))
+        body = "deploys=%s greeting=%s url=%s names=%s database_url=%s" % (
+            redis("GET", "deploys"),
+            redis("GET", "greeting"),
+            env["REDIS_URL"].split(":")[0],
+            "agree" if same and env["REDIS_PASSWORD"] in env["REDIS_URL"] else "differ",
+            "yes" if "DATABASE_URL" in env else "no")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$CACHE/setup.sh" <<'EOF'
+set -e
+c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli
+"$c" -u "$REDIS_URL" --no-auth-warning INCR deploys >/dev/null
+"$c" -u "$REDIS_URL" --no-auth-warning SET greeting hello >/dev/null
+EOF
+cat > "$CACHE/merkeb.toml" <<'EOF'
+name = "st-cache"
+runtime = "system"
+command = "python3 server.py"
+release = "sh setup.sh"
+database = "redis"
+port = 18090
+EOF
+inside "$CACHE" m deploy || die "the app with Redis did not deploy"
+expect "Creating the Redis database 'st_cache_redis'"
+expect "Database 'st_cache_redis' is ready. The app is given its address as REDIS_URL"
+# Redis is kept beside a database, not in the place of one.
+CACHED="deploys=1 greeting=hello url=redis names=agree database_url=no"
+[ "$(answer 18090 /)" = "$CACHED" ] || die "the app with Redis answers: $(answer 18090 /)"
+m db list || die "could not list databases"
+expect "st_cache_redis"
+expect "redis"
+
+# What is on the machine for a Redis database: its settings, a line of
+# them, and a command put to it with or without its password.
+conf_of() { remote "grep -l \"database '$1'\" /var/lib/merkeb/agent/redis/*/redis.conf" || true; }
+set_of() { remote "sed -n 's/^$2 //p' '$(conf_of "$1")'" || true; }
+redis_cli='c=redis-cli; command -v redis-cli >/dev/null 2>&1 || c=valkey-cli'
+asked() { remote "$redis_cli; REDISCLI_AUTH='$(set_of "$1" requirepass)' \"\$c\" -h 127.0.0.1 -p '$(set_of "$1" port)' $2 2>&1" || true; }
+# Wait until the app with Redis answers what it should.
+cache_answers() {
+    for _ in $(seq 1 40); do
+        [ "$(answer 18090 /)" != "$1" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
+port="$(set_of st_cache_redis port)"
+[ -n "$port" ] || die "the Redis database has no settings on the machine"
+# It listens to this machine only, wants its password, and is not the one
+# the system starts for everybody.
+remote "ss -ltnH | grep -E ':$port\b' | grep -vqE '127\.0\.0\.1:$port' && exit 1; ss -ltnH | grep -qE '127\.0\.0\.1:$port'" \
+    || die "the Redis database does not listen on 127.0.0.1 alone: $(remote "ss -ltnH | grep $port" || true)"
+case "$(remote "$redis_cli; \"\$c\" -h 127.0.0.1 -p $port GET greeting 2>&1" || true)" in
+    *NOAUTH*) ;;
+    *) die "the Redis database answers without its password" ;;
+esac
+[ "$(asked st_cache_redis 'GET greeting')" = "hello" ] || die "the Redis database does not answer with its password"
+if [ -z "$had_redis" ]; then
+    remote "! ss -ltnH | grep -qE ':6379\b'" || die "a Redis open to everybody was left running on port 6379"
+fi
+# It runs as a user of its own, and its password is not for others to read.
+owner="$(remote "ps -o user:32= -p \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\"" || true)"
+case "$owner" in
+    mkb-*) ;;
+    *) die "the Redis database runs as '$owner', not as a user of its own" ;;
+esac
+remote "! runuser -u nobody -- cat '$(conf_of st_cache_redis)' >/dev/null 2>&1" \
+    || die "the settings of the Redis database, password included, can be read by anybody"
+# Whoever has the password can ask Redis to write its files elsewhere:
+# the old way from a Redis to the machine it runs on. There is nowhere.
+data="$(set_of st_cache_redis dir)"
+for target in /etc /usr/local/bin /root /var/lib/merkeb /var/spool/cron; do
+    asked st_cache_redis "CONFIG SET dir $target" >/dev/null
+    asked st_cache_redis "CONFIG SET dbfilename st-escape" >/dev/null
+    asked st_cache_redis "SAVE" >/dev/null
+    remote "[ ! -e $target/st-escape ]" || die "the Redis database wrote a file into $target"
+done
+asked st_cache_redis "CONFIG SET dir $data" >/dev/null
+asked st_cache_redis "CONFIG SET dbfilename dump.rdb" >/dev/null
+asked st_cache_redis "SAVE" >/dev/null
+[ "$(asked st_cache_redis 'CONFIG GET dir' | tail -n 1)" = "$data" ] || die "the Redis database is not back in its own directory"
+
+# Killed, it comes back by itself with what it held.
+sleep 2
+remote "kill -9 \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\""
+cache_answers "$CACHED" || die "after its Redis was killed the app answers: $(answer 18090 /)"
+
+step "A Redis database is backed up and restored"
+m db backup st_cache_redis --download "$WORK/redis-before.rdb" || die "the Redis backup could not be downloaded"
+[ "$(head -c 5 "$WORK/redis-before.rdb")" = "REDIS" ] || die "the Redis backup is not a snapshot"
+# A second release: its release command counts one more, after a copy.
+echo '# again' >> "$CACHE/server.py"
+inside "$CACHE" m deploy || die "the app with Redis did not deploy a second time"
+MOVED="deploys=2 greeting=hello url=redis names=agree database_url=no"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "after its second release the app with Redis answers: $(answer 18090 /)"
+m db backups st_cache_redis || die "could not list the backups of the Redis database"
+expect "before v2 of st-cache"
+
+# What is no snapshot is refused before anything is stopped: SQL, a dump
+# of another kind of database, and a snapshot that breaks off.
+refused db restore st_cache_redis --file "$WORK/words.sql" --yes
+expect "is not a Redis dump"
+expect "Nothing was changed"
+refused db restore st_cache_redis --file "$WORK/mysql-before.sql.gz" --yes
+expect "is not a Redis dump"
+head -c 40 "$WORK/redis-before.rdb" > "$WORK/redis-cut.rdb"
+refused db restore st_cache_redis --file "$WORK/redis-cut.rdb" --yes
+expect "is not a snapshot this server's Redis can read"
+expect "Nothing was changed"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "a refused restore changed the Redis database: $(answer 18090 /)"
+# And a snapshot is not taken for a dump of the other kinds.
+refused db restore st_both --file "$WORK/redis-before.rdb" --yes
+expect "Nothing was changed"
+refused db restore st_both_mysql --file "$WORK/redis-before.rdb" --yes
+expect "Nothing was changed"
+
+m db restore st_cache_redis --file "$WORK/redis-before.rdb" --yes || die "the Redis backup was not restored"
+cache_answers "$CACHED" || die "after the Redis restore the app answers: $(answer 18090 /)"
+undo="$(printf '%s\n' "$said" | sed -n 's/.*db restore --backup \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)"
+[ -n "$undo" ] || die "the Redis restore did not say how to undo it"
+m db restore st_cache_redis --backup "$undo" --yes || die "the Redis restore could not be undone"
+cache_answers "$MOVED" || die "after undoing the Redis restore the app answers: $(answer 18090 /)"
+# What was restored is kept like anything else: every write is logged
+# again, so it is still there after the server is killed.
+[ "$(set_of st_cache_redis appendonly)" = "yes" ] || die "after a restore the Redis database no longer logs its writes"
+asked st_cache_redis "SET after-restore kept" >/dev/null
+sleep 2
+remote "kill -9 \"\$(ss -ltnpH | sed -n 's/.*:$port .*pid=\([0-9]*\).*/\1/p' | head -n 1)\""
+cache_answers "$MOVED" || die "after a restore and a kill the app with Redis answers: $(answer 18090 /)"
+[ "$(asked st_cache_redis 'GET after-restore')" = "kept" ] || die "a write made after a restore was lost when Redis was killed"
+
+# One whose service and user are gone, as after merkeb was taken off the
+# machine with the data kept and set up again, is given them back.
+unit="$(remote "systemctl list-units --plain --no-legend 'merkeb-redis-*' | awk '{print \$1}' | head -n 1")"
+remote "systemctl disable --now '$unit' >/dev/null 2>&1; rm -f '/etc/systemd/system/$unit'; systemctl daemon-reload; userdel '$owner'"
+cache_answers "$MOVED" || die "a Redis database that lost its service did not come back: $(answer 18090 /)"
+[ "$(asked st_cache_redis 'GET after-restore')" = "kept" ] || die "a Redis database that lost its service came back without its data"
+
+# A second one is another server: its own port, its own password, and
+# nothing of the first in it. Deleted, nothing of it is left.
+m db create st_other_redis --engine redis || die "a second Redis database could not be created"
+other_port="$(set_of st_other_redis port)"
+[ -n "$other_port" ] && [ "$other_port" != "$port" ] || die "two Redis databases share the port '$other_port'"
+[ "$(set_of st_other_redis requirepass)" != "$(set_of st_cache_redis requirepass)" ] || die "two Redis databases share a password"
+[ "$(asked st_other_redis 'DBSIZE')" = "0" ] || die "a new Redis database is not empty: $(asked st_other_redis 'DBSIZE')"
+other_dir="$(dirname "$(conf_of st_other_redis)")"
+m db delete st_other_redis --yes || die "the second Redis database could not be deleted"
+remote "[ ! -e '$other_dir' ] && ! ss -ltnH | grep -qE ':$other_port\b' && [ \"\$(systemctl list-units --all --plain --no-legend 'merkeb-redis-*' | grep -vc not-found)\" = 1 ] && [ \"\$(ls /etc/systemd/system/merkeb-redis-*.service | wc -l)\" = 1 ]" \
+    || die "a deleted Redis database left its files, its service or its port behind"
+[ "$(answer 18090 /)" = "$MOVED" ] || die "deleting another Redis database changed this one: $(answer 18090 /)"
+
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
 inside "$PROJECT/api" m deploy || die "the second deploy failed"
@@ -964,7 +1141,7 @@ EOF
 
     step "The dashboard, clicked through in a browser"
     open_dashboard "$MERKEB_HOME" 4790
-    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash MYSQL_DATABASE=st_both_mysql HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
+    if ! DASHBOARD_URL="$dashboard_url" APP=st-dash DATABASE=st_dash MYSQL_DATABASE=st_both_mysql REDIS_DATABASE=st_cache_redis HOOK=http://127.0.0.1:18086/hook node "$HERE/dashboard-test.mjs"; then
         close_dashboard 4790
         die "the dashboard does not work"
     fi
@@ -990,7 +1167,8 @@ step "The apps come back after a restart while the control server is down"
 remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/dev/null; systemctl start merkeb-agent"
 came_back=no
 for _ in $(seq 1 30); do
-    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ]; then
+    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ] \
+        && [ "$(answer 18090 /)" = "$MOVED" ]; then
         came_back=yes
         break
     fi
@@ -1054,6 +1232,15 @@ remote '
         [ ! -e "$path" ] || left="$left $path"
     done
     ! command -v mariadbd >/dev/null 2>&1 && [ ! -x /usr/sbin/mariadbd ] && [ ! -x /usr/libexec/mariadbd ] || left="$left mariadb"
+    # So did Redis, unless one was here before.
+    if [ -z "'"$had_redis"'" ]; then
+        ! command -v redis-server >/dev/null 2>&1 && ! command -v valkey-server >/dev/null 2>&1 || left="$left redis"
+        for path in /var/lib/redis /var/lib/valkey /etc/redis /etc/valkey; do
+            [ ! -e "$path" ] || left="$left $path"
+        done
+    fi
+    [ -z "$(ls /etc/systemd/system/merkeb-redis-*.service 2>/dev/null)" ] || left="$left redis-units"
+    ! pgrep -x redis-server >/dev/null 2>&1 && ! pgrep -x valkey-server >/dev/null 2>&1 || [ -n "'"$had_redis"'" ] || left="$left redis-running"
     if command -v psql >/dev/null 2>&1; then
         stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"
         [ "$stamped" = "0" ] || left="$left databases"

@@ -17,6 +17,10 @@ work="$(mktemp -d)"
 # The address of this computer the machine's API is reached at. One that a
 # second machine reaches too, when the test is given one (API_ADDRESS).
 api="${API_ADDRESS:-127.0.0.1}"
+# A second machine also reaches the databases of this one, on the port
+# servers ask each other on.
+more=""
+[ -z "${API_ADDRESS:-}" ] || more=",hostfwd=tcp:$api:443-:443"
 
 finish() {
     [ ! -f "$work/pid" ] || kill "$(cat "$work/pid")" 2>/dev/null || true
@@ -45,7 +49,7 @@ cloud-localds "$work/seed.iso" "$work/user-data" "$work/meta-data"
 qemu-system-x86_64 -enable-kvm -cpu host -m 3072 -smp 2 -display none \
     -drive "file=$work/disk.qcow2,if=virtio" \
     -drive "file=$work/seed.iso,if=virtio,format=raw" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:$api:8443-:8443" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:$api:8443-:8443$more" \
     -device virtio-net-pci,netdev=net0 \
     -serial "file:$work/console.log" -pidfile "$work/pid" -daemonize
 

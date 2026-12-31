@@ -157,6 +157,9 @@ jobs:
         run: |
           here="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
           [ -n "$here" ] || { echo "this machine has no address on Docker's network" >&2; exit 1; }
+          # The virtual machine's port 443 is opened at that address, for
+          # the second machine to reach its databases.
+          sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
           BIN=target/x86_64-unknown-linux-musl/release API_ADDRESS="$here" \
             SECOND="root@$(cat "$RUNNER_TEMP/second/address")" SECOND_IDENTITY="$RUNNER_TEMP/second/key" \
             MERKEB="$PWD/target/x86_64-unknown-linux-musl/release/merkeb" \

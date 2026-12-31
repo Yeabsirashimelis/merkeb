@@ -1083,8 +1083,108 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(out.contains("You are not told"), "{out}");
 
+    // ── Previews ────────────────────────────────────────────────────────────
+    // The project deployed a second time, beside the app: an app of its
+    // own on a port of its own, with the app's secrets, and merkeb.toml
+    // left as it is.
+    let own = http_get(app_port, "/").unwrap();
+    platform.ok(&app_dir, &["secret", "set", "GREETING=previewed"]);
+    wait_for(
+        "the app to have its secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some("previewed from the app")).then_some(()),
+    );
+    let written = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    let out = platform.ok(&app_dir, &["deploy", "--preview", "pr-7"]);
+    assert!(out.contains("Created the preview 'web-pr-7'"), "{out}");
+    assert!(out.contains("Preview 'pr-7':"), "{out}");
+    assert_eq!(
+        fs::read_to_string(app_dir.join("merkeb.toml")).unwrap(),
+        written
+    );
+    let preview_port = |listed: &str, name: &str| -> u16 {
+        listed
+            .lines()
+            .find(|line| line.contains(name))
+            .and_then(|line| line.rsplit_once("port "))
+            .and_then(|(_, port)| port.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no port of {name} in: {listed}"))
+    };
+    let listed = platform.ok(&app_dir, &["preview", "list"]);
+    assert!(listed.contains("pr-7, made "), "{listed}");
+    let port7 = preview_port(&listed, "web-pr-7");
+    // The app's own port is the app's: a preview is given another.
+    assert_ne!(port7, app_port);
+    assert_eq!(
+        http_get(port7, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    // The secrets it was made with are its own from then on.
+    platform.ok(&app_dir, &["secret", "remove", "GREETING"]);
+    wait_for(
+        "the app to be without its secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some(own.as_str())).then_some(()),
+    );
+    assert_eq!(
+        http_get(port7, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    // Deployed again with nothing changed, it is the same preview.
+    let out = platform.ok(&app_dir, &["deploy", "--preview", "pr-7"]);
+    assert!(out.contains("has not changed"), "{out}");
+    assert!(!out.contains("Created the preview"), "{out}");
+    let out = platform.merkeb(&app_dir, &["deploy", "--preview", "PR 7"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be the name of a preview"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The app is deployed as before, and is not the preview.
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("web has not changed"), "{out}");
+    // A second one, and the first deleted: the second and the app stay.
+    platform.ok(&app_dir, &["deploy", "--preview", "pr-8"]);
+    let port8 = preview_port(&platform.ok(&app_dir, &["preview", "list"]), "web-pr-8");
+    let out = platform.ok(&app_dir, &["preview", "delete", "pr-7", "--yes"]);
+    assert!(
+        out.contains("The preview 'pr-7' is deleted (web-pr-7)"),
+        "{out}"
+    );
+    wait_for(
+        "the deleted preview to stop",
+        Duration::from_secs(30),
+        || http_get(port7, "/").is_none().then_some(()),
+    );
+    let listed = platform.ok(&root, &["apps"]);
+    assert!(
+        !listed.contains("web-pr-7") && listed.contains("web-pr-8"),
+        "{listed}"
+    );
+    assert_eq!(http_get(port8, "/").as_deref(), Some(own.as_str()));
+    assert_eq!(http_get(app_port, "/").as_deref(), Some(own.as_str()));
+    let out = platform.ok(&app_dir, &["preview", "delete", "pr-7", "--yes"]);
+    assert!(out.contains("nothing to delete"), "{out}");
+    // Somebody else has no previews of it to see or to make.
+    let out = platform.merkeb_as("bob", &app_dir, &["deploy", "--preview", "pr-9"]);
+    assert!(
+        !out.status.success(),
+        "bob made a preview of an app of ada's"
+    );
+
     // ── Delete ──────────────────────────────────────────────────────────────
+    // With the app go its previews.
     platform.ok(&app_dir, &["delete", "--yes"]);
+    wait_for(
+        "the preview of the deleted app to stop",
+        Duration::from_secs(30),
+        || http_get(port8, "/").is_none().then_some(()),
+    );
     wait_for("the deleted app to stop", Duration::from_secs(30), || {
         http_get(app_port, "/").is_none().then_some(())
     });

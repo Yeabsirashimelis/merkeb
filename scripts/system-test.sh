@@ -1257,9 +1257,108 @@ pushed() {
 pushed || die "the deploy of the runner failed"
 [ "$(answer 18081 /)" = "version=3 notes=3 greeting=hello" ] \
     || die "after the push the API answers: $(answer 18081 /)"
+# The same runner on a pull request: the project is deployed a second
+# time, as a preview beside the app, and deleted when it is closed.
+inside "$PROJECT/api" m github --previews || die "\`merkeb github --previews\` failed"
+expect "Wrote .github/workflows/merkeb-preview.yml"
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token was not shown again"
+preview_workflow="$PROJECT/.github/workflows/merkeb-preview.yml"
+grep -q 'merkeb deploy --preview "$PREVIEW"' "$preview_workflow" || die "the preview workflow deploys no preview"
+grep -q 'merkeb preview delete "$PREVIEW" --yes' "$preview_workflow" || die "the preview workflow deletes no preview"
+runner_dir="$runner/checkout/api"
+on_runner() {
+    local status=0
+    said="$(cd "$runner_dir" && MERKEB_HOME="$runner/home" MERKEB_SERVER="$server" \
+        MERKEB_TOKEN="$token" MERKEB_CA_CERT="$runner/server.pem" \
+        MERKEB_PREVIEW_SUMMARY="$runner/preview.md" "$MERKEB" "$@" 2>&1 </dev/null)" || status=$?
+    printf '%s\n' "$said" | sed 's/^/    /'
+    return "$status"
+}
+# The port of a preview, as `merkeb preview list` in a directory has it.
+preview_port() {
+    inside "${2:-$PROJECT/api}" m preview list >/dev/null || die "\`merkeb preview list\` failed"
+    printf '%s\n' "$said" | sed -n "s/.*${1:-stshop-api-pr-5} .*port \\([0-9][0-9]*\\).*/\\1/p" | head -n 1
+}
+sed -i.bak 's/version=3/version=4/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+on_runner deploy --preview pr-5 || die "the preview of the pull request did not deploy"
+expect "Created the preview 'stshop-api-pr-5'"
+expect "Database 'stshop_api_pr_5' is ready"
+expect "Preview 'pr-5':"
+cmp -s "$runner/checkout/api/merkeb.toml" "$PROJECT/api/merkeb.toml" || die "deploying a preview changed merkeb.toml"
+grep -q '^\*\*Preview `pr-5`\*\*' "$runner/preview.md" || die "nothing was written to put under the pull request: $(cat "$runner/preview.md" 2>&1)"
+grep -q 'stshop-api-pr-5' "$runner/preview.md" || die "what goes under the pull request does not name the preview"
+previewed="$(preview_port)"
+[ -n "$previewed" ] && [ "$previewed" != "18081" ] || die "the preview has no port of its own: '$previewed'"
+# The change, the app's secret, and a database of its own that its
+# release command filled. The app is as it was.
+[ "$(answer "$previewed" /)" = "version=4 notes=1 greeting=hello" ] \
+    || die "the preview answers: $(answer "$previewed" /)"
+[ "$(answer 18081 /)" = "version=3 notes=3 greeting=hello" ] \
+    || die "with a preview beside it the API answers: $(answer 18081 /)"
+# A second push to the pull request is a release of the same preview.
+sed -i.bak 's/version=4/version=5/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+on_runner deploy --preview pr-5 || die "the second deploy of the preview failed"
+case "$said" in *"Created the preview"*) die "the second push made a second preview" ;; esac
+previewed="$(preview_port)"
+[ "$(answer "$previewed" /)" = "version=5 notes=2 greeting=hello" ] \
+    || die "after the second push the preview answers: $(answer "$previewed" /)"
+# The pull request is closed: the preview goes, with its database.
+on_runner preview delete pr-5 --yes || die "the preview could not be deleted"
+expect "The preview 'pr-5' is deleted (stshop-api-pr-5)"
+gone=no
+for _ in $(seq 1 60); do
+    if [ -z "$(answer "$previewed" /)" ] \
+        && [ "$(remote "runuser -u postgres -- psql -X -q -tA -c \"SELECT count(*) FROM pg_database WHERE datname = 'stshop_api_pr_5'\"" || true)" = "0" ]; then
+        gone=yes
+        break
+    fi
+    sleep 1
+done
+[ "$gone" = "yes" ] || die "the deleted preview left its app or its database behind"
+m db list || die "could not list databases"
+case "$said" in *stshop_api_pr_5*) die "the database of the deleted preview is still listed" ;; esac
+expect "stshop_api"
+on_runner preview delete pr-5 --yes || die "deleting a preview that is gone failed"
+expect "nothing to delete"
+# The whole project as a preview, from its root: one of every service,
+# and the one that does not build is said to have failed.
+runner_dir="$runner/checkout"
+if on_runner deploy --preview pr-6; then die "a preview with a service that does not build counted as deployed"; fi
+expect "Created the preview 'stshop-api-pr-6'"
+expect "Created the preview 'stshop-web-pr-6'"
+expect "1 of 3 services did not deploy"
+expect "Preview 'pr-6':"
+for name in stshop-api-pr-6 stshop-web-pr-6 stshop-broken-pr-6; do
+    grep -q "$name" "$runner/preview.md" || die "what goes under the pull request does not name $name"
+done
+[ "$(answer "$(preview_port stshop-api-pr-6 "$PROJECT")" /)" = "version=5 notes=1 greeting=hello" ] \
+    || die "the preview of the API in the project answers: $(answer "$(preview_port stshop-api-pr-6 "$PROJECT")" /)"
+web_preview="$(preview_port stshop-web-pr-6 "$PROJECT")"
+[ -n "$web_preview" ] && [ "$web_preview" != "18082" ] || die "the preview of the site has no port of its own: '$web_preview'"
+case "$(answer "$web_preview" /)" in
+    *"<h1>stshop</h1>"*) ;;
+    *) die "the preview of the site answers: $(answer "$web_preview" /)" ;;
+esac
+[ "$(status_of 18082 /)" = "200" ] || die "the site itself stopped answering beside its preview"
+on_runner preview delete pr-6 --yes || die "the preview of the project could not be deleted"
+for name in stshop-api-pr-6 stshop-web-pr-6 stshop-broken-pr-6; do
+    expect "$name"
+done
+for _ in $(seq 1 60); do
+    [ -n "$(answer "$web_preview" /)" ] || break
+    sleep 1
+done
+[ -z "$(answer "$web_preview" /)" ] || die "the deleted preview of the site still answers"
+m apps || die "could not list apps"
+case "$said" in *pr-6*) die "an app of the deleted preview is still listed" ;; esac
+runner_dir="$runner/checkout/api"
+[ "$(answer 18081 /)" = "version=3 notes=3 greeting=hello" ] \
+    || die "after its preview was deleted the API answers: $(answer 18081 /)"
 inside "$PROJECT/api" m github --remove || die "\`merkeb github --remove\` failed"
 expect "Removed the access token"
-[ ! -e "$workflow" ] || die "the workflow is still there"
+expect "Removed .github/workflows/merkeb-preview.yml"
+[ ! -e "$workflow" ] && [ ! -e "$preview_workflow" ] || die "a workflow is still there"
 if pushed; then die "the token still deploys after it was removed"; fi
 
 # ── What the apps use ──────────────────────────────────────────────────────

@@ -622,7 +622,8 @@ names without the underscore, and `DB_HOST`/`DB_PORT`/`DB_DATABASE`/
 left as it is and the database is refused: the two cannot be installed
 side by side.
 
-An app with both kinds has one of each. `DATABASE_URL` and the names that
+An app with both kinds has one of each, and both are copied before a
+release command runs. `DATABASE_URL` and the names that
 belong to no kind (`DB_HOST` and the like) then speak of the PostgreSQL
 one; the MySQL one is under the `MYSQL…` names. Commands that take a
 database's name need it then: `merkeb db backup shop_mysql`. A database is

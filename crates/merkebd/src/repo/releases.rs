@@ -127,6 +127,28 @@ pub async fn about_to_run(db: &Db, release_id: Uuid) -> Result<Option<(i64, Stri
         .transpose()
 }
 
+/// Note the backup of another of the app's databases made before a
+/// release runs: `set_backup` names the first.
+pub async fn add_backup(db: &Db, release_id: Uuid, backup_id: Uuid) -> Result<(), Error> {
+    sqlx::query("INSERT OR IGNORE INTO release_backups (release_id, backup_id) VALUES ($1, $2)")
+        .bind(release_id)
+        .bind(backup_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The backups `add_backup` noted for a release that still exist.
+pub async fn more_backups(db: &Db, release_id: Uuid) -> Result<Vec<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT l.backup_id FROM release_backups l JOIN backups b ON b.id = l.backup_id
+         WHERE l.release_id = $1 ORDER BY b.created_at, l.backup_id",
+    )
+    .bind(release_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Note the backup made before a release runs.
 pub async fn set_backup(db: &Db, release_id: Uuid, backup_id: Uuid) -> Result<(), Error> {
     sqlx::query("UPDATE releases SET backup_id = $2 WHERE id = $1")

@@ -512,12 +512,16 @@ m db restore st_both_mysql --file "$WORK/mysql-before.sql.gz" --yes || die "the 
 [ "$(answer 18089 /)" = "mysql=1 shout=DEPLOYED! postgres=1 first=postgresql also=mysql" ] \
     || die "in the end the app with two databases answers: $(answer 18089 /)"
 
-# A second release: the copy made before its release command is of the
-# database DATABASE_URL names, and both databases are still the app's.
+# A second release: both databases are copied before its release command
+# runs, and both are still the app's.
 echo '# again' >> "$BOTH/server.py"
 inside "$BOTH" m deploy || die "the app with two databases did not deploy a second time"
 [ "$(answer 18089 /)" = "mysql=2 shout=DEPLOYED! postgres=2 first=postgresql also=mysql" ] \
     || die "after its second release the app answers: $(answer 18089 /)"
+m db backups st_both || die "could not list the backups of the PostgreSQL database"
+expect "before v2 of st-both"
+m db backups st_both_mysql || die "could not list the backups of the MySQL database"
+expect "before v2 of st-both"
 m db delete st_other_mysql --yes || die "the second MySQL database could not be deleted"
 [ "$(maria "SELECT COUNT(*) FROM mysql.user WHERE user = 'st_other_mysql'")" = "0" ] \
     || die "the user of a deleted MySQL database is still there"

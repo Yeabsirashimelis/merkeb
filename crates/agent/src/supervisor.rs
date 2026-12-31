@@ -1102,6 +1102,7 @@ pub mod test_support {
             mounts: Vec::new(),
             released: false,
             backup_first: None,
+            more_backups_first: Vec::new(),
         }
     }
 }

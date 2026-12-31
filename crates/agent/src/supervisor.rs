@@ -116,7 +116,10 @@ impl Routes {
             .collect();
         *self.behind_proxy.lock().unwrap() = specs
             .iter()
-            .filter(|spec| !spec.domains.is_empty() || mounted.contains(spec.name.as_str()))
+            // And those the app's first server asks this one for.
+            .filter(|spec| {
+                !spec.domains.is_empty() || mounted.contains(spec.name.as_str()) || spec.instance
+            })
             .map(|spec| spec.app_id)
             .collect();
     }
@@ -1108,6 +1111,9 @@ pub mod test_support {
             released: false,
             backup_first: None,
             more_backups_first: Vec::new(),
+            instance: false,
+            peers: Vec::new(),
+            spread: false,
         }
     }
 }

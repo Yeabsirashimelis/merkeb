@@ -70,6 +70,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/teams/{name}/members/{username}",
             web::delete().to(teams::remove_member),
         )
+        .route("/apps/{id}/servers", web::put().to(apps::set_servers))
         .route("/apps/{id}/team", web::put().to(teams::share_app))
         .route("/apps/{id}/team", web::delete().to(teams::unshare_app))
         // Servers

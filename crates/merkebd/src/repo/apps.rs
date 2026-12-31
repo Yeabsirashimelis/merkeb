@@ -63,6 +63,7 @@ fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
         owner: row.try_get("owner")?,
         team: row.try_get("team")?,
         role: row.try_get("role")?,
+        instances: Vec::new(),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -152,6 +153,7 @@ pub async fn get(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<AppInfo, Error>
         .await?;
     let mut app = app_from_row(&row)?;
     app.domains = domains::list(db, app.id).await?;
+    app.instances = super::instances::list(db, app.id).await?;
     Ok(app)
 }
 
@@ -165,6 +167,7 @@ pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<AppInfo>, Error> {
     let mut apps: Vec<AppInfo> = rows.iter().map(app_from_row).collect::<Result<_, _>>()?;
     for app in &mut apps {
         app.domains = domains::list(db, app.id).await?;
+        app.instances = super::instances::list(db, app.id).await?;
     }
     Ok(apps)
 }
@@ -393,18 +396,31 @@ pub async fn apply_report(db: &Db, agent_id: Uuid, report: &AppReport) -> Result
 
 /// Everything `agent_id` should be running or keeping stopped.
 pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Error> {
+    super::instances::catch_up(db, agent_id).await?;
+    // The apps this is the first server of, and then those it is another
+    // server of: these run the release that has proved itself on the
+    // first, under a generation of their own.
     let rows = sqlx::query(
-        "SELECT a.id, a.name, a.generation, a.desired,
+        "SELECT a.id, a.name, a.generation, a.desired, 0 AS instance,
                 r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
                 r.health_path, r.stop_timeout, r.runtime, r.release_command, r.static_dir,
                 r.settings, r.released,
                 CASE WHEN r.released = 0 THEN
                     (SELECT b.id FROM backups b WHERE b.id = r.backup_id)
-                END AS backup_first
+                END AS backup_first, a.created_at AS made
          FROM apps a
          JOIN releases r ON r.id = a.current_release_id
          WHERE a.agent_id = $1 AND r.ready = 1
-         ORDER BY a.created_at ASC",
+         UNION ALL
+         SELECT a.id, a.name, i.generation, i.desired, 1 AS instance,
+                r.id AS release_id, r.version, r.command, r.build, r.port, r.env,
+                r.health_path, r.stop_timeout, r.runtime, NULL AS release_command, r.static_dir,
+                r.settings, 1 AS released, NULL AS backup_first, a.created_at AS made
+         FROM app_instances i
+         JOIN apps a ON a.id = i.app_id
+         JOIN releases r ON r.id = i.release_id
+         WHERE i.agent_id = $1 AND r.ready = 1
+         ORDER BY made ASC",
     )
     .bind(agent_id)
     .fetch_all(db)
@@ -441,10 +457,21 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 released: row.try_get("released")?,
                 backup_first: row.try_get("backup_first")?,
                 more_backups_first: Vec::new(),
+                instance: row.try_get("instance")?,
+                peers: Vec::new(),
+                spread: false,
             })
         })
         .collect::<Result<_, Error>>()?;
     for spec in &mut specs {
+        if spec.instance {
+            // Its address and its jobs are on the app's first server.
+            spec.config.jobs.clear();
+            spec.spread = true;
+            continue;
+        }
+        spec.peers = super::instances::peers(db, spec.app_id).await?;
+        spec.spread = !super::instances::servers(db, spec.app_id).await?.is_empty();
         if !spec.released {
             spec.more_backups_first =
                 crate::repo::releases::more_backups(db, spec.release_id).await?;

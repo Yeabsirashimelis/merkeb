@@ -63,6 +63,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         persist: detected.persist,
         port: detected.port,
         server: None,
+        also_on: Vec::new(),
         health_path: None,
         stop_timeout: None,
         id: None,

@@ -170,7 +170,10 @@ async fn shutdown_signal() {
 /// Tell the apps whose addresses are affected that the proxy did not take
 /// a change, in the place they look for trouble: their own log.
 fn report_proxy_failure(logs: &LogSink, specs: &[AppSpec], failure: &str) {
-    for spec in specs.iter().filter(|spec| !spec.domains.is_empty()) {
+    for spec in specs
+        .iter()
+        .filter(|spec| !spec.domains.is_empty() || spec.spread)
+    {
         logs.system(
             spec.app_id,
             format!(
@@ -283,6 +286,11 @@ async fn run(config: AgentConfig) -> Result<()> {
                 }
                 specs = spec.apps.clone();
                 routes.note(&specs);
+                if let Some(proxy) = &proxy
+                    && let Err(e) = proxy.trust(spec.mesh.as_ref())
+                {
+                    eprintln!("Could not store what the servers know each other by: {e}");
+                }
                 databases.apply(spec.databases);
                 ctx.jobs.note(spec.job_requests);
                 reconcile(spec.apps, &mut apps, &mut leaving, &ctx);

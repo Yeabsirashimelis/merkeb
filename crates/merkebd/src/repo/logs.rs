@@ -16,6 +16,7 @@ fn entry_from_row(row: &SqliteRow) -> Result<LogEntry, Error> {
         stream: row.try_get("stream")?,
         message: row.try_get("message")?,
         created_at: row.try_get("created_at")?,
+        server: row.try_get("server")?,
     })
 }
 
@@ -35,8 +36,13 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
     for line in lines {
         apps.insert(line.app_id);
         let result = sqlx::query(
-            "INSERT INTO logs (app_id, stream, message, created_at)
-             SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM apps WHERE id = $1 AND agent_id = $5)",
+            // An app on several servers has each line say which it is from.
+            "INSERT INTO logs (app_id, stream, message, created_at, server)
+             SELECT $1, $2, $3, $4,
+                    CASE WHEN EXISTS (SELECT 1 FROM app_instances WHERE app_id = $1)
+                         THEN (SELECT name FROM agents WHERE id = $5) END
+              WHERE EXISTS (SELECT 1 FROM apps WHERE id = $1 AND agent_id = $5)
+                 OR EXISTS (SELECT 1 FROM app_instances WHERE app_id = $1 AND agent_id = $5)",
         )
         .bind(line.app_id)
         .bind(&line.stream)
@@ -69,8 +75,8 @@ pub async fn insert_batch(db: &Db, agent_id: Uuid, lines: &[LogLine]) -> Result<
 /// The most recent `limit` lines, oldest first.
 pub async fn recent(db: &Db, app_id: Uuid, limit: i64) -> Result<Vec<LogEntry>, Error> {
     let rows = sqlx::query(
-        "SELECT id, stream, message, created_at FROM (
-             SELECT id, stream, message, created_at FROM logs
+        "SELECT id, stream, message, created_at, server FROM (
+             SELECT id, stream, message, created_at, server FROM logs
              WHERE app_id = $1 ORDER BY id DESC LIMIT $2
          ) ORDER BY id ASC",
     )
@@ -84,7 +90,7 @@ pub async fn recent(db: &Db, app_id: Uuid, limit: i64) -> Result<Vec<LogEntry>, 
 /// Lines written after the line with id `after`, oldest first.
 pub async fn after(db: &Db, app_id: Uuid, after: i64, limit: i64) -> Result<Vec<LogEntry>, Error> {
     let rows = sqlx::query(
-        "SELECT id, stream, message, created_at FROM logs
+        "SELECT id, stream, message, created_at, server FROM logs
          WHERE app_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3",
     )
     .bind(app_id)

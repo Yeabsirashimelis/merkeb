@@ -102,6 +102,18 @@ async fn restart_attached(state: &AppState, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
+/// A database answers on its own server only, so an app on several
+/// servers cannot be given one: on the others it would not be reached.
+async fn on_one_server(state: &AppState, app_id: Uuid) -> ApiResult<()> {
+    let others = crate::repo::instances::servers(&state.db, app_id).await?;
+    if let Some((_, other)) = others.first() {
+        return Err(ApiError::bad_request(format!(
+            "The app also runs on the server '{other}', where a database on its first server would not answer. An app with a database made by merkeb runs on one server."
+        )));
+    }
+    Ok(())
+}
+
 /// Connect an app to a database on the same server.
 async fn attach_app(
     state: &AppState,
@@ -110,6 +122,7 @@ async fn attach_app(
     app_id: Uuid,
 ) -> ApiResult<()> {
     owned_app(state, app_id, user, Need::Change).await?;
+    on_one_server(state, app_id).await?;
     let agent = apps::agent_of(&state.db, app_id, user.id)
         .await
         .map_err(|e| match e {
@@ -191,6 +204,7 @@ pub async fn create(
 
     if let Some(app_id) = body.app {
         owned_app(&state, app_id, &user, Need::Change).await?;
+        on_one_server(&state, app_id).await?;
     }
     let agent_id = match (body.app, body.server.as_deref().map(str::trim)) {
         (Some(app_id), _) => apps::agent_of(&state.db, app_id, user.id)

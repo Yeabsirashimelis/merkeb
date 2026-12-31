@@ -79,11 +79,22 @@ pub async fn spec(
     }
     let databases = crate::routes::databases::specs_for_agent(&state, agent.id).await?;
     let job_requests = crate::repo::jobs::requests_for_agent(&state.db, agent.id).await?;
+    // An app on several servers: each of them proves itself to the others.
+    let mesh = if crate::repo::instances::takes_part(&state.db, agent.id).await? {
+        Some(
+            crate::mesh::identity(&state, agent.id)
+                .await
+                .map_err(ApiError::internal)?,
+        )
+    } else {
+        None
+    };
     Ok(HttpResponse::Ok().json(SpecResponse {
         revision,
         apps,
         databases,
         job_requests,
+        mesh,
     }))
 }
 
@@ -103,6 +114,7 @@ pub async fn report(
     // of its apps that were made from the old one go with it.
     let (_, known) = agents::reach(&state.db, agent.id).await?;
     agents::set_address(&state.db, agent.id, address.as_deref()).await?;
+    agents::set_seen_from(&state.db, agent.id, crate::address::between_servers(peer)).await?;
     if let (Some(old), Some(new)) = (known.as_deref(), address.as_deref())
         && old != new
     {
@@ -114,8 +126,26 @@ pub async fn report(
     }
 
     let mut applied = 0;
+    // What the first server of an app sends on to the others depends on
+    // how they are: it is told when one of them changes.
+    let mut moved = false;
     for app in &body.apps {
-        applied += apps::apply_report(&state.db, agent.id, app).await?;
+        let own = apps::apply_report(&state.db, agent.id, app).await?;
+        applied += own;
+        if own > 0 {
+            // A release that has just proved itself here goes on to the
+            // app's other servers.
+            moved |= crate::repo::instances::behind(&state.db, app.app_id).await?;
+        } else {
+            let before = crate::repo::instances::peers(&state.db, app.app_id).await?;
+            let taken = crate::repo::instances::apply_report(&state.db, agent.id, app).await?;
+            applied += taken;
+            moved |=
+                taken > 0 && before != crate::repo::instances::peers(&state.db, app.app_id).await?;
+        }
+    }
+    if moved {
+        state.notify_agents();
     }
     let now = chrono::Utc::now();
     for usage in &body.usage {

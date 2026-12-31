@@ -368,7 +368,7 @@ pub async fn watch(db: &Db, now: DateTime<Utc>, started: DateTime<Utc>) -> Resul
                 )
                 .await?;
             }
-            store::set_alerted(db, app.id, alerted).await?;
+            store::set_alerted(db, &app, alerted).await?;
         }
         if let Some((event, restarts)) = restart_event(&app, now) {
             // Told to nobody, it does not count as told: whoever adds an
@@ -385,7 +385,7 @@ pub async fn watch(db: &Db, now: DateTime<Utc>, started: DateTime<Utc>) -> Resul
                 .await?;
                 told = (!to.is_empty()).then_some(now);
             }
-            store::set_restarts(db, app.id, restarts, told).await?;
+            store::set_restarts(db, &app, restarts, told).await?;
         }
     }
     for server in store::watched_servers(db).await? {
@@ -644,6 +644,7 @@ mod tests {
 
     fn app() -> Watched {
         Watched {
+            on: None,
             id: Uuid::new_v4(),
             owner: Uuid::new_v4(),
             name: "shop".to_string(),
@@ -1156,6 +1157,93 @@ mod flow {
 
     fn now() -> DateTime<Utc> {
         "2030-01-02T03:04:05Z".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_app_that_goes_down_on_another_of_its_servers_is_told_of_with_that_server() {
+        let world = world().await;
+        let receiver = Receiver::start().await;
+        world
+            .destination(world.owner, "hook", &receiver.address())
+            .await;
+        let second = agents::create(&world.db, "second", "key-2").await.unwrap();
+        agents::update_info(&world.db, second, &shared::AgentReport::default())
+            .await
+            .unwrap();
+        crate::repo::instances::add(&world.db, world.app, second)
+            .await
+            .unwrap();
+        world.report(AppStatus::RUNNING, 0, None).await;
+        // What the other server is told, and what it says back.
+        let said = |status: AppStatus, restarts: i64, message: Option<&'static str>| {
+            let db = world.db.clone();
+            let app = world.app;
+            async move {
+                let spec = apps::specs_for_agent(&db, second)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|spec| spec.app_id == app)
+                    .expect("the release has run on the first server");
+                let report = AppReport {
+                    app_id: app,
+                    generation: spec.generation,
+                    status,
+                    pid: Some(1),
+                    restarts,
+                    health: None,
+                    message: message.map(str::to_string),
+                    serving: (status == AppStatus::RUNNING).then_some(1),
+                    port: Some(20001),
+                };
+                let taken = crate::repo::instances::apply_report(&db, second, &report)
+                    .await
+                    .unwrap();
+                assert_eq!(taken, 1);
+            }
+        };
+        said(AppStatus::RUNNING, 0, None).await;
+        world.round(now()).await;
+        assert!(receiver.bodies().is_empty());
+
+        said(
+            AppStatus::CRASHED,
+            5,
+            Some("exited with code 1, 5 times in a row"),
+        )
+        .await;
+        world.round(now()).await;
+        world.round(now() + Duration::seconds(10)).await;
+        let bodies = receiver.bodies();
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let event: Event = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(event.event, "app_down");
+        assert_eq!(event.server.as_deref(), Some("second"));
+        assert_eq!(
+            event.text,
+            "shop is down on second: exited with code 1, 5 times in a row"
+        );
+        // The first server runs it all the while, and is not spoken of.
+        world.report(AppStatus::RUNNING, 0, None).await;
+        world.round(now() + Duration::seconds(15)).await;
+        assert_eq!(receiver.bodies().len(), 1);
+
+        said(AppStatus::RUNNING, 5, None).await;
+        world.round(now() + Duration::seconds(20)).await;
+        let bodies = receiver.bodies();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let event: Event = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(event.event, "app_recovered");
+        assert_eq!(event.server.as_deref(), Some("second"));
+
+        // The server itself going away is told of with the app named.
+        let servers = store::watched_servers(&world.db).await.unwrap();
+        let other = servers
+            .iter()
+            .find(|server| server.name == "second")
+            .unwrap();
+        assert_eq!(other.apps, ["shop"]);
+        assert_eq!(store::for_server(&world.db, second).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

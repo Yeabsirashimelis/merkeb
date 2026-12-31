@@ -65,6 +65,7 @@ pub fn describe(method: &str, path: &str) -> Option<String> {
         ("DELETE", ["teams", team, "members", user]) => {
             format!("took '{user}' out of the team '{team}'")
         }
+        ("PUT", ["apps", _, "servers"]) => "set the servers of {app} to {name}".to_string(),
         ("PUT", ["apps", _, "team"]) => "put {app} into the team {name}".to_string(),
         ("DELETE", ["apps", _, "team"]) => "took {app} out of its team".to_string(),
         ("POST", ["servers"]) => "added the server {name}".to_string(),

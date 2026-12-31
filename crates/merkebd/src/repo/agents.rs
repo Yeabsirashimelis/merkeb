@@ -119,6 +119,17 @@ pub async fn set_address(db: &Db, id: Uuid, address: Option<&str>) -> Result<(),
     Ok(())
 }
 
+/// Remember where the agent connects from, whatever kind of address it
+/// is: the other servers reach this one there.
+pub async fn set_seen_from(db: &Db, id: Uuid, address: Option<String>) -> Result<(), Error> {
+    sqlx::query("UPDATE agents SET seen_from = $2 WHERE id = $1 AND seen_from IS NOT $2")
+        .bind(id)
+        .bind(address)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Whether the server can serve domains, and its public address if known.
 pub async fn reach(db: &Db, id: Uuid) -> Result<(bool, Option<String>), Error> {
     let row = sqlx::query("SELECT proxy, address FROM agents WHERE id = $1")

@@ -372,6 +372,9 @@ pub struct AppInfo {
     /// `viewer`.
     #[serde(default)]
     pub role: Option<String>,
+    /// The app on the servers it runs on besides its first.
+    #[serde(default)]
+    pub instances: Vec<InstanceInfo>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -693,6 +696,56 @@ pub struct AppSpec {
     /// several.
     #[serde(default)]
     pub more_backups_first: Vec<Uuid>,
+    /// This server is not the app's first: the app has no address of its
+    /// own here, no jobs and no release command, and takes the requests
+    /// the first server sends it.
+    #[serde(default)]
+    pub instance: bool,
+    /// On the app's first server: the other servers that run it now, by
+    /// address. Requests are shared out between this server and them.
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// The app runs on more servers than this one, whether or not any of
+    /// the others is up.
+    #[serde(default)]
+    pub spread: bool,
+}
+
+/// The name an app is asked for under between its servers. It is in no
+/// DNS: a server asks another for it by address, and each proves to the
+/// other that it belongs to the same merkeb.
+pub fn inner_host(app_id: Uuid) -> String {
+    format!("{}.{INNER_DOMAIN}", app_id.simple())
+}
+pub const INNER_DOMAIN: &str = "merkeb.internal";
+
+/// What a server proves itself to the others with, and checks them by.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Mesh {
+    /// The certificate every server's own was signed with.
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+}
+
+/// An app on one of its servers besides the first.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct InstanceInfo {
+    pub server: String,
+    pub online: bool,
+    pub status: AppStatus,
+    pub message: Option<String>,
+    pub health: Option<String>,
+    pub restarts: i64,
+    pub serving: Option<i64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `PUT /apps/{id}/servers`: every server the app runs on. The first is
+/// the one it was created on and cannot change.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct SetServers {
+    pub servers: Vec<String>,
 }
 
 /// Another app on the same server, reachable under `path` of the domains
@@ -754,6 +807,9 @@ pub struct SpecResponse {
     /// Runs of jobs that were asked for and are not reported yet.
     #[serde(default)]
     pub job_requests: Vec<JobRequest>,
+    /// Given when an app here runs on other servers too.
+    #[serde(default)]
+    pub mesh: Option<Mesh>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -829,6 +885,9 @@ pub struct LogEntry {
     pub stream: String,
     pub message: String,
     pub created_at: DateTime<Utc>,
+    /// The server the line is from, when the app is on several.
+    #[serde(default)]
+    pub server: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

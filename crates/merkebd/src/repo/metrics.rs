@@ -28,10 +28,11 @@ pub async fn record(
         return Ok(0);
     }
     let result = sqlx::query(
-        "INSERT INTO metrics (app_id, minute, cpu, memory)
-         SELECT $1, $2, $3, $4
+        "INSERT INTO metrics (app_id, minute, cpu, memory, agent_id)
+         SELECT $1, $2, $3, $4, $5
           WHERE EXISTS (SELECT 1 FROM apps WHERE id = $1 AND agent_id = $5)
-         ON CONFLICT (app_id, minute) DO UPDATE SET
+             OR EXISTS (SELECT 1 FROM app_instances WHERE app_id = $1 AND agent_id = $5)
+         ON CONFLICT (app_id, minute, agent_id) DO UPDATE SET
             memory = MAX(metrics.memory, excluded.memory),
             cpu = CASE
                     WHEN excluded.cpu IS NULL THEN metrics.cpu
@@ -49,11 +50,12 @@ pub async fn record(
     Ok(result.rows_affected())
 }
 
-/// The readings of an app since `since`, oldest first.
+/// The readings of an app since `since`, oldest first. An app on several
+/// servers uses what its servers use together.
 pub async fn list(db: &Db, app_id: Uuid, since: DateTime<Utc>) -> Result<Vec<MetricPoint>, Error> {
     let rows = sqlx::query(
-        "SELECT minute, cpu, memory FROM metrics
-          WHERE app_id = $1 AND minute >= $2 ORDER BY minute ASC",
+        "SELECT minute, SUM(cpu) AS cpu, SUM(memory) AS memory FROM metrics
+          WHERE app_id = $1 AND minute >= $2 GROUP BY minute ORDER BY minute ASC",
     )
     .bind(app_id)
     .bind(minute(since))

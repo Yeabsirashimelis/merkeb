@@ -878,7 +878,7 @@ function alertsView(main) {
         el("td", null, alert.everything ? "everybody's apps" : "your apps"),
         el("td", null, alert.last_ok ? time(alert.last_ok) : "never",
           alert.last_error && el("div", { class: "bad", style: "font-size:13px", "data-test": "alert-error" }, `The last one did not arrive: ${alert.last_error}`)),
-        el("td", { class: "right" }, el("div", { class: "actions", style: "margin:0;justify-content:flex-end" }, test, drop)));
+        el("td", { class: "right" }, el("div", { class: "actions", style: "margin:0;justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap" }, test, drop)));
     }));
   };
   every(5000, () => refresh());

@@ -1024,7 +1024,8 @@ esac
 box_podman() {
     remote "HOME=/root podman --root /var/lib/merkeb/containers/storage --runroot /run/merkeb/containers --tmpdir /run/merkeb/containers/libpod --storage-driver \"\$(sed -n 's/^driver=//p' /etc/merkeb/containers)\" $1" || true
 }
-box_id="$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX/merkeb.toml" | tr -d -)"
+box_app="$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX/merkeb.toml")"
+box_id="$(printf '%s' "$box_app" | tr -d -)"
 [ -n "$box_id" ] || die "merkeb.toml of the container app has no id"
 [ "$(box_podman "images --format '{{.Repository}}'" | grep -c "^localhost/merkeb/$box_id\$")" = "1" ] \
     || die "the image is not in merkeb's store: $(box_podman 'images')"
@@ -1042,7 +1043,7 @@ port = 18092
 memory = 64
 persist = ["/srv/kept"]
 database = "postgres"
-id = "$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX/merkeb.toml")"
+id = "$box_app"
 
 [env]
 KEY = "one\ntwo\nthree"
@@ -1115,7 +1116,7 @@ box_is version=2
 kept=""
 for _ in $(seq 1 30); do
     kept="$(box_podman "images --format '{{.Repository}}'" | grep -c "^localhost/merkeb/$box_id\$" || true)"
-    here="$(remote "ls /var/lib/merkeb/agent/apps/$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX/merkeb.toml")/releases | grep -c . || true")"
+    here="$(remote "ls /var/lib/merkeb/agent/apps/$box_app/releases | grep -c . || true")"
     [ "$kept" != "$here" ] || break
     sleep 1
 done

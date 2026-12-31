@@ -282,6 +282,10 @@ impl Engine {
             format!("{}/libpod", self.run),
             "--storage-driver".to_string(),
             self.driver.clone(),
+            // What Podman notes of its own doings would be read as lines
+            // the app wrote.
+            "--events-backend".to_string(),
+            "none".to_string(),
         ]
     }
 
@@ -563,7 +567,7 @@ mod tests {
             first_id: FIRST_ID + IDS,
         });
         assert!(script.starts_with(
-            "exec env HOME=/root CONTAINERS_REGISTRIES_CONF=/etc/merkeb/registries.conf podman '--root' '/var/lib/merkeb/containers/storage' '--runroot' '/run/merkeb/containers' '--tmpdir' '/run/merkeb/containers/libpod' '--storage-driver' 'overlay' run --rm --replace --name 'merkeb-app-x' "
+            "exec env HOME=/root CONTAINERS_REGISTRIES_CONF=/etc/merkeb/registries.conf podman '--root' '/var/lib/merkeb/containers/storage' '--runroot' '/run/merkeb/containers' '--tmpdir' '/run/merkeb/containers/libpod' '--storage-driver' 'overlay' '--events-backend' 'none' run --rm --replace --name 'merkeb-app-x' "
         ), "{script}");
         for part in [
             " --cgroups=split --network host --pull=never ",

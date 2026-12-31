@@ -135,13 +135,17 @@ impl Launcher {
             // What it uses is counted, whatever this machine counts by
             // default: `merkeb metrics` reads it.
             "MemoryAccounting=yes".to_string(),
-            "CPUAccounting=yes".to_string(),
             format!("LimitNOFILE={OPEN_FILES}"),
             // Each app's own output must not be dropped for being chatty;
             // the agent limits what it forwards.
             "LogRateLimitIntervalSec=0".to_string(),
             format!("TimeoutStopSec={}", job.stop_timeout.as_secs().max(1)),
         ];
+        // From 258 on the processor is always counted, and asking for it
+        // is answered with a warning in what the command prints.
+        if self.systemd.is_some_and(|version| version < 258) {
+            properties.push("CPUAccounting=yes".to_string());
+        }
         if job.contained {
             // Podman puts the container into a part of the unit's own
             // group, which the unit has to be let divide. A stop goes to

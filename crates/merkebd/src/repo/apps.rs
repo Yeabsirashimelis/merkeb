@@ -9,6 +9,7 @@ use uuid::Uuid;
 const APP_QUERY: &str =
     "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health, a.serving,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
+            a.preview_of, a.preview,
             ag.name AS server_name, ag.status AS server_status,
             r.version AS release_version, r.settings AS release_settings, COALESCE(a.live_port, r.port) AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
                  ELSE r.command END AS release_command
@@ -45,6 +46,8 @@ fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
         serving: row.try_get("serving")?,
         health: row.try_get("health")?,
         domains: Vec::new(),
+        preview_of: row.try_get("preview_of")?,
+        preview: row.try_get("preview")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -64,6 +67,63 @@ pub async fn create(db: &Db, user_id: Uuid, name: &str, agent_id: Uuid) -> Resul
     .execute(db)
     .await?;
     Ok(id)
+}
+
+/// Create the preview `label` of the app `parent`, on the same server and
+/// with the secrets the app has now.
+pub async fn create_preview(
+    db: &Db,
+    user_id: Uuid,
+    name: &str,
+    agent_id: Uuid,
+    parent: Uuid,
+    label: &str,
+) -> Result<Uuid, Error> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO apps (id, user_id, agent_id, name, created_at, updated_at, preview_of, preview)
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(agent_id)
+    .bind(name)
+    .bind(now)
+    .bind(parent)
+    .bind(label)
+    .execute(&mut *tx)
+    .await?;
+    // Sealed with the server's one key, so a copy opens as the original does.
+    sqlx::query(
+        "INSERT INTO secrets (app_id, name, value, updated_at)
+         SELECT $1, name, value, $3 FROM secrets WHERE app_id = $2",
+    )
+    .bind(id)
+    .bind(parent)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// The preview `label` of an app, if it has one.
+pub async fn preview(db: &Db, parent: Uuid, label: &str) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar("SELECT id FROM apps WHERE preview_of = $1 AND preview = $2")
+        .bind(parent)
+        .bind(label)
+        .fetch_optional(db)
+        .await
+}
+
+/// The previews of an app.
+pub async fn previews(db: &Db, parent: Uuid) -> Result<Vec<Uuid>, Error> {
+    sqlx::query_scalar("SELECT id FROM apps WHERE preview_of = $1 ORDER BY created_at ASC")
+        .bind(parent)
+        .fetch_all(db)
+        .await
 }
 
 /// Fetch one app. Returns `RowNotFound` when it does not exist or belongs to
@@ -410,6 +470,61 @@ mod tests {
         releases::mark_ready(db, release_id, 10).await.unwrap();
         activate_release(db, app_id, release_id).await.unwrap();
         (user_id, agent_id, app_id)
+    }
+
+    #[tokio::test]
+    async fn a_preview_runs_beside_its_app_with_the_apps_secrets() {
+        let db = connect_in_memory().await;
+        let (user_id, agent_id, app_id) = deployed(&db, "ada", "shop", 3000).await;
+        crate::repo::secrets::set(&db, app_id, "API_KEY", b"sealed-1")
+            .await
+            .unwrap();
+        crate::repo::secrets::set(&db, app_id, "TOKEN", b"sealed-2")
+            .await
+            .unwrap();
+
+        assert_eq!(preview(&db, app_id, "pr-12").await.unwrap(), None);
+        let name = shared::preview_name("shop", "pr-12");
+        let id = create_preview(&db, user_id, &name, agent_id, app_id, "pr-12")
+            .await
+            .unwrap();
+        assert_eq!(preview(&db, app_id, "pr-12").await.unwrap(), Some(id));
+        assert_eq!(previews(&db, app_id).await.unwrap(), [id]);
+
+        let info = get(&db, id, user_id).await.unwrap();
+        assert_eq!(info.name, "shop-pr-12");
+        assert_eq!(info.preview_of, Some(app_id));
+        assert_eq!(info.preview.as_deref(), Some("pr-12"));
+        assert_eq!(agent_of(&db, id, user_id).await.unwrap(), Some(agent_id));
+        // The app itself is no preview.
+        let own = get(&db, app_id, user_id).await.unwrap();
+        assert_eq!((own.preview_of, own.preview), (None, None));
+
+        // The secrets as they were when it was made, and its own from then on.
+        assert_eq!(
+            crate::repo::secrets::sealed_for_app(&db, id).await.unwrap(),
+            [
+                ("API_KEY".to_string(), b"sealed-1".to_vec()),
+                ("TOKEN".to_string(), b"sealed-2".to_vec())
+            ]
+        );
+        crate::repo::secrets::set(&db, app_id, "API_KEY", b"changed")
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::repo::secrets::sealed_for_app(&db, id).await.unwrap()[0].1,
+            b"sealed-1"
+        );
+
+        // One preview of a name for an app.
+        assert!(
+            create_preview(&db, user_id, "shop-pr-12b", agent_id, app_id, "pr-12")
+                .await
+                .is_err()
+        );
+        // And it is no app to be told about when it is down.
+        let watched = crate::repo::alerts::watched(&db).await.unwrap();
+        assert!(watched.iter().all(|app| app.id != id));
     }
 
     fn report(app_id: Uuid, generation: i64, status: AppStatus) -> AppReport {

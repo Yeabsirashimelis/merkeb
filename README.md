@@ -196,8 +196,10 @@ have 100 domains.
 | --- | --- |
 | `merkeb setup user@host` | Install merkeb on your first server and log in. With `--restore`: [bring a lost server back](#losing-the-server) |
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
-| `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait` |
-| `merkeb github [--branch name]` / `--remove` | [Deploy on every push](#deploying-on-every-push) to GitHub |
+| `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait`, `--preview name` |
+| `merkeb github [--branch name] [--previews]` / `--remove` | [Deploy on every push](#deploying-on-every-push) to GitHub, and [a preview of every pull request](#previews-of-pull-requests) |
+| `merkeb gitlab [--branch name]` / `--remove`, `merkeb bitbucket …` | The same [from GitLab or Bitbucket](#from-gitlab-or-bitbucket) |
+| `merkeb preview list` / `delete name` | [Previews](#previews-of-pull-requests) of this project |
 | `merkeb dashboard [--port n] [--no-open]` | [The dashboard](#the-dashboard): everything in your browser |
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
@@ -545,6 +547,86 @@ $ merkeb github
   repository anyone can read them.
 - The token can do what your account can. `merkeb github --remove` takes
   it back, with the workflow and the secret.
+
+#### From GitLab or Bitbucket
+
+The same for a repository kept elsewhere, from the project's directory:
+
+```sh
+merkeb gitlab      # gitlab.com, or a GitLab of your own
+merkeb bitbucket   # bitbucket.org
+```
+
+- **GitLab**: the job is written to `.gitlab/merkeb.yml`, and
+  `.gitlab-ci.yml` is made to include it (it is created when there is
+  none). It runs on pushes to the branch and on pipelines started for it
+  by hand, one deploy at a time, in the `deploy` stage, or in the last
+  stage your pipeline names when it names its own. The token is stored
+  as the masked CI/CD variable `MERKEB_TOKEN` by the GitLab CLI (`glab`)
+  when that is installed and logged in; without it the token is shown
+  once, with the page to add it on. Leave the variable unprotected unless
+  the branch is a protected one.
+- **Bitbucket**: the step is added to `bitbucket-pipelines.yml` as the
+  last of what runs on a push to the branch, between two `# merkeb:`
+  comments (the file is created when there is none). Bitbucket has no
+  command-line tool to store a variable with, so the token is always
+  shown once: add it as the repository variable `MERKEB_TOKEN`, with
+  **Secured** ticked.
+- A pipeline file of yours is only ever added to, and only where that
+  changes nothing else: taken out again with `--remove`, the file is to
+  the letter what it was. Where the deploy cannot be added that way, the
+  file is left alone and you are shown the lines to add yourself. On
+  Bitbucket that is the case when a `default` pipeline or a pattern such
+  as `'**'` runs for the branch now, since an entry for the branch would
+  take it away from them.
+- `--branch name` and `--remove` work as with `merkeb github`. Previews
+  of pull requests are made by GitHub's workflow only; from a GitLab or
+  Bitbucket pipeline of your own, `merkeb deploy --preview <name>` and
+  `merkeb preview delete <name> --yes` do the same.
+
+### Previews of pull requests
+
+`merkeb github --previews` also writes a second workflow: every pull
+request is deployed as a **preview**, the project a second time beside
+the apps it runs as, and a comment under the pull request says where it
+is. Each push to the pull request updates it, and closing or merging the
+pull request deletes it.
+
+```console
+$ merkeb github --previews
+✔ Wrote .github/workflows/merkeb.yml
+✔ Wrote .github/workflows/merkeb-preview.yml
+```
+
+A preview of `shop` for pull request 12 is an app called `shop-pr-12`:
+
+- on the same server, with an address of its own
+  (`shop-pr-12.<server ip>.sslip.io`) and a port the server picks. An app
+  that listens on a fixed port whatever `PORT` says cannot have a preview
+  beside it;
+- with the secrets `shop` has at the moment the preview is made. They are
+  the preview's own from then on, so a pull request can be tried with
+  another value (`merkeb secret set` does not reach previews);
+- with databases of its own, of the kinds `merkeb.toml` asks for, which
+  start empty and are filled by the release command. The app's data is
+  never the preview's;
+- without the app's scheduled jobs, and without alerts when it is down;
+- in a project of several services, one preview of each, wired to each
+  other and not to the apps.
+
+A pull request from a fork is not deployed: it is somebody else's code,
+and GitHub gives its runs no secrets.
+
+Without GitHub the same is done by hand, from the project's directory:
+
+```sh
+merkeb deploy --preview try-new-checkout   # merkeb.toml is left as it is
+merkeb preview list
+merkeb preview delete try-new-checkout     # its apps, and the databases made for it
+```
+
+A preview is named with up to 20 lowercase letters, digits and `-`, and an
+app can have 30 at a time. Deleting an app deletes its previews.
 
 ### Projects with several services
 

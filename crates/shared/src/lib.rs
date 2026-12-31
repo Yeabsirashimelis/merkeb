@@ -302,6 +302,35 @@ pub struct CreateApp {
     /// Defaults to yes.
     #[serde(default)]
     pub auto_domain: Option<bool>,
+    /// The app this one is a preview of. With it, `name` and `server` are
+    /// not read: a preview is named after its app and runs beside it.
+    #[serde(default)]
+    pub preview_of: Option<Uuid>,
+    /// What the preview is called, such as `pr-12`.
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
+/// How many previews one app can have at a time.
+pub const MAX_PREVIEWS: i64 = 30;
+
+/// Whether a preview can be called this: it becomes part of the name of
+/// an app, of its databases and of its address.
+pub fn preview_label_ok(label: &str) -> bool {
+    (1..=20).contains(&label.len())
+        && label.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && label.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// What the preview `label` of the app `name` is called. The name of an
+/// app has 48 characters at most, so a long one is cut to leave room.
+pub fn preview_name(name: &str, label: &str) -> String {
+    let room = 48usize.saturating_sub(label.len() + 1);
+    let kept: String = name.chars().take(room).collect();
+    format!("{}-{label}", kept.trim_end_matches(['-', '_']))
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -328,6 +357,11 @@ pub struct AppInfo {
     #[serde(default)]
     pub source: Option<String>,
     pub domains: Vec<String>,
+    /// The app this one is a preview of, and what it is called there.
+    #[serde(default)]
+    pub preview_of: Option<Uuid>,
+    #[serde(default)]
+    pub preview: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -829,4 +863,42 @@ pub struct OffsiteStatus {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct RecoveryKey {
     pub recovery_key: String,
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_named_after_their_app_and_fit_a_name() {
+        assert_eq!(preview_name("shop", "pr-12"), "shop-pr-12");
+        let long = "a".repeat(48);
+        let name = preview_name(&long, "pr-1234");
+        assert_eq!(name.len(), 48);
+        assert!(name.ends_with("a-pr-1234"));
+        // No two separators in a row where the name was cut.
+        assert_eq!(
+            preview_name(&format!("{}-web", "a".repeat(40)), "pr-9"),
+            format!("{}-we-pr-9", "a".repeat(40))
+        );
+        assert_eq!(
+            preview_name(&format!("{}-web", "a".repeat(42)), "pr-9"),
+            format!("{}-pr-9", "a".repeat(42))
+        );
+        for good in ["pr-12", "7", "staging", "a-b-c"] {
+            assert!(preview_label_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "PR-1",
+            "-pr",
+            "pr-",
+            "pr_1",
+            "pr 1",
+            "a.b",
+            &"x".repeat(21),
+        ] {
+            assert!(!preview_label_ok(bad), "{bad}");
+        }
+    }
 }

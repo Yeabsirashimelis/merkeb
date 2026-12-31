@@ -1083,8 +1083,236 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(out.contains("You are not told"), "{out}");
 
+    // ── Deploys from GitLab and Bitbucket ───────────────────────────────────
+    // What their pipelines are given, written beside what is there already
+    // and taken out again without a trace.
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args(args)
+            .current_dir(&app_dir)
+            .output()
+            .expect("git runs");
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@gitlab.com:ada/team/web.git"]);
+    let own_pipeline = "stages: [check, ship]\ncheck:\n  stage: check\n  script:\n    - npm test\n";
+    fs::write(app_dir.join(".gitlab-ci.yml"), own_pipeline).unwrap();
+    let out = platform.ok(&app_dir, &["gitlab", "--branch", "main"]);
+    assert!(out.contains("Wrote .gitlab/merkeb.yml"), "{out}");
+    assert!(
+        out.contains("Added it to what .gitlab-ci.yml includes"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Created the access token 'gitlab-web'"),
+        "{out}"
+    );
+    assert!(
+        out.contains("https://gitlab.com/ada/team/web/-/settings/ci_cd"),
+        "{out}"
+    );
+    assert!(out.contains("Every push to 'main' deploys"), "{out}");
+    let job = fs::read_to_string(app_dir.join(".gitlab/merkeb.yml")).unwrap();
+    // The pipeline names its own stages: the deploy is in the last of them.
+    assert!(job.contains("  stage: 'ship'\n"), "{job}");
+    assert!(
+        job.contains(&format!(
+            "export MERKEB_SERVER=''http://127.0.0.1:{}''",
+            platform.api_port
+        )),
+        "{job}"
+    );
+    assert!(job.contains("    - 'merkeb deploy'\n"), "{job}");
+    assert!(
+        fs::read_to_string(app_dir.join(".gitlab-ci.yml"))
+            .unwrap()
+            .ends_with("include:\n  - local: '.gitlab/merkeb.yml'\n")
+    );
+    assert!(
+        platform
+            .ok(&root, &["token", "list"])
+            .contains("gitlab-web")
+    );
+    let out = platform.ok(&app_dir, &["gitlab", "--remove"]);
+    assert!(
+        out.contains("Removed the access token 'gitlab-web'"),
+        "{out}"
+    );
+    assert!(!app_dir.join(".gitlab").exists());
+    assert_eq!(
+        fs::read_to_string(app_dir.join(".gitlab-ci.yml")).unwrap(),
+        own_pipeline
+    );
+    assert!(
+        !platform
+            .ok(&root, &["token", "list"])
+            .contains("gitlab-web")
+    );
+    fs::remove_file(app_dir.join(".gitlab-ci.yml")).unwrap();
+    // The wrong command for where the repository is says which is right.
+    for (command, right) in [
+        ("github", "merkeb gitlab"),
+        ("bitbucket", "not a repository at bitbucket.org"),
+    ] {
+        let out = platform.merkeb(&app_dir, &[command]);
+        assert!(!out.status.success(), "{command} took a GitLab repository");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(right),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://ada@bitbucket.org/ada/web.git",
+    ]);
+    let out = platform.ok(&app_dir, &["bitbucket", "--branch", "main"]);
+    assert!(out.contains("Wrote bitbucket-pipelines.yml"), "{out}");
+    assert!(
+        out.contains("Created the access token 'bitbucket-web'"),
+        "{out}"
+    );
+    assert!(out.contains("Repository variables"), "{out}");
+    let pipeline = fs::read_to_string(app_dir.join("bitbucket-pipelines.yml")).unwrap();
+    assert!(
+        pipeline.contains("pipelines:\n  branches:\n    'main':\n      # merkeb:begin"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("            - 'merkeb deploy'\n      # merkeb:end\n"),
+        "{pipeline}"
+    );
+    // A pipeline in which `default` runs for the branch is left alone,
+    // and the step is shown to be added by hand.
+    let own_pipeline =
+        "pipelines:\n  default:\n    - step:\n        script:\n          - npm test\n";
+    fs::write(app_dir.join("bitbucket-pipelines.yml"), own_pipeline).unwrap();
+    let out = platform.ok(&app_dir, &["bitbucket", "--branch", "main"]);
+    assert!(
+        out.contains("bitbucket-pipelines.yml was left as it is"),
+        "{out}"
+    );
+    assert!(out.contains("      name: Deploy with merkeb"), "{out}");
+    assert_eq!(
+        fs::read_to_string(app_dir.join("bitbucket-pipelines.yml")).unwrap(),
+        own_pipeline
+    );
+    let out = platform.ok(&app_dir, &["bitbucket", "--remove"]);
+    assert!(
+        out.contains("Removed the access token 'bitbucket-web'"),
+        "{out}"
+    );
+    let out = platform.ok(&app_dir, &["bitbucket", "--remove"]);
+    assert!(out.contains("there was nothing to remove"), "{out}");
+    fs::remove_file(app_dir.join("bitbucket-pipelines.yml")).unwrap();
+    fs::remove_dir_all(app_dir.join(".git")).unwrap();
+
+    // ── Previews ────────────────────────────────────────────────────────────
+    // The project deployed a second time, beside the app: an app of its
+    // own on a port of its own, with the app's secrets, and merkeb.toml
+    // left as it is.
+    let own = http_get(app_port, "/").unwrap();
+    platform.ok(&app_dir, &["secret", "set", "GREETING=previewed"]);
+    wait_for(
+        "the app to have its secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some("previewed from the app")).then_some(()),
+    );
+    let written = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    let out = platform.ok(&app_dir, &["deploy", "--preview", "pr-7"]);
+    assert!(out.contains("Created the preview 'web-pr-7'"), "{out}");
+    assert!(out.contains("Preview 'pr-7':"), "{out}");
+    assert_eq!(
+        fs::read_to_string(app_dir.join("merkeb.toml")).unwrap(),
+        written
+    );
+    let preview_port = |listed: &str, name: &str| -> u16 {
+        listed
+            .lines()
+            .find(|line| line.contains(name))
+            .and_then(|line| line.rsplit_once("port "))
+            .and_then(|(_, port)| port.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no port of {name} in: {listed}"))
+    };
+    let listed = platform.ok(&app_dir, &["preview", "list"]);
+    assert!(listed.contains("pr-7, made "), "{listed}");
+    let port7 = preview_port(&listed, "web-pr-7");
+    // The app's own port is the app's: a preview is given another.
+    assert_ne!(port7, app_port);
+    assert_eq!(
+        http_get(port7, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    // The secrets it was made with are its own from then on.
+    platform.ok(&app_dir, &["secret", "remove", "GREETING"]);
+    wait_for(
+        "the app to be without its secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some(own.as_str())).then_some(()),
+    );
+    assert_eq!(
+        http_get(port7, "/").as_deref(),
+        Some("previewed from the app")
+    );
+    // Deployed again with nothing changed, it is the same preview.
+    let out = platform.ok(&app_dir, &["deploy", "--preview", "pr-7"]);
+    assert!(out.contains("has not changed"), "{out}");
+    assert!(!out.contains("Created the preview"), "{out}");
+    let out = platform.merkeb(&app_dir, &["deploy", "--preview", "PR 7"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be the name of a preview"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The app is deployed as before, and is not the preview.
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("web has not changed"), "{out}");
+    // A second one, and the first deleted: the second and the app stay.
+    platform.ok(&app_dir, &["deploy", "--preview", "pr-8"]);
+    let port8 = preview_port(&platform.ok(&app_dir, &["preview", "list"]), "web-pr-8");
+    let out = platform.ok(&app_dir, &["preview", "delete", "pr-7", "--yes"]);
+    assert!(
+        out.contains("The preview 'pr-7' is deleted (web-pr-7)"),
+        "{out}"
+    );
+    wait_for(
+        "the deleted preview to stop",
+        Duration::from_secs(30),
+        || http_get(port7, "/").is_none().then_some(()),
+    );
+    let listed = platform.ok(&root, &["apps"]);
+    assert!(
+        !listed.contains("web-pr-7") && listed.contains("web-pr-8"),
+        "{listed}"
+    );
+    assert_eq!(http_get(port8, "/").as_deref(), Some(own.as_str()));
+    assert_eq!(http_get(app_port, "/").as_deref(), Some(own.as_str()));
+    let out = platform.ok(&app_dir, &["preview", "delete", "pr-7", "--yes"]);
+    assert!(out.contains("nothing to delete"), "{out}");
+    // Somebody else has no previews of it to see or to make.
+    let out = platform.merkeb_as("bob", &app_dir, &["deploy", "--preview", "pr-9"]);
+    assert!(
+        !out.status.success(),
+        "bob made a preview of an app of ada's"
+    );
+
     // ── Delete ──────────────────────────────────────────────────────────────
+    // With the app go its previews.
     platform.ok(&app_dir, &["delete", "--yes"]);
+    wait_for(
+        "the preview of the deleted app to stop",
+        Duration::from_secs(30),
+        || http_get(port8, "/").is_none().then_some(()),
+    );
     wait_for("the deleted app to stop", Duration::from_secs(30), || {
         http_get(app_port, "/").is_none().then_some(())
     });

@@ -258,7 +258,8 @@ pub async fn watched(db: &Db) -> Result<Vec<Watched>, Error> {
            FROM apps a
            JOIN agents g ON g.id = a.agent_id
            LEFT JOIN releases r ON r.id = a.current_release_id
-          WHERE g.status = 'ONLINE' AND a.reported_generation = a.generation",
+          WHERE g.status = 'ONLINE' AND a.reported_generation = a.generation
+            AND a.preview_of IS NULL",
     )
     .fetch_all(db)
     .await?;

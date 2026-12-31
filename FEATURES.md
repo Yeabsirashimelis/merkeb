@@ -26,6 +26,9 @@ to use the features listed as done.
 - [x] One app on several servers (`also_on`): the first shares the
       requests out, over port 443 with certificates of merkeb's own;
       a release reaches the others once it runs on the first
+- [x] Its databases stay on the first server and are used from every
+      one: the others reach them through a port of their own, over
+      port 443 with the same certificates
 - [x] The running release serves until the new one answers; a failed build
       or start changes nothing
 - [x] No new release when nothing changed (`--force` makes one)

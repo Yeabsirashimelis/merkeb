@@ -3,7 +3,7 @@
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::repo::jobs as store;
-use crate::routes::apps::owned_app;
+use crate::routes::apps::{Need, owned_app};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use chrono::Utc;
@@ -98,7 +98,7 @@ pub async fn list(
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     let app = defined(&state, app_id).await?;
     let last = store::last(&state.db, app_id).await?;
     let waiting = store::waiting(&state.db, app_id).await?;
@@ -129,7 +129,7 @@ pub async fn run(
     path: web::Path<(Uuid, String)>,
 ) -> ApiResult<HttpResponse> {
     let (app_id, name) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     let app = defined(&state, app_id).await?;
     let job = find(&app, &name)?;
     if !app.running {
@@ -157,7 +157,7 @@ pub async fn runs(
     query: web::Query<RunsQuery>,
 ) -> ApiResult<HttpResponse> {
     let (app_id, name) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     let limit = query.limit.unwrap_or(20).clamp(1, store::KEPT);
     let runs = store::runs(&state.db, app_id, &name, limit).await?;
     if runs.is_empty() {

@@ -1083,6 +1083,155 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(out.contains("You are not told"), "{out}");
 
+    // ── Teams ───────────────────────────────────────────────────────────────
+    // Bob has no part in the app until it is put into a team he is in, and
+    // then as far as what he is in the team goes.
+    let own_answer = http_get(app_port, "/").unwrap();
+    let as_bob = |args: &[&str]| -> (bool, String) {
+        let out = platform.merkeb_as("bob", &app_dir, args);
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let out = platform.ok(&root, &["team", "create", "core"]);
+    assert!(
+        out.contains("Team 'core' created. You are its owner."),
+        "{out}"
+    );
+    let out = platform.ok(&root, &["team", "add", "core", "bob", "--role", "viewer"]);
+    assert!(
+        out.contains("'bob' is a viewer of the team 'core'"),
+        "{out}"
+    );
+    // In the team, and the app is still not his to see: it was not put in.
+    let (ok, said) = as_bob(&["status"]);
+    assert!(!ok && said.contains("App not found"), "{said}");
+    let out = platform.ok(&app_dir, &["team", "share", "core"]);
+    assert!(out.contains("web is in the team 'core'"), "{out}");
+
+    // A viewer looks.
+    let (ok, said) = as_bob(&["status"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("core (you are a viewer; it is"), "{said}");
+    let (ok, said) = as_bob(&["logs"]);
+    assert!(ok, "{said}");
+    let (ok, said) = as_bob(&["apps"]);
+    assert!(
+        ok && said.contains("web") && said.contains("team core"),
+        "{said}"
+    );
+    for args in [
+        &["restart"][..],
+        &["stop"],
+        &["deploy", "--force"],
+        &["rollback"],
+        &["secret", "set", "X=1"],
+        &["domain", "add", "bob.example.com"],
+        &["jobs", "run", "report"],
+        &["team", "unshare"],
+        &["delete", "--yes"],
+    ] {
+        let (ok, said) = as_bob(args);
+        assert!(!ok, "a viewer ran {args:?}: {said}");
+        assert!(
+            said.contains("You can look at 'web' but not change it")
+                || said.contains("is not yours to delete or to hand on"),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some(own_answer.as_str())
+    );
+    // Nor does he say who is in the team.
+    let (ok, said) = as_bob(&["team", "add", "core", "bob", "--role", "owner"]);
+    assert!(
+        !ok && said.contains("Only an owner of the team can do this"),
+        "{said}"
+    );
+    let (ok, said) = as_bob(&["team", "show", "core"]);
+    assert!(
+        ok && said.contains("bob") && said.contains("viewer") && said.contains("web"),
+        "{said}"
+    );
+
+    // A developer changes, and does not delete.
+    platform.ok(&root, &["team", "add", "core", "bob"]);
+    let (ok, said) = as_bob(&["secret", "set", "GREETING=from bob"]);
+    assert!(ok, "{said}");
+    wait_for(
+        "the app to have Bob's secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some("from bob from the app")).then_some(()),
+    );
+    let (ok, said) = as_bob(&["deploy", "--force"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        http_get(app_port, "/").as_deref(),
+        Some("from bob from the app")
+    );
+    let (ok, said) = as_bob(&["secret", "remove", "GREETING"]);
+    assert!(ok, "{said}");
+    wait_for(
+        "the app to be without Bob's secret",
+        Duration::from_secs(60),
+        || (http_get(app_port, "/").as_deref() == Some(own_answer.as_str())).then_some(()),
+    );
+    for args in [&["delete", "--yes"][..], &["team", "unshare"]] {
+        let (ok, said) = as_bob(args);
+        assert!(!ok, "a developer ran {args:?}: {said}");
+        assert!(
+            said.contains("is not yours to delete or to hand on"),
+            "{said}"
+        );
+    }
+    // What is somebody else's is not his to give to a team either.
+    let (ok, said) = as_bob(&["team", "share", "core"]);
+    assert!(
+        !ok && said.contains("only they can put it into a team"),
+        "{said}"
+    );
+
+    // A team keeps an owner, and nobody outside it knows of it.
+    let out = platform.merkeb(&root, &["team", "add", "core", "admin", "--role", "viewer"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is the only owner of the team 'core'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = platform.merkeb(&root, &["team", "add", "core", "bob", "--role", "boss"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("It is one of: viewer, developer, owner"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = platform.ok(&root, &["team", "list"]);
+    assert!(out.contains("core") && out.contains("owner"), "{out}");
+
+    // Bob leaves, and the app is out of his sight again.
+    let (ok, said) = as_bob(&["team", "remove", "core", "bob"]);
+    assert!(ok, "{said}");
+    let (ok, said) = as_bob(&["status"]);
+    assert!(!ok && said.contains("App not found"), "{said}");
+    let (ok, said) = as_bob(&["team", "show", "core"]);
+    assert!(!ok && said.contains("No team named 'core'"), "{said}");
+    let out = platform.ok(&app_dir, &["team", "unshare"]);
+    assert!(out.contains("web is in no team any more"), "{out}");
+    let out = platform.ok(&root, &["team", "delete", "core"]);
+    assert!(out.contains("Team 'core' deleted"), "{out}");
+    assert!(
+        platform
+            .ok(&root, &["team", "list"])
+            .contains("You are in no team")
+    );
+
     // ── Deploys from GitLab and Bitbucket ───────────────────────────────────
     // What their pipelines are given, written beside what is there already
     // and taken out again without a trace.

@@ -3,7 +3,7 @@
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{agents, apps, domains, mounts, secrets};
-use crate::routes::apps::owned_app;
+use crate::routes::apps::{Need, owned_app};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use serde::Deserialize;
@@ -80,7 +80,7 @@ pub async fn list_secrets(
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     Ok(HttpResponse::Ok().json(secrets::list(&state.db, app_id).await?))
 }
 
@@ -93,7 +93,7 @@ pub async fn set_secret(
     body: web::Json<SecretValue>,
 ) -> ApiResult<HttpResponse> {
     let (app_id, name) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     validate_secret_name(&name)?;
     if body.value.len() > MAX_SECRET_BYTES {
         return Err(ApiError::bad_request("A secret can be at most 64 KB"));
@@ -112,7 +112,7 @@ pub async fn remove_secret(
     query: web::Query<RestartQuery>,
 ) -> ApiResult<HttpResponse> {
     let (app_id, name) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     if secrets::remove(&state.db, app_id, &name).await? == 0 {
         return Err(ApiError::not_found(format!("No secret named '{name}'")));
     }
@@ -168,7 +168,7 @@ pub async fn list_domains(
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     Ok(HttpResponse::Ok().json(domain_state(&state, app_id, &user).await?))
 }
 
@@ -182,7 +182,7 @@ pub async fn add_domain(
 ) -> ApiResult<HttpResponse> {
     crate::audit::detail(&req, body.domain.trim());
     let app_id = path.into_inner();
-    let app = owned_app(&state, app_id, &user).await?;
+    let app = owned_app(&state, app_id, &user, Need::Change).await?;
 
     let wanted = body.domain.trim();
     if wanted.is_empty() || wanted.eq_ignore_ascii_case(AUTOMATIC) {
@@ -242,7 +242,7 @@ pub async fn remove_domain(
     path: web::Path<(Uuid, String)>,
 ) -> ApiResult<HttpResponse> {
     let (app_id, domain) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     let domain = normalize_domain(&domain)?;
 
     if domains::remove(&state.db, app_id, &domain).await? == 0 {
@@ -286,7 +286,7 @@ pub async fn set_mounts(
     body: web::Json<MountsRequest>,
 ) -> ApiResult<HttpResponse> {
     let host = path.into_inner();
-    owned_app(&state, host, &user).await?;
+    owned_app(&state, host, &user, Need::Change).await?;
     let host_agent = apps::agent_of(&state.db, host, user.id).await?;
 
     let mut wanted: Vec<(String, Uuid, bool)> = Vec::new();
@@ -295,7 +295,7 @@ pub async fn set_mounts(
         if target.app == host {
             return Err(ApiError::bad_request("An app cannot be mounted on itself"));
         }
-        let app = owned_app(&state, target.app, &user).await?;
+        let app = owned_app(&state, target.app, &user, Need::Change).await?;
         if apps::agent_of(&state.db, target.app, user.id).await? != host_agent {
             return Err(ApiError::bad_request(format!(
                 "'{}' runs on another server, so it cannot be served under {mount_path} here",

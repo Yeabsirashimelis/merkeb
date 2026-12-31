@@ -362,6 +362,16 @@ pub struct AppInfo {
     pub preview_of: Option<Uuid>,
     #[serde(default)]
     pub preview: Option<String>,
+    /// The account the app belongs to.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// The team it is in, whose members can use it too.
+    #[serde(default)]
+    pub team: Option<String>,
+    /// What the one who asks can do with it: `owner`, `developer` or
+    /// `viewer`.
+    #[serde(default)]
+    pub role: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -863,6 +873,70 @@ pub struct OffsiteStatus {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct RecoveryKey {
     pub recovery_key: String,
+}
+
+/// Teams: what a member can be in one.
+pub mod team {
+    pub const VIEWER: &str = "viewer";
+    pub const DEVELOPER: &str = "developer";
+    pub const OWNER: &str = "owner";
+    pub const ROLES: [&str; 3] = [VIEWER, DEVELOPER, OWNER];
+
+    /// How much a role allows: more with a higher number, nothing with 0.
+    pub fn rank(role: &str) -> u8 {
+        match role {
+            VIEWER => 1,
+            DEVELOPER => 2,
+            OWNER => 3,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct CreateTeam {
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct SetMember {
+    pub role: String,
+}
+
+/// The team to put an app into, or none to take it out of its team.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct SetTeam {
+    pub team: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct TeamInfo {
+    pub name: String,
+    /// What the one who asks is in it.
+    pub role: String,
+    pub members: i64,
+    pub apps: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct TeamMember {
+    pub username: String,
+    pub role: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct TeamApp {
+    pub name: String,
+    pub owner: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct TeamDetail {
+    pub name: String,
+    pub role: String,
+    pub members: Vec<TeamMember>,
+    pub apps: Vec<TeamApp>,
+    pub databases: Vec<String>,
 }
 
 #[cfg(test)]

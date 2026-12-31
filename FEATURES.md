@@ -106,6 +106,8 @@ to use the features listed as done.
 
 ### Accounts and security
 - [x] Accounts with bcrypt passwords and expiring login tokens
+- [x] Teams: accounts that work on the same apps and databases, each as
+      a viewer, a developer or an owner (`merkeb team`)
 - [x] First account is the administrator; registration closed afterwards
 - [x] Each user sees and controls only their own apps and databases, on
       the servers they were let onto (`merkeb server grant`)
@@ -153,6 +155,5 @@ to use the features listed as done.
       when started by hand)
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
-- [ ] Teams and roles beyond administrator and user
 - [ ] Several instances of one app, across servers
 - [ ] Log retention settings and log search

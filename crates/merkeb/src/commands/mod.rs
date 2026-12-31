@@ -17,6 +17,7 @@ pub mod offsite_cmd;
 pub mod preview_cmd;
 pub mod secret_cmd;
 pub mod server_cmd;
+pub mod team_cmd;
 pub mod token_cmd;
 pub mod upgrade_cmd;
 pub mod user_cmd;

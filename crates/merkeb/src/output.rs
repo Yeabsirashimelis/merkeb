@@ -101,6 +101,18 @@ pub fn print_app(app: &AppInfo) {
     kv("Name", &app.name);
     kv("ID", &app.id.to_string());
     kv("Server", &server_label(app));
+    // Shared with others, or somebody else's: whose it is and how far
+    // one's own part in it goes.
+    if let Some(team) = &app.team {
+        let role = app.role.as_deref().unwrap_or("owner");
+        let whose = match &app.owner {
+            Some(owner) if role != "owner" => {
+                format!("{team} (you are a {role}; it is {owner}'s)")
+            }
+            _ => team.clone(),
+        };
+        kv("Team", &whose);
+    }
 
     let mut status = status_cell(app.status, 0);
     if !app.server_online {
@@ -189,7 +201,10 @@ pub fn print_apps(apps: &[AppInfo]) {
                     .unwrap_or_else(|| "-".into()),
                 6
             ),
-            server_label(app),
+            match &app.team {
+                Some(team) => format!("{}  {}", server_label(app), dim(&format!("team {team}"))),
+                None => server_label(app),
+            },
         );
     }
     if apps

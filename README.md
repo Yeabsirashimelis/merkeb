@@ -222,6 +222,7 @@ have 100 domains.
 | `merkeb server reset-password user@host name` | The way back in when the administrator's password is lost |
 | `merkeb offsite set` / `status` / `key` / `remove` | [Copies of backups outside the server](#backups-outside-the-server) |
 | `merkeb user add -u name` / `list` / `password` / `remove` | Accounts (administrators only) |
+| `merkeb team create name` / `list` / `show` / `add team user [--role r]` / `remove` / `delete` / `share team` / `unshare` | [Teams](#teams): work on the same apps with other accounts |
 | `merkeb audit [-n 50] [--user name]` | Who did what (administrators only) |
 | `merkeb login` / `logout` / `whoami` / `password` | Your session and your password |
 | `merkeb alerts` / `add [address]` / `test [name]` / `remove name` | Where you are told when an app or a server goes down |
@@ -627,6 +628,45 @@ merkeb preview delete try-new-checkout     # its apps, and the databases made fo
 
 A preview is named with up to 20 lowercase letters, digits and `-`, and an
 app can have 30 at a time. Deleting an app deletes its previews.
+
+### Teams
+
+An account sees its own apps and databases, and nobody else's. A **team**
+is how several accounts work on the same ones:
+
+```sh
+merkeb team create core               # you are its first owner
+merkeb team add core bob              # as a developer
+merkeb team add core eve --role viewer
+merkeb team share core                # in a project's directory: its apps go in
+```
+
+| In the team | Can |
+| --- | --- |
+| viewer | see the team's apps, their status, logs, metrics, releases, jobs, domains, the names of their secrets, and the databases with their list of backups |
+| developer | also deploy, start, stop, restart, roll back, run jobs, set secrets and domains, make previews, read a database's address, back it up, download a backup and restore one |
+| owner | also delete apps, databases and backups, take an app out of the team, and say who is in the team and as what |
+
+- An app is put into a team by the account it belongs to (`merkeb team
+  share`), and stays that account's: its owner can do everything with it
+  whatever they are in the team. The databases it uses that are its
+  owner's go with it, and so do its previews. `merkeb team unshare` takes
+  it out again.
+- The others work from their own copy of the project: `merkeb.toml` says
+  which app a directory is, so `merkeb deploy`, `merkeb logs` and the
+  rest work for them as they do for the owner. An app keeps its one
+  address and its one set of secrets, whoever deploys it.
+- When an app of a team goes down, every member with an
+  [alert](#alerts) is told, not only its owner.
+- `merkeb team add` with another `--role` changes what a member is.
+  `merkeb team remove core bob` takes somebody out (your own name leaves
+  the team), and what was theirs leaves with them. A team always has an
+  owner. `merkeb team delete` leaves the apps running, as their owners'
+  alone.
+- `merkeb team list` shows your teams, and `merkeb team show core` its
+  members, apps and databases. A team is unknown to anyone who is not in
+  it, the administrator included, and being in a team gives no access to
+  a server: making a new app still takes `merkeb server grant`.
 
 ### Projects with several services
 
@@ -1040,8 +1080,10 @@ control server can be reached.
   read.
 - The first account registered on a server is its administrator. After that,
   registration is closed and the administrator adds accounts with
-  `merkeb user add`. An account sees its own apps and databases only, and
-  deploys only to servers it was let onto (`merkeb server grant`).
+  `merkeb user add`. An account sees its own apps and databases, and
+  those put into a [team](#teams) it is in, as far as what it is in that
+  team goes. It deploys new apps only to servers it was let onto
+  (`merkeb server grant`).
 - Every request that changes something or reads a secret is recorded with
   who made it, from where and how it ended. `merkeb audit` shows the
   record, which is kept for a year.

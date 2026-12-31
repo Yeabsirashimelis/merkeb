@@ -1563,7 +1563,10 @@ runtime = "system"
 command = "python3 server.py"
 also_on = ["st-second"]
 EOF
-    inside "$SPREAD" m deploy || die "the app could not be deployed on two servers"
+    # With two servers, a new app has to say which is its first.
+    if inside "$SPREAD" m deploy; then die "an app was created without saying on which of two servers"; fi
+    expect "Several servers exist (main, st-second)"
+    inside "$SPREAD" m deploy --server main || die "the app could not be deployed on two servers"
     expect "st-spread now also runs on st-second"
     expect "Running on 'st-second'"
     inside "$SPREAD" m domain add st-spread.localhost || die "could not give the app an address"

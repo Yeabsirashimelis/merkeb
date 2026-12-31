@@ -18,6 +18,12 @@
 #              without it the published release is downloaded
 #   ADDRESS    address this computer reaches the machine's API at
 #              (default: the host in TARGET)
+#   SECOND     user of a second machine, to run an app on two servers.
+#              It must reach the first at ADDRESS, or at SECOND_URL, and
+#              the first must reach it where it connects from
+#   SECOND_SSH_PORT, SECOND_IDENTITY   as SSH_PORT and IDENTITY, for SECOND
+#   SECOND_URL address the second machine reaches the first one's API at,
+#              when that is not the one this computer uses
 #   MERKEB     the merkeb program to test (default: merkeb)
 #   DASHBOARD_TEST  `yes` to click through the dashboard in a browser as
 #              well; needs Node.js with the `playwright` package and its
@@ -1507,6 +1513,187 @@ m team delete st-team || die "could not delete the team"
 m user remove st-mate --yes || die "could not remove the second account"
 [ "$(answer 18081 /)" = "version=2 notes=6 greeting=hello" ] \
     || die "after the team was deleted the API answers: $(answer 18081 /)"
+
+# ── An app on two servers ──────────────────────────────────────────────────
+if [ -n "${SECOND:-}" ]; then
+    step "A second server is added, and an app runs on both: the first shares its requests out"
+    second_ssh=(-o BatchMode=yes -o ConnectTimeout=30 -o ConnectionAttempts=3)
+    second_connection=()
+    [ -z "${SECOND_SSH_PORT:-}" ] || { second_ssh+=(-p "$SECOND_SSH_PORT"); second_connection+=(--ssh-port "$SECOND_SSH_PORT"); }
+    [ -z "${SECOND_IDENTITY:-}" ] || { second_ssh+=(-i "$SECOND_IDENTITY"); second_connection+=(--identity "$SECOND_IDENTITY"); }
+    second_url=()
+    [ -z "${SECOND_URL:-}" ] || second_url=(--server-url "$SECOND_URL")
+    # Run a command on the second machine as root.
+    remote2() {
+        local sudo="sudo -n "
+        [ "${SECOND%%@*}" != "root" ] || sudo=""
+        # shellcheck disable=SC2029  # expanded here on purpose
+        ssh "${second_ssh[@]}" "$SECOND" "${sudo}bash -c $(printf '%q' "$1")"
+    }
+    m server add st-second "$SECOND" "${second_connection[@]}" "${from[@]}" "${second_url[@]}" \
+        || die "the second server could not be added"
+    m server list || die "could not list the servers"
+    expect "st-second"
+    [ "$(remote 'hostname')" != "$(remote2 'hostname')" ] \
+        || die "the second server is the first one: the test needs two machines"
+
+    SPREAD="$WORK/spread"
+    mkdir -p "$SPREAD"
+    cat > "$SPREAD/server.py" <<'EOF'
+import http.server, os, socket
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = "version=1 machine=%s asked=%s for=%s" % (
+            socket.gethostname(), self.headers.get("Host", ""),
+            self.headers.get("X-Forwarded-For", "").replace(" ", ""))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+print("spread is up on " + socket.gethostname(), flush=True)
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+    cat > "$SPREAD/merkeb.toml" <<'EOF'
+name = "st-spread"
+runtime = "system"
+command = "python3 server.py"
+also_on = ["st-second"]
+EOF
+    inside "$SPREAD" m deploy || die "the app could not be deployed on two servers"
+    expect "st-spread now also runs on st-second"
+    expect "Running on 'st-second'"
+    inside "$SPREAD" m domain add st-spread.localhost || die "could not give the app an address"
+    # Twelve requests at the app's address on the first server, one
+    # answer a line.
+    asked_twelve() {
+        remote 'for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -sk --max-time 10 --resolve st-spread.localhost:443:127.0.0.1 https://st-spread.localhost/ || true; echo; done' || true
+    }
+    # How many machines answered, and what else the answers say.
+    machines() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^machine=//p' | sort -u | grep -c . || true; }
+    versions() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^version=//p' | sort -u | tr '\n' ' '; }
+    answered() { printf '%s\n' "$1" | grep -c '^version=' || true; }
+    # Wait until this many machines answer, every request answered.
+    shared_out() {
+        local got=""
+        for _ in $(seq 1 45); do
+            got="$(asked_twelve)"
+            if [ "$(answered "$got")" = 12 ] && [ "$(machines "$got")" = "$1" ]; then
+                printf '%s\n' "$got"
+                return 0
+            fi
+            sleep 2
+        done
+        printf '%s\n' "$got"
+        return 1
+    }
+    got="$(shared_out 2)" || die "the requests are not shared out between the two servers: $got"
+    # Each instance is asked under the app's own address, and told who
+    # asked first, whichever server it is on.
+    [ "$(printf '%s\n' "$got" | grep -c ' asked=st-spread.localhost for=127.0.0.1,')" = 12 ] \
+        || die "an instance was not told the address or who asked: $got"
+
+    # The second server answers nobody but the first: not one who shows
+    # no certificate, on either machine.
+    spread_id="$(sed -n 's/^id = "\(.*\)"/\1/p' "$SPREAD/merkeb.toml" | tr -d '-')"
+    [ -n "$spread_id" ] || die "the app has no id in merkeb.toml"
+    inner="$spread_id.merkeb.internal"
+    for on in remote remote2; do
+        code="$($on "curl -sk -o /dev/null --max-time 10 -w '%{http_code}' --resolve $inner:443:127.0.0.1 https://$inner/ || true")"
+        [ "$code" != 200 ] || die "the app answers between servers to one who proves nothing"
+        owner="$($on "stat -c '%U %a' /etc/merkeb/caddy/mesh/key.pem")"
+        [ "$owner" = "caddy 600" ] || die "the key servers prove themselves with is open to others: $owner"
+    done
+    remote2 "grep -q '$inner {' /etc/merkeb/caddy/apps.caddy" \
+        || die "the second server has no site for the first to ask"
+
+    # The second server's proxy goes away: every request is still
+    # answered, by the first. It comes back and is used again.
+    remote2 'systemctl stop caddy' || die "could not stop the proxy of the second server"
+    got="$(asked_twelve)"
+    [ "$(answered "$got")" = 12 ] || die "requests were lost while the second server was away: $got"
+    [ "$(machines "$got")" = 1 ] || die "a server that is away answered: $got"
+    remote2 'systemctl start caddy' || die "could not start the proxy of the second server"
+    got="$(shared_out 2)" || die "the second server is not used again after it came back: $got"
+
+    # A new release goes to the first server, and from there to the other.
+    sed -i.bak 's/version=1/version=2/' "$SPREAD/server.py" && rm -f "$SPREAD/server.py.bak"
+    inside "$SPREAD" m deploy || die "the second release could not be deployed on two servers"
+    expect "Running on 'st-second'"
+    got="$(shared_out 2)" || die "after the second release the two servers do not both answer: $got"
+    [ "$(versions "$got")" = "2 " ] || die "a server still answers with the release before: $got"
+
+    # One that does not start on the first never reaches the second.
+    sed -i.bak 's/^command = .*/command = "python3 missing.py"/' "$SPREAD/merkeb.toml" && rm -f "$SPREAD/merkeb.toml.bak"
+    if inside "$SPREAD" m deploy; then die "a release that cannot start was deployed"; fi
+    got="$(shared_out 2)" || die "a failed release took a server away: $got"
+    [ "$(versions "$got")" = "2 " ] || die "a failed release answers: $got"
+    inside "$SPREAD" m status || die "could not read the status of the app"
+    printf '%s\n' "$said" | grep 'On st-second' | grep -q RUNNING \
+        || die "the second server is not shown running the app"
+    sed -i.bak 's/^command = .*/command = "python3 server.py"/' "$SPREAD/merkeb.toml" && rm -f "$SPREAD/merkeb.toml.bak"
+    inside "$SPREAD" m deploy || die "the app could not be deployed again after a failed release"
+    got="$(shared_out 2)" || die "after a good release the two servers do not both answer: $got"
+
+    # Stopped, it stops on both; started, it runs on both.
+    inside "$SPREAD" m stop || die "could not stop the app"
+    stopped=no
+    for _ in $(seq 1 30); do
+        if ! remote2 "grep -q '$inner {' /etc/merkeb/caddy/apps.caddy" \
+            && inside "$SPREAD" m status >/dev/null \
+            && printf '%s\n' "$said" | grep 'On st-second' | grep -q STOPPED; then
+            stopped=yes
+            break
+        fi
+        sleep 2
+    done
+    [ "$stopped" = yes ] || die "the app did not stop on the second server"
+    inside "$SPREAD" m start || die "could not start the app"
+    got="$(shared_out 2)" || die "after a start the two servers do not both answer: $got"
+
+    # What it prints says which server printed it.
+    inside "$SPREAD" m logs -n 300 || die "could not read the logs of the app"
+    expect "[st-second] spread is up on $(remote2 'hostname')"
+    expect "[main] spread is up on $(remote 'hostname')"
+
+    # A database of merkeb's answers on its own server only: an app on
+    # two servers is not given one, and one that has one stays on one.
+    if inside "$SPREAD" m db create; then die "an app on two servers was given a database"; fi
+    expect "also runs on the server 'st-second'"
+    sed -i.bak '/^name = /a also_on = ["st-second"]' "$PROJECT/api/merkeb.toml"
+    if inside "$PROJECT/api" m deploy; then die "an app with a database was put on two servers"; fi
+    expect "uses the database 'stshop_api'"
+    mv "$PROJECT/api/merkeb.toml.bak" "$PROJECT/api/merkeb.toml"
+
+    # Back on one server: the other lets go of it.
+    sed -i.bak '/^also_on = /d' "$SPREAD/merkeb.toml" && rm -f "$SPREAD/merkeb.toml.bak"
+    inside "$SPREAD" m deploy || die "the app could not be taken off the second server"
+    expect "st-spread no longer runs on st-second"
+    remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ." \
+        || die "the app has no unit of its own on the second server"
+    gone=no
+    for _ in $(seq 1 30); do
+        if ! remote2 "grep -q '$inner {' /etc/merkeb/caddy/apps.caddy" \
+            && ! remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ."; then
+            gone=yes
+            break
+        fi
+        sleep 2
+    done
+    [ "$gone" = yes ] || die "the second server still runs or answers for an app it was taken off"
+    got="$(shared_out 1)" || die "the app does not answer from its one server: $got"
+
+    inside "$SPREAD" m delete --yes || die "could not delete the app that was on two servers"
+    m server remove st-second || die "could not remove the second server"
+    m server uninstall "$SECOND" "${second_connection[@]}" --yes || die "the second server could not be uninstalled"
+    remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ]' \
+        || die "merkeb left something on the second server"
+else
+    step "An app on two servers: skipped, SECOND names no second machine"
+fi
 
 # ── What the apps use ──────────────────────────────────────────────────────
 step "What an app uses is read from the machine"

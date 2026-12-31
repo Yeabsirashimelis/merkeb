@@ -184,6 +184,8 @@ struct Platform {
     api_port: u16,
     merkebd: Child,
     agent: Option<Child>,
+    /// Agents of further servers.
+    more: Vec<Child>,
 }
 
 impl Platform {
@@ -209,6 +211,7 @@ impl Platform {
             api_port,
             merkebd,
             agent: None,
+            more: Vec::new(),
         };
         wait_for("merkebd to listen", Duration::from_secs(30), || {
             http_get(platform.api_port, "/health")
@@ -272,6 +275,29 @@ impl Platform {
         self.agent = Some(agent);
     }
 
+    /// The agent of the server `name`, with everything of its own. One
+    /// that is `proxied` has a proxy that takes whatever it is given.
+    fn start_agent_named(&mut self, name: &str, api_key: &str, proxied: bool) {
+        let mut agent = Command::new(exe("merkeb-agent"));
+        agent
+            .current_dir(&self.root)
+            .args(["--server", &self.url(), "--api-key", api_key])
+            .arg("--data-dir")
+            .arg(self.root.join(format!("agent-{name}")));
+        if proxied {
+            agent
+                .arg("--caddy-dir")
+                .arg(self.root.join(format!("caddy-{name}")))
+                .args(["--caddy-reload", "exit 0"]);
+        }
+        let agent = agent
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(self.root.join(format!("agent-{name}.log"))).unwrap())
+            .spawn()
+            .expect("start merkeb-agent");
+        self.more.push(agent);
+    }
+
     fn project(&self, name: &str, port: u16) -> PathBuf {
         let dir = self.root.join(name);
         fs::create_dir_all(&dir).unwrap();
@@ -307,6 +333,9 @@ fn stop(child: &mut Child) {
 
 impl Drop for Platform {
     fn drop(&mut self) {
+        for agent in &mut self.more {
+            stop(agent);
+        }
         if let Some(agent) = &mut self.agent {
             stop(agent);
         }
@@ -1498,4 +1527,217 @@ fn deploy_lifecycle_through_the_cli() {
     // Not for everybody to read.
     let out = platform.merkeb_as("bob", &root, &["audit"]);
     assert!(!out.status.success());
+}
+
+/// An app on two servers, through the commands. The agents here are
+/// started by hand with a proxy that takes whatever it is given, so what
+/// is checked is everything but the requests themselves, which the system
+/// test sends through a real proxy on real machines.
+#[test]
+fn an_app_on_several_servers_through_the_cli() {
+    if !node_available() {
+        eprintln!("skipping: Node.js is not installed");
+        return;
+    }
+    ensure_binaries();
+
+    let mut platform = Platform::start();
+    let root = platform.root.clone();
+    let url = platform.url();
+    platform.ok(
+        &root,
+        &[
+            "register",
+            "-u",
+            "admin",
+            "-p",
+            "admin-pass-1",
+            "--server",
+            &url,
+        ],
+    );
+    for (server, proxied) in [("main", true), ("second", true), ("bare", false)] {
+        let out = platform.ok(&root, &["server", "create", server]);
+        let api_key = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("API key: "))
+            .expect("server create prints the key")
+            .to_string();
+        platform.start_agent_named(server, &api_key, proxied);
+    }
+    wait_for(
+        "the servers to come online",
+        Duration::from_secs(60),
+        || {
+            (platform
+                .ok(&root, &["server", "list"])
+                .matches("ONLINE")
+                .count()
+                == 3)
+                .then_some(())
+        },
+    );
+    let proxy_of = |server: &str| {
+        fs::read_to_string(root.join(format!("caddy-{server}")).join("apps.caddy"))
+            .unwrap_or_default()
+    };
+
+    // No fixed port: the app is reached through the proxy on every server.
+    let app_dir = root.join("spread");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join("server.js"), SERVER_JS).unwrap();
+    let settings = |also_on: &str, command: &str| {
+        let text = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap_or_default();
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("id ") || line.starts_with("server "))
+            .collect();
+        fs::write(
+            app_dir.join("merkeb.toml"),
+            format!(
+                "name = \"spread\"\ncommand = \"{command}\"\n{also_on}{}\n",
+                kept.join("\n")
+            ),
+        )
+        .unwrap();
+    };
+
+    // A server that is not there, and one without a proxy, are refused
+    // before anything runs anywhere else.
+    settings(
+        "server = \"main\"\nalso_on = [\"nowhere\"]\n",
+        "node server.js",
+    );
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("Server 'nowhere' not found"), "{err}");
+    settings("also_on = [\"bare\"]\n", "node server.js");
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("The server 'bare' has no proxy"), "{err}");
+
+    // ── On two servers ──────────────────────────────────────────────────────
+    settings("also_on = [\"second\"]\n", "node server.js");
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("spread now also runs on second"), "{out}");
+    assert!(
+        out.contains("Running on 'main'. Waiting for 'second'"),
+        "{out}"
+    );
+    assert!(out.contains("Running on 'second'"), "{out}");
+    assert!(out.contains("is running (release v1)"), "{out}");
+    let toml = fs::read_to_string(app_dir.join("merkeb.toml")).unwrap();
+    assert!(toml.contains("also_on = [\"second\"]"), "{toml}");
+    assert!(toml.contains("server = \"main\""), "{toml}");
+
+    let status = platform.ok(&app_dir, &["status"]);
+    assert!(status.contains("On second"), "{status}");
+    let apps = platform.ok(&root, &["apps"]);
+    assert!(apps.contains("main +second"), "{apps}");
+    // Each server's lines say where they are from.
+    let logs = wait_for("lines from both servers", Duration::from_secs(60), || {
+        let logs = platform.ok(&app_dir, &["logs", "-n", "200"]);
+        (logs.contains("[main] listening on") && logs.contains("[second] listening on"))
+            .then_some(logs)
+    });
+    assert!(!logs.contains("[bare]"), "{logs}");
+
+    // The other server answers only its first one, and proves itself with
+    // files that are there for the proxy.
+    let inner = wait_for(
+        "the other server to open the app to the first",
+        Duration::from_secs(60),
+        || {
+            let config = proxy_of("second");
+            config.contains(".merkeb.internal {").then_some(config)
+        },
+    );
+    assert!(inner.contains("mode require_and_verify"), "{inner}");
+    assert!(
+        inner.contains("header_up Host {http.request.header.X-Merkeb-Host}"),
+        "{inner}"
+    );
+    for file in ["ca.pem", "cert.pem", "key.pem"] {
+        let path = root.join("caddy-second").join("mesh").join(file);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            text.starts_with("-----BEGIN "),
+            "{} is not there",
+            path.display()
+        );
+    }
+    // The two prove themselves with certificates of their own, signed by
+    // the same authority.
+    let read = |server: &str, file: &str| {
+        fs::read_to_string(root.join(format!("caddy-{server}")).join("mesh").join(file)).unwrap()
+    };
+    assert_eq!(read("main", "ca.pem"), read("second", "ca.pem"));
+    assert_ne!(read("main", "cert.pem"), read("second", "cert.pem"));
+    assert_ne!(read("main", "key.pem"), read("second", "key.pem"));
+
+    // ── A release that fails never reaches the other server ────────────────
+    settings("also_on = [\"second\"]\n", "node missing.js");
+    let out = platform.merkeb(&app_dir, &["deploy"]);
+    assert!(
+        !out.status.success(),
+        "a release that cannot start must fail"
+    );
+    let status = platform.ok(&app_dir, &["status"]);
+    assert!(status.contains("On second"), "{status}");
+    let line = status
+        .lines()
+        .find(|line| line.contains("On second"))
+        .unwrap();
+    assert!(line.contains("RUNNING"), "{status}");
+    assert!(proxy_of("second").contains(".merkeb.internal {"));
+
+    // ── A good one goes to both, the first server first ────────────────────
+    settings("also_on = [\"second\"]\n", "node server.js");
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("Running on 'second'"), "{out}");
+    let status = platform.ok(&app_dir, &["status"]);
+    let line = status
+        .lines()
+        .find(|line| line.contains("On second"))
+        .unwrap();
+    assert!(
+        line.contains("RUNNING") && !line.contains("(release v"),
+        "{status}"
+    );
+
+    // Stopping and starting on both is left to the system test: here the
+    // two servers are one machine, and started at the same moment they
+    // would reach for the same port.
+
+    // A preview of it runs beside the first server only.
+    let out = platform.ok(&app_dir, &["deploy", "--preview", "pr-3"]);
+    assert!(!out.contains("also runs on"), "{out}");
+    let apps = platform.ok(&root, &["apps"]);
+    let preview = apps
+        .lines()
+        .find(|line| line.contains("spread-pr-3"))
+        .unwrap();
+    assert!(!preview.contains("+second"), "{apps}");
+    platform.ok(&app_dir, &["preview", "delete", "pr-3", "--yes"]);
+
+    // ── Back to one server ──────────────────────────────────────────────────
+    settings("", "node server.js");
+    let out = platform.ok(&app_dir, &["deploy"]);
+    assert!(out.contains("spread no longer runs on second"), "{out}");
+    wait_for(
+        "the other server to let go of the app",
+        Duration::from_secs(60),
+        || (!proxy_of("second").contains(".merkeb.internal {")).then_some(()),
+    );
+    let status = platform.ok(&app_dir, &["status"]);
+    assert!(!status.contains("On second"), "{status}");
+    assert!(
+        platform
+            .ok(&root, &["audit"])
+            .contains("set the servers of")
+    );
+
+    platform.ok(&app_dir, &["delete", "--yes"]);
 }

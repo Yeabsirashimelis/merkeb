@@ -64,12 +64,20 @@ jobs:
         run: |
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
+      # An app on two servers needs two machines: this one, and a
+      # container that it reaches, and that reaches it, by address.
+      - name: Start a second machine
+        run: bash scripts/second-server.sh "$RUNNER_TEMP/second"
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
           DASHBOARD_TEST: "yes"
         run: |
-          TARGET="$USER@127.0.0.1" IDENTITY="$HOME/.ssh/system-test" BIN=target/release \
+          here="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
+          [ -n "$here" ] || { echo "this machine has no address on Docker's network" >&2; exit 1; }
+          ssh-keyscan "$here" >> ~/.ssh/known_hosts
+          TARGET="$USER@$here" ADDRESS="$here" IDENTITY="$HOME/.ssh/system-test" BIN=target/release \
+            SECOND="root@$(cat "$RUNNER_TEMP/second/address")" SECOND_IDENTITY="$RUNNER_TEMP/second/key" \
             MERKEB="$PWD/target/release/merkeb" bash scripts/system-test.sh
       - name: Keep what the dashboard looked like when its test failed
         if: failure()
@@ -98,11 +106,23 @@ jobs:
         run: |
           sudo apt-get update >/dev/null && sudo apt-get install -y musl-tools >/dev/null
           cargo build --release --locked --target x86_64-unknown-linux-musl -p merkeb -p merkebd -p merkeb-agent
+      # An app on two servers needs two machines: the one under test is
+      # the first, and this runner is added to it as the second.
+      - name: Let this machine be reached over SSH, as a second server
+        run: |
+          sudo apt-get install -y openssh-server >/dev/null
+          sudo systemctl start ssh
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/system-test
+          cat ~/.ssh/system-test.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
         run: |
           BIN=target/x86_64-unknown-linux-musl/release \
+            SECOND="$USER@127.0.0.1" SECOND_IDENTITY="$HOME/.ssh/system-test" SECOND_URL=https://127.0.0.1:8443 \
             MERKEB="$PWD/target/x86_64-unknown-linux-musl/release/merkeb" \
             bash scripts/system-test-container.sh ${{ matrix.distro }}
 
@@ -134,12 +154,24 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # An app on two servers needs two machines: the one under test is
+      # the first, and this runner is added to it as the second.
+      - name: Let this machine be reached over SSH, as a second server
+        run: |
+          sudo apt-get install -y openssh-server >/dev/null
+          sudo systemctl start ssh
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/system-test
+          cat ~/.ssh/system-test.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          ssh-keyscan 127.0.0.1 >> ~/.ssh/known_hosts
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
           EXPECT_SELINUX: Enforcing
         run: |
           BIN=target/x86_64-unknown-linux-musl/release \
+            SECOND="$USER@127.0.0.1" SECOND_IDENTITY="$HOME/.ssh/system-test" SECOND_URL=https://127.0.0.1:8443 \
             MERKEB="$PWD/target/x86_64-unknown-linux-musl/release/merkeb" \
             bash scripts/system-test-vm.sh "${{ matrix.image }}"
 
@@ -158,7 +190,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The scripts that install merkeb on people's machines and servers.
       - name: Shell scripts
-        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh scripts/system-test-container.sh scripts/system-test-vm.sh
+        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh scripts/system-test-container.sh scripts/system-test-vm.sh scripts/second-server.sh
       - name: PowerShell script
         shell: pwsh
         run: |

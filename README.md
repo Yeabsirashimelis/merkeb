@@ -94,7 +94,10 @@ $ merkeb deploy
   what everyone did is in `merkeb audit`.
 
 Apps run directly on the server as ordinary processes: no Docker, no Git
-server, no SSH session. Anything that starts with a command works.
+server, no SSH session. Anything that starts with a command works. A
+project that comes with a [Dockerfile](#dockerfiles) can be built from
+it and run as a container instead, which is how the languages merkeb
+does not install are deployed.
 
 ## Quick start
 
@@ -169,9 +172,10 @@ Later deploys are the same command. A deploy of a project in which nothing
 changed makes no new release (`--force` makes one anyway). `merkeb init`
 writes `merkeb.toml` without deploying, if you want to look first.
 
-merkeb does not guess: a project it does not recognise, or one in a
-language it cannot install (Ruby, PHP, Java, .NET, Elixir and others), is
-refused with what to write in `merkeb.toml` to deploy it all the same.
+merkeb does not guess. A project in a language it cannot install (Ruby,
+PHP, Java, .NET, Elixir and others), or one it does not recognise, is
+built from its [Dockerfile](#dockerfiles) when it has one, and refused
+otherwise, with what to write in `merkeb.toml` to deploy it all the same.
 
 **Use your own domain**
 
@@ -809,10 +813,61 @@ reset-password root@203.0.113.10 <username>` sets a new one over SSH.
 | Go | `go.mod` | `go build`, runs the binary |
 | Rust | `Cargo.toml` | `cargo build --release`, runs the binary |
 
+| Anything with a `Dockerfile` that is none of the above | `Dockerfile` | Builds the image and runs it as a [container](#dockerfiles) |
+
 Anything else works too: write `command` (and `build`) yourself, with
 `runtime = "system"` for a language you installed on the server yourself.
 A port the code listens on without reading `PORT` is found and written to
 `merkeb.toml`.
+
+### Dockerfiles
+
+An app can be built from a Dockerfile and run as a container instead:
+
+```toml
+name = "billing"
+dockerfile = "Dockerfile"      # built on the server, run as a container
+release = "bin/migrate"        # optional: run in a container of the image, once per release
+port = 8080                    # only when the app listens on a port of its own
+memory = 512
+persist = ["/app/uploads"]     # directories inside the container that are kept
+```
+
+The first deploy writes this for a project merkeb cannot build itself
+(Ruby, PHP, Java, .NET, Elixir and anything else) that has a `Dockerfile`:
+`port` is what the Dockerfile exposes (`EXPOSE`), and `persist` what it
+declares as volumes (`VOLUME`). A project merkeb does build itself stays
+without a container even when it has a Dockerfile; put `dockerfile` in
+place of `runtime`, `install`, `build` and `command` to use it. With
+`command`, that is run (by the image's `/bin/sh`) in place of what the
+image starts.
+
+Everything else is as for any app: the address and its certificate,
+secrets and `[env]`, databases, scheduled jobs, logs, metrics, alerts,
+health checks, rollbacks, and a new release that takes over while the old
+one still answers. What to know:
+
+- **The port.** The container shares the server's network. It must listen
+  on `$PORT`, or on the port written in `merkeb.toml`, and it reaches its
+  databases at `127.0.0.1`, as `DATABASE_URL` says. Nothing is published
+  with `-p`.
+- **Kept directories.** Each path in `persist` is a volume that outlives
+  releases. It starts with what the image has at that path, owned as the
+  image has it. Everything else a container writes is gone with it.
+- **Images.** A release's image is kept as long as the release is, so a
+  rollback does not build again, and removed with it. Layers that did not
+  change are not built again. An image named without a registry
+  (`FROM node:22`) comes from Docker Hub.
+- **What runs it.** [Podman](https://podman.io), from the system's
+  packages, installed by the first deploy that needs it. There is no
+  Docker service: the container is a process in the app's own systemd
+  unit. Images, containers and volumes are in a store of merkeb's own
+  (`/var/lib/merkeb/containers`), apart from any containers you run on the
+  server yourself with Podman or Docker, which merkeb does not touch.
+- **Shut in.** Root inside the container is not root on the server: each
+  app's containers run as users from a range of ids that is that app's
+  alone, without the right to gain privileges. A container sees none of
+  the server's files.
 
 ### Addresses
 
@@ -951,7 +1006,8 @@ server is told to upgrade.
 | Path | Contents |
 | --- | --- |
 | `/usr/local/bin/merkebd`, `merkeb-agent` | The programs |
-| `/usr/local/lib/merkeb/` | The fixed scripts that install PostgreSQL, MariaDB, Redis and MongoDB; MongoDB's programs (`mongodb`) |
+| `/usr/local/lib/merkeb/` | The fixed scripts that install PostgreSQL, MariaDB, Redis, MongoDB and Podman; MongoDB's programs (`mongodb`) |
+| `/var/lib/merkeb/containers/` | The images, containers and kept directories of apps run from a Dockerfile |
 | `/var/lib/merkeb/mongodb/` | The files of merkeb's MongoDB |
 | `/etc/merkeb/` | `merkebd.env`, `agent.toml`, the pinned certificate, Caddy site files, and `installed`: what the setup added to the server |
 | `/var/lib/merkeb/server/` | merkeb's own records, uploaded releases, database backups, TLS certificate, keys |
@@ -977,7 +1033,8 @@ Besides its own files, the setup:
 - installs Redis (or Valkey) when the first Redis is created, and turns
   off the one the package starts for everybody;
 - downloads MongoDB when the first MongoDB database is created, and
-  brings it to a newer release of the same line when merkeb is upgraded.
+  brings it to a newer release of the same line when merkeb is upgraded;
+- installs Podman when the first app with a Dockerfile is deployed.
 
 ### Removing merkeb from a server
 
@@ -987,7 +1044,7 @@ merkeb server uninstall root@203.0.113.10
 
 This asks first, then stops the apps and removes merkeb's programs,
 services, users and files, the apps' data and their databases, and what
-the setup added: Caddy, PostgreSQL, MariaDB, Redis, MongoDB, the swap file and the firewall
+the setup added: Caddy, PostgreSQL, MariaDB, Redis, MongoDB, Podman, the swap file and the firewall
 openings, each only when merkeb installed it and nothing else uses it.
 What it leaves in place it names. `--keep-data` leaves the releases,
 backups, settings and databases; each Redis and MongoDB are stopped with
@@ -1049,6 +1106,10 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   Redis and MongoDB need a Linux server set up by merkeb, not the agent
   run by hand. MongoDB keeps a log of about 1 GB on disk for its
   transactions, and needs a processor with AVX or ARMv8.2.
+- An app from a Dockerfile needs a Linux server set up by merkeb, not
+  the agent run by hand. Its container shares the server's network, so
+  it listens on `$PORT` or on the `port` in `merkeb.toml`; images from a
+  registry that asks for a login cannot be fetched yet.
 - One process per app, on one server: there is no scaling across servers.
 - An app with a fixed `port` is stopped before its new release starts.
 - Job schedules are in UTC, and a job runs on the app's one server.

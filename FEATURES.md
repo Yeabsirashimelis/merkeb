@@ -31,7 +31,11 @@ to use the features listed as done.
 - [x] Background workers with no port (`worker`)
 - [x] One failing service does not stop the others of a project, and the
       deploy says which failed
-- [x] Projects in languages merkeb cannot install are refused with what to
+- [x] Projects in languages merkeb cannot install are built from their
+      Dockerfile and run as a container (Podman, no Docker service):
+      the port and the volumes are read from the Dockerfile, each app's
+      containers run as users of their own, and images go with their
+      releases. Without a Dockerfile they are refused with what to
       write, never deployed on a guess
 
 ### Running
@@ -142,6 +146,5 @@ to use the features listed as done.
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
 - [ ] Teams and roles beyond administrator and user
-- [ ] Docker images as an alternative to running processes directly
 - [ ] Several instances of one app, across servers
 - [ ] Log retention settings and log search

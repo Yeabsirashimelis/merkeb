@@ -503,6 +503,11 @@ pub async fn wait_until_running(
 
 /// A server from before ports could be chosen for the app refuses port 0.
 fn explain_old_server(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string().contains("`command` cannot be empty") {
+        return error.context(
+            "This server runs an older merkeb that does not build Dockerfiles yet. Upgrade it with `merkeb server upgrade user@host`, then deploy again",
+        );
+    }
     if error.to_string().contains("`port` must be between") {
         error.context(
             "This server runs an older merkeb that needs a port. Upgrade it with `merkeb server upgrade user@host`, or add `port = 3000` to merkeb.toml",
@@ -823,8 +828,15 @@ async fn release(
         }
     }
 
-    output::info(&format!("Packing {}…", config.name));
     let dir = std::env::current_dir()?;
+    if let Some(dockerfile) = release_config.contained()
+        && !dir.join(dockerfile).is_file()
+    {
+        bail!(
+            "`dockerfile` in merkeb.toml names '{dockerfile}', and there is no such file in the project."
+        );
+    }
+    output::info(&format!("Packing {}…", config.name));
     // The other services of a project that lie inside this app's directory
     // are apps of their own: they are not part of this one.
     let apart: Vec<std::path::PathBuf> = config
@@ -880,6 +892,13 @@ async fn release(
         .as_str()
         .context("The server did not return a release id")?;
     let version = release["version"].as_i64().unwrap_or(0);
+    // A server from before Dockerfiles drops the setting unread, and would
+    // start the app without its container.
+    if release_config.dockerfile.is_some() && release["dockerfile"].as_bool() != Some(true) {
+        bail!(
+            "This server runs an older merkeb that does not build Dockerfiles yet. Upgrade it with `merkeb server upgrade user@host`, then deploy again."
+        );
+    }
 
     let after = last_log_id(client, app_id).await;
 

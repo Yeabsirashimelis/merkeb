@@ -144,8 +144,37 @@ pub async fn stop_app(
 }
 
 fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
+    if let Some(dockerfile) = config.dockerfile.as_deref() {
+        if !shared::inside_project(dockerfile.trim()) {
+            return Err(ApiError::bad_request(
+                "`dockerfile` must be a file inside the project, such as \"Dockerfile\"",
+            ));
+        }
+        let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        for (name, value) in [
+            ("static", &config.static_dir),
+            ("runtime", &config.runtime),
+            ("install", &config.install),
+            ("build", &config.build),
+        ] {
+            if given(value) {
+                return Err(ApiError::bad_request(format!(
+                    "Give `dockerfile` or `{name}`, not both: the Dockerfile says how the app is built"
+                )));
+            }
+        }
+        if let Some(path) = config
+            .persist
+            .iter()
+            .find(|path| !shared::container_path_ok(path))
+        {
+            return Err(ApiError::bad_request(format!(
+                "`persist` has '{path}'. With a Dockerfile it lists directories inside the container, written in full, such as \"/app/uploads\""
+            )));
+        }
+    }
     match config.static_dir.as_deref().map(str::trim) {
-        None if config.command.trim().is_empty() => {
+        None if config.command.trim().is_empty() && config.dockerfile.is_none() => {
             return Err(ApiError::bad_request("`command` cannot be empty"));
         }
         None => {}
@@ -214,7 +243,13 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
     if config.persist.len() > 32 {
         return Err(ApiError::bad_request("`persist` can list at most 32 paths"));
     }
-    for kept in &config.persist {
+    // With a Dockerfile they are directories of the container, checked above.
+    let in_project = if config.dockerfile.is_some() {
+        &[][..]
+    } else {
+        &config.persist[..]
+    };
+    for kept in in_project {
         let trimmed = kept.trim().trim_end_matches('/');
         let inside = !trimmed.is_empty()
             && trimmed.len() <= 255
@@ -295,6 +330,15 @@ pub async fn create_release(
         ))
     })?;
 
+    if body.dockerfile.is_some() {
+        let (able, server) = crate::repo::agents::can_contain(&state.db, agent_id).await?;
+        if !able {
+            return Err(ApiError::conflict(format!(
+                "The server '{server}' cannot build a Dockerfile: it runs an older merkeb, or it is not a Linux server set up by merkeb. Upgrade it with `merkeb server upgrade user@host`."
+            )));
+        }
+    }
+
     // One at a time from choosing a port to recording it: two first
     // deploys at once would otherwise be given the same one.
     let _changing = state.changes.lock().await;
@@ -318,8 +362,14 @@ pub async fn create_release(
     }
 
     let (id, version) = releases::create(&state.db, app_id, &body).await?;
-    Ok(HttpResponse::Created()
-        .json(serde_json::json!({ "id": id, "version": version, "port": body.port })))
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "id": id,
+        "version": version,
+        "port": body.port,
+        // Said back, so that a CLI can tell a server that knows Dockerfiles
+        // from one that dropped the setting unread.
+        "dockerfile": body.dockerfile.is_some(),
+    })))
 }
 
 /// `PUT /apps/{id}/releases/{release}/artifact` — step two: upload the gzipped
@@ -590,6 +640,28 @@ mod tests {
 
         let mut bad = config();
         bad.port = 70000;
+        assert!(validate_release(&bad).is_err());
+
+        // A Dockerfile says how the app is built and started: it needs no
+        // command, takes no build of another kind, and keeps directories
+        // of the container.
+        let mut contained = config();
+        contained.command = String::new();
+        contained.dockerfile = Some("docker/Dockerfile".to_string());
+        contained.persist = vec!["/app/uploads".to_string()];
+        assert!(validate_release(&contained).is_ok());
+        let mut bad = contained.clone();
+        bad.build = Some("make".to_string());
+        assert!(validate_release(&bad).is_err());
+        let mut bad = contained.clone();
+        bad.persist = vec!["uploads".to_string()];
+        assert!(validate_release(&bad).is_err());
+        let mut bad = contained.clone();
+        bad.dockerfile = Some("../Dockerfile".to_string());
+        assert!(validate_release(&bad).is_err());
+        // Without one, a directory of the server is no place to keep.
+        let mut bad = config();
+        bad.persist = vec!["/app/uploads".to_string()];
         assert!(validate_release(&bad).is_err());
 
         let mut bad = config();

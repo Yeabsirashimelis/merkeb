@@ -1174,6 +1174,135 @@ INSTALLER
     chown root:root "$LIB/install-mongodb"
     chmod 755 "$LIB/install-mongodb"
 
+    cat > "$LIB/install-containers" <<'INSTALLER'
+#!/bin/sh
+# Installs Podman, which builds a Dockerfile and runs the container of an
+# app that is deployed from one, and sets up a store of merkeb's own for
+# the images, apart from the containers of anybody else on this server.
+# Written by the merkeb installer; run by the agent the first time an app
+# with a Dockerfile is deployed.
+set -eu
+cd /
+export DEBIAN_FRONTEND=noninteractive
+export HOME=/root
+
+STORE=/var/lib/merkeb/containers
+RUN=/run/merkeb/containers
+SETTINGS=/etc/merkeb/containers
+fail() { echo "$*" >&2; exit 1; }
+
+# One that is here already is used as it is.
+if ! command -v podman >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y podman >/dev/null 2>&1 \
+            || fail "Podman could not be installed: apt-get install podman failed"
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y podman >/dev/null 2>&1 \
+            || fail "Podman could not be installed: dnf install podman failed"
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm --needed podman >/dev/null 2>&1 \
+            || fail "Podman could not be installed: pacman -S podman failed"
+    else
+        fail "Podman cannot be installed here: no apt-get, dnf or pacman"
+    fi
+    command -v podman >/dev/null 2>&1 || fail "Podman was installed, but there is no podman to run"
+    # Noted, so that removing merkeb can remove it again.
+    mkdir -p /etc/merkeb
+    grep -qxF podman /etc/merkeb/installed 2>/dev/null || echo podman >> /etc/merkeb/installed
+fi
+
+# The first process of every container: it passes a stop on to the app,
+# which as the first process itself would sit out one it does not handle.
+find_init() {
+    for candidate in /usr/libexec/podman/catatonit /usr/lib/podman/catatonit \
+        /usr/local/libexec/podman/catatonit /usr/local/lib/podman/catatonit \
+        /usr/bin/catatonit /usr/sbin/catatonit; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    command -v catatonit 2>/dev/null || true
+}
+init="$(find_init)"
+if [ -z "$init" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y catatonit >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y catatonit >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm --needed catatonit >/dev/null 2>&1 || true
+    fi
+    init="$(find_init)"
+    if [ -n "$init" ]; then
+        grep -qxF catatonit /etc/merkeb/installed 2>/dev/null || echo catatonit >> /etc/merkeb/installed
+    fi
+fi
+
+# An image named without a registry is looked for where Docker looks.
+mkdir -p /etc/merkeb
+cat > /etc/merkeb/registries.conf <<'CONF'
+unqualified-search-registries = ["docker.io"]
+short-name-mode = "permissive"
+CONF
+chmod 644 /etc/merkeb/registries.conf
+
+fresh=no
+[ -d "$STORE/storage" ] || fresh=yes
+mkdir -p "$STORE"
+chmod 711 "$STORE"
+# Where SELinux decides, the store is told to be what Podman's own is.
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+    if ! command -v semanage >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
+        dnf install -y policycoreutils-python-utils >/dev/null 2>&1 || true
+    fi
+    if command -v semanage >/dev/null 2>&1; then
+        semanage fcontext -a -e /var/lib/containers "$STORE" >/dev/null 2>&1 || true
+    fi
+    restorecon -R "$STORE" >/dev/null 2>&1 || true
+fi
+
+# How the layers of an image are kept: on top of each other where the
+# disk allows it, as whole copies where it does not (a server that is
+# itself a container, mostly).
+probe() {
+    podman --root "$STORE/storage" --runroot "$RUN" --tmpdir "$RUN/libpod" \
+        --storage-driver "$1" info 2>&1
+}
+driver="$(sed -n 's/^driver=//p' "$SETTINGS" 2>/dev/null | head -n 1)"
+if [ -n "$driver" ]; then
+    said="$(probe "$driver")" \
+        || fail "Podman cannot open merkeb's store of images: $(echo "$said" | tail -n 2 | tr '\n' ' ')"
+else
+    said=""
+    for candidate in overlay vfs; do
+        if said="$(probe "$candidate")"; then
+            driver="$candidate"
+            break
+        fi
+        # Nothing was in it yet: the next way starts from nothing too.
+        if [ "$fresh" = "yes" ]; then
+            rm -rf "$STORE/storage" "$RUN"
+        fi
+    done
+    [ -n "$driver" ] \
+        || fail "Podman does not work on this server: $(echo "$said" | tail -n 2 | tr '\n' ' ')"
+fi
+
+umask 022
+cat > "$SETTINGS.new" <<CONF
+root=$STORE/storage
+run=$RUN
+driver=$driver
+init=$init
+CONF
+mv -f "$SETTINGS.new" "$SETTINGS"
+INSTALLER
+    chown root:root "$LIB/install-containers"
+    chmod 755 "$LIB/install-containers"
+
     # The agent used to be let run that script through sudo. It is root now.
     rm -f /etc/sudoers.d/merkeb-databases
 
@@ -1608,6 +1737,64 @@ remove_mongodb() {
     fi
 }
 
+# The images, containers and kept directories of the apps that are run
+# from a Dockerfile are in a store of merkeb's own. Podman goes when
+# merkeb brought it and nothing of anybody else's is in it.
+remove_containers() {
+    local store="$DATA/containers" run=/run/merkeb/containers driver mount
+    if [ -e "$ETC/containers" ] || [ -d "$store" ]; then
+        if [ "$KEEP_DATA" = "yes" ]; then
+            LEFT+=("the images and kept directories of the apps run from a Dockerfile, in $store (kept: --keep-data)")
+            return 0
+        fi
+        driver="$(sed -n 's/^driver=//p' "$ETC/containers" 2>/dev/null | head -n 1)"
+        if command -v podman >/dev/null 2>&1 && [ -n "$driver" ]; then
+            HOME=/root podman --root "$store/storage" --runroot "$run" --tmpdir "$run/libpod" \
+                --storage-driver "$driver" system reset --force >/dev/null 2>&1 || true
+        fi
+        # What is still mounted below it, deepest first.
+        while IFS= read -r mount; do
+            [ -n "$mount" ] || continue
+            umount -l "$mount" >/dev/null 2>&1 || true
+        done < <(awk -v a="$store" -v b="/run/merkeb" 'index($2, a) == 1 || index($2, b) == 1 {print $2}' /proc/mounts | sort -r)
+        rm -rf "$store" /run/merkeb
+        if command -v semanage >/dev/null 2>&1; then
+            semanage fcontext -d -e /var/lib/containers "$store" >/dev/null 2>&1 || true
+        fi
+        say "Removed the images and containers of the apps"
+    fi
+    if was_installed catatonit; then
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y catatonit >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null; then
+            dnf remove -y catatonit >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null; then
+            pacman -Rns --noconfirm catatonit >/dev/null 2>&1 || true
+        fi
+    fi
+    was_installed podman || return 0
+    command -v podman >/dev/null 2>&1 || return 0
+    if [ -n "$(HOME=/root podman ps --all --quiet 2>/dev/null)" ] \
+        || [ -n "$(HOME=/root podman images --quiet 2>/dev/null)" ]; then
+        LEFT+=("Podman, which merkeb installed but which holds containers or images of somebody else now")
+        return 0
+    fi
+    say "Removing Podman, which merkeb installed and nothing else uses"
+    if command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y podman >/dev/null 2>&1 \
+            || LEFT+=("the Podman package, which could not be removed: apt-get purge podman")
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove -y >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null; then
+        dnf remove -y podman >/dev/null 2>&1 \
+            || LEFT+=("the Podman package, which could not be removed: dnf remove podman")
+    elif command -v pacman >/dev/null; then
+        pacman -Rns --noconfirm podman >/dev/null 2>&1 \
+            || LEFT+=("the Podman package, which could not be removed: pacman -Rns podman")
+    fi
+    # Nothing was in them, or Podman would have stayed.
+    rm -rf /var/lib/containers /run/containers /run/libpod
+}
+
 # Take merkeb's lines out of the Caddyfile, and Caddy itself when merkeb
 # brought it.
 remove_proxy() {
@@ -1730,6 +1917,7 @@ uninstall() {
     fi
     remove_redis
     remove_mongodb
+    remove_containers
     remove_proxy
     close_ports
 

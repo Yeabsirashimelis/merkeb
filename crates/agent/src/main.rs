@@ -1,6 +1,7 @@
 mod certs;
 mod client;
 mod config;
+mod containers;
 mod database;
 mod jobs;
 mod launch;
@@ -47,7 +48,7 @@ struct Supervised {
 }
 
 /// Send the state of this machine and its apps whenever it changes.
-async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
+async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool, containers: bool) {
     let hostname = gethostname::gethostname().to_string_lossy().to_string();
     let mut sampler = metrics::Sampler::new();
     loop {
@@ -63,6 +64,7 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool) {
             arch: Some(std::env::consts::ARCH.to_string()),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             proxy,
+            containers,
             apps,
             usage,
         };
@@ -218,7 +220,15 @@ async fn run(config: AgentConfig) -> Result<()> {
     });
     tokio::spawn(jobs::deliver(ctx.jobs.clone(), client.clone()));
 
-    tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
+    // A Dockerfile is built where apps run in units and the installer
+    // left what installs Podman.
+    let containers = launcher.isolates() && containers::offered();
+    tokio::spawn(report_loop(
+        client.clone(),
+        reports,
+        proxy.is_some(),
+        containers,
+    ));
     let databases = database::Databases::new(client.clone(), &config.data_dir, launcher);
 
     let mut apps: HashMap<Uuid, Supervised> = HashMap::new();

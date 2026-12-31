@@ -1,4 +1,5 @@
 use crate::client::ServerClient;
+use crate::containers::{self, Engine, Run, Variables};
 use crate::launch::{Job, Launcher, Running};
 use crate::logs::LogSink;
 use crate::runtime::Runtimes;
@@ -253,7 +254,19 @@ impl Releases {
         let dir = self.release_dir(spec.app_id, spec.release_id);
         let user = self.settle(spec.app_id).await?;
         if dir.join(READY_MARKER).exists() {
-            return Ok(dir);
+            // The image of a release is as much part of it as its files.
+            let whole = match (spec.config.contained(), Engine::read()) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(_), Some(engine)) => {
+                    engine
+                        .has_image(&containers::image(spec.app_id, spec.release_id))
+                        .await
+                }
+            };
+            if whole {
+                return Ok(dir);
+            }
         }
         let built = self.build(spec, &dir, user.as_ref(), previous).await;
         if built.is_err() {
@@ -301,6 +314,10 @@ impl Releases {
             spec.app_id,
             format!("Unpacked release ({} KB)", size / 1024),
         );
+
+        if let Some(dockerfile) = spec.config.contained() {
+            return self.build_image(spec, dir, dockerfile).await;
+        }
 
         let old = previous
             .filter(|id| *id != spec.release_id && self.is_ready(spec.app_id, *id))
@@ -486,6 +503,7 @@ impl Releases {
             // A build may use what the app may use, and no less than 1 GB.
             memory_mb: spec.config.memory.map(|megabytes| megabytes.max(1024)),
             stop_timeout: Duration::from_secs(10),
+            contained: false,
         };
         let step = self
             .launcher
@@ -517,6 +535,15 @@ impl Releases {
         port: i64,
         job: &shared::JobSpec,
     ) -> Result<crate::launch::Ended> {
+        if spec.config.contained().is_some() {
+            let engine = self.engine(spec.app_id).await?;
+            let mut env = self.container_env(spec, port);
+            env.insert("MERKEB_JOB".to_string(), job.name.clone());
+            let limit = Duration::from_secs(job.timeout_secs().clamp(1, 86_400) as u64);
+            return self
+                .step_in_container(spec, &engine, dir, &env, &job.command, limit)
+                .await;
+        }
         let user = self.settle(spec.app_id).await?;
         let mut env = self.env(spec, port).await?;
         env.insert("MERKEB_JOB".to_string(), job.name.clone());
@@ -533,6 +560,7 @@ impl Releases {
                 run_dir: &run_dir,
                 memory_mb: spec.config.memory,
                 stop_timeout: Duration::from_secs(10),
+                contained: false,
             })
             .await
             .with_context(|| format!("Failed to run `{}`", job.command))?;
@@ -586,6 +614,10 @@ impl Releases {
         port: i64,
         unit: Option<&str>,
     ) -> Result<Running> {
+        if spec.config.contained().is_some() {
+            self.settle(spec.app_id).await?;
+            return self.start_container(spec, dir, port, unit).await;
+        }
         let user = self.settle(spec.app_id).await?;
         // A release built before apps had users of their own.
         if let Some(owner) = user.clone()
@@ -616,6 +648,262 @@ impl Releases {
             stop_timeout: Duration::from_secs(
                 spec.config.stop_timeout.unwrap_or(10).clamp(1, 600) as u64
             ),
+            contained: false,
+        };
+        self.launcher.start(&job, &self.logs).await
+    }
+
+    /// The engine that builds and runs containers, installed the first
+    /// time an app needs it.
+    async fn engine(&self, app_id: Uuid) -> Result<Engine> {
+        if !self.launcher.isolates() {
+            bail!(
+                "A Dockerfile needs a Linux server set up by merkeb: its container runs as a service there"
+            );
+        }
+        let logs = self.logs.clone();
+        Engine::ensure(move |line| logs.system(app_id, line)).await
+    }
+
+    /// What a container of the app is given: what the app is set to run
+    /// with, and the port. Nothing of the server's own, such as its
+    /// `PATH`: the image has its own.
+    fn container_env(&self, spec: &AppSpec, port: i64) -> BTreeMap<String, String> {
+        let mut env = spec.config.env.clone();
+        env.insert(PORT_ENV.to_string(), port.to_string());
+        env
+    }
+
+    /// Write the variables of a container where Podman reads them, and
+    /// say which could not be given.
+    async fn variables(
+        &self,
+        app_id: Uuid,
+        env: &BTreeMap<String, String>,
+        name: &str,
+    ) -> Result<Variables> {
+        let variables = Variables::of(env);
+        for dropped in &variables.dropped {
+            self.logs.system(
+                app_id,
+                format!(
+                    "{dropped} is not given to the container: a value of several lines cannot have that name"
+                ),
+            );
+        }
+        variables
+            .write(self.run_dir(app_id).join(format!("{name}.vars")))
+            .await
+    }
+
+    /// Build the image of a release from its Dockerfile, and run its
+    /// release command in a container of it.
+    async fn build_image(&self, spec: &AppSpec, dir: &Path, dockerfile: &str) -> Result<()> {
+        if !dir.join(dockerfile).is_file() {
+            bail!(
+                "there is no `{dockerfile}` in the project. Check `dockerfile` in merkeb.toml, and that the file is not left out by .gitignore or .merkebignore"
+            );
+        }
+        let engine = self.engine(spec.app_id).await?;
+        let image = containers::image(spec.app_id, spec.release_id);
+        let nothing = BTreeMap::new();
+        self.logs
+            .system(spec.app_id, format!("Building the image from {dockerfile}"));
+        self.run_contained(
+            spec,
+            "build of the image",
+            &engine.build_script(spec.app_id, &image, dockerfile),
+            dir,
+            &nothing,
+            STEP_LIMIT,
+        )
+        .await?;
+        self.logs.system(spec.app_id, "Build finished");
+        if let Some(release) = spec
+            .config
+            .release_command
+            .as_deref()
+            .filter(|command| !command.trim().is_empty())
+        {
+            if spec.released {
+                self.logs.system(
+                    spec.app_id,
+                    format!(
+                        "Not running the release command again: v{} ran it when it was first deployed",
+                        spec.release_version
+                    ),
+                );
+            } else {
+                for backup in spec.backup_first.iter().chain(&spec.more_backups_first) {
+                    self.wait_for_backup(spec.app_id, *backup).await;
+                }
+                self.logs.system(spec.app_id, format!("Running: {release}"));
+                let env = self.container_env(spec, spec.config.port);
+                let ended = self
+                    .step_in_container(spec, &engine, dir, &env, release, STEP_LIMIT)
+                    .await
+                    .context("The release command did not finish")?;
+                if !ended.clean {
+                    bail!("release command failed ({})", ended.text);
+                }
+            }
+        }
+        tokio::fs::write(dir.join(RUNTIMES_MARKER), "").await?;
+        tokio::fs::write(dir.join(READY_MARKER), spec.release_version.to_string()).await?;
+        Ok(())
+    }
+
+    /// Run a script of Podman's to its end in a unit of its own, as root:
+    /// what it starts is shut into a container.
+    async fn run_contained(
+        &self,
+        spec: &AppSpec,
+        what: &str,
+        script: &str,
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+        limit: Duration,
+    ) -> Result<()> {
+        let run_dir = self.run_dir(spec.app_id);
+        let step = self
+            .launcher
+            .step(&Job {
+                app_id: spec.app_id,
+                name: None,
+                command: script,
+                dir,
+                env,
+                user: None,
+                run_dir: &run_dir,
+                memory_mb: None,
+                stop_timeout: Duration::from_secs(10),
+                contained: true,
+            })
+            .await
+            .with_context(|| format!("Failed to start the {what}"))?;
+        let ended = tokio::time::timeout(limit, step.finish(&self.logs, spec.app_id))
+            .await
+            .with_context(|| {
+                format!(
+                    "the {what} was stopped after {} minutes without finishing",
+                    limit.as_secs() / 60
+                )
+            })?
+            .with_context(|| format!("The {what} did not finish"))?;
+        if !ended.clean {
+            bail!("{what} failed ({})", ended.text);
+        }
+        Ok(())
+    }
+
+    /// Run a command to its end in a container of the release's image.
+    async fn step_in_container(
+        &self,
+        spec: &AppSpec,
+        engine: &Engine,
+        dir: &Path,
+        env: &BTreeMap<String, String>,
+        command: &str,
+        limit: Duration,
+    ) -> Result<crate::launch::Ended> {
+        let name = format!(
+            "merkeb-step-{}-{}",
+            spec.app_id.simple(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let variables = self.variables(spec.app_id, env, &name).await?;
+        let first_id = containers::first_id(&self.root.join("apps"), spec.app_id).await?;
+        let image = containers::image(spec.app_id, spec.release_id);
+        let script = engine.run_script(&Run {
+            app_id: spec.app_id,
+            name: &name,
+            image: &image,
+            command: Some(command),
+            variables: &variables,
+            persist: &spec.config.persist,
+            memory_mb: spec.config.memory,
+            first_id,
+        });
+        let run_dir = self.run_dir(spec.app_id);
+        let step = self
+            .launcher
+            .step(&Job {
+                app_id: spec.app_id,
+                name: None,
+                command: &script,
+                dir,
+                env: &variables.passed,
+                user: None,
+                run_dir: &run_dir,
+                memory_mb: None,
+                stop_timeout: Duration::from_secs(10),
+                contained: true,
+            })
+            .await
+            .with_context(|| format!("Failed to run `{command}`"))?;
+        // Out of time, the step is dropped, which ends what it started.
+        let ended = match tokio::time::timeout(limit, step.finish(&self.logs, spec.app_id)).await {
+            Ok(ended) => ended,
+            Err(_) => Ok(crate::launch::Ended {
+                clean: false,
+                text: format!(
+                    "stopped after {} without finishing",
+                    crate::jobs::length(limit.as_secs() as i64)
+                ),
+            }),
+        };
+        tokio::fs::remove_file(&variables.path).await.ok();
+        ended
+    }
+
+    /// Start the container of a release.
+    async fn start_container(
+        &self,
+        spec: &AppSpec,
+        dir: &Path,
+        port: i64,
+        unit: Option<&str>,
+    ) -> Result<Running> {
+        let engine = self.engine(spec.app_id).await?;
+        let image = containers::image(spec.app_id, spec.release_id);
+        if !engine.has_image(&image).await {
+            bail!(
+                "the image of v{} is gone from this server",
+                spec.release_version
+            );
+        }
+        let unit = unit
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::launch::unit_name(spec.app_id));
+        let name = unit.trim_end_matches(".service").to_string();
+        let env = self.container_env(spec, port);
+        let variables = self.variables(spec.app_id, &env, &unit).await?;
+        let first_id = containers::first_id(&self.root.join("apps"), spec.app_id).await?;
+        let command = Some(spec.config.command.trim()).filter(|command| !command.is_empty());
+        let script = engine.run_script(&Run {
+            app_id: spec.app_id,
+            name: &name,
+            image: &image,
+            command,
+            variables: &variables,
+            persist: &spec.config.persist,
+            memory_mb: spec.config.memory,
+            first_id,
+        });
+        let run_dir = self.run_dir(spec.app_id);
+        let job = Job {
+            app_id: spec.app_id,
+            name: Some(&unit),
+            command: &script,
+            dir,
+            env: &variables.passed,
+            user: None,
+            run_dir: &run_dir,
+            memory_mb: None,
+            stop_timeout: Duration::from_secs(
+                spec.config.stop_timeout.unwrap_or(10).clamp(1, 600) as u64
+            ),
+            contained: true,
         };
         self.launcher.start(&job, &self.logs).await
     }
@@ -651,7 +939,21 @@ impl Releases {
     /// files of units that are gone. Releases in `keep` always stay.
     pub async fn prune(&self, app_id: Uuid, keep: Vec<Uuid>, units: Vec<String>) {
         let app_dir = self.app_dir(app_id);
+        let releases = app_dir.join("releases");
+        let in_use = units.clone();
         let _ = tokio::task::spawn_blocking(move || prune(&app_dir, &keep, &units)).await;
+        // The images of the releases that went, on a server that has any.
+        if let Some(engine) = Engine::read() {
+            let left: Vec<Uuid> = fs::read_dir(&releases)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            engine.prune(app_id, &left, &in_use).await;
+        }
     }
 
     /// Write down which installed runtimes the release in `dir` needs:
@@ -701,6 +1003,9 @@ impl Releases {
     /// Remove everything stored for an app that no longer exists here.
     pub async fn remove_app(&self, app_id: Uuid) {
         self.launcher.stop_others(app_id, &[]).await;
+        if let Some(engine) = Engine::read() {
+            engine.remove_app(app_id).await;
+        }
         let _ = tokio::fs::remove_dir_all(self.app_dir(app_id)).await;
         if self.launcher.isolates() {
             sandbox::remove_user(app_id).await;

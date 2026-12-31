@@ -907,6 +907,315 @@ for _ in $(seq 1 90); do
 done
 [ "$(answer 18091 /)" = "$TWICE" ] || die "a MongoDB that lost its service did not come back: $(answer 18091 /)"
 
+# ── An app from a Dockerfile ───────────────────────────────────────────────
+step "A project with a Dockerfile is built and run as a container"
+# Whether this machine had Podman before merkeb: one that was there stays.
+had_podman="$(remote 'command -v podman || true')"
+had_init="$(remote 'command -v catatonit || ls /usr/libexec/podman/catatonit /usr/lib/podman/catatonit 2>/dev/null || true')"
+BOX="$WORK/st-box"
+mkdir -p "$BOX"
+cat > "$BOX/serve.py" <<'EOF'
+import http.server, os, socket, sys, urllib.parse
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return "-"
+
+with open("/srv/kept/starts.txt", "a") as f:
+    f.write("x\n")
+
+def database():
+    if "DATABASE_URL" not in os.environ:
+        return "-"
+    url = urllib.parse.urlparse(os.environ["DATABASE_URL"])
+    try:
+        socket.create_connection((url.hostname, url.port or 5432), timeout=3).close()
+        return "reached"
+    except Exception:
+        return "-"
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        env = os.environ
+        body = " ".join([
+            "version=1",
+            "user=%d" % os.getuid(),
+            "stage=" + read("/srv/stage.txt"),
+            "greeting=" + env.get("GREETING", "-"),
+            "db=" + database(),
+            "seed=" + read("/srv/kept/seed.txt"),
+            "starts=%d" % len(read("/srv/kept/starts.txt").split()),
+            "released=" + read("/srv/kept/released.txt"),
+            "noted=" + read("/srv/kept/noted.txt"),
+            "host=" + ("seen" if os.path.exists("/var/lib/merkeb") else "hidden"),
+            "key=%d" % len(env.get("KEY", "").splitlines()),
+            "tricky=" + ("whole" if env.get("TRICKY") == "a b=c # \"d\" $e 'f'" else "-"),
+            "word=" + (sys.argv[1] if len(sys.argv) > 1 else "-"),
+        ])
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+echo 'echo yes > /srv/kept/released.txt' > "$BOX/setup.sh"
+# An image named as Docker names it, built in two stages, that runs as a
+# user of its own and says what it keeps and where it listens.
+cat > "$BOX/Dockerfile" <<'EOF'
+FROM python:3.12-alpine AS build
+RUN echo built-in-a-stage > /stage.txt
+
+FROM python:3.12-alpine
+WORKDIR /srv
+COPY --from=build /stage.txt /srv/stage.txt
+COPY serve.py setup.sh ./
+RUN adduser -D -u 1234 web \
+    && mkdir -p /srv/kept \
+    && echo from-the-image > /srv/kept/seed.txt \
+    && chown -R web /srv/kept
+ENV GREETING=from-the-image
+USER web
+VOLUME /srv/kept
+EXPOSE 18092
+ENTRYPOINT ["python3"]
+CMD ["serve.py"]
+EOF
+# Where its database is on the computer it was written on.
+echo 'DATABASE_URL=postgres://localhost:5432/dev' > "$BOX/.env.example"
+
+# Nothing says how to deploy it: the Dockerfile is found, and read.
+inside "$BOX" m deploy || die "the project with a Dockerfile did not deploy"
+expect "for a Dockerfile project"
+expect "Building the image from Dockerfile"
+grep -qx 'dockerfile = "Dockerfile"' "$BOX/merkeb.toml" || die "merkeb.toml does not name the Dockerfile: $(cat "$BOX/merkeb.toml")"
+grep -qx 'port = 18092' "$BOX/merkeb.toml" || die "the port the Dockerfile exposes was not taken: $(cat "$BOX/merkeb.toml")"
+grep -qx 'persist = \["/srv/kept"\]' "$BOX/merkeb.toml" || die "the volume of the Dockerfile is not kept: $(cat "$BOX/merkeb.toml")"
+grep -qx 'database = "postgres"' "$BOX/merkeb.toml" || die "the database of the project was not seen: $(cat "$BOX/merkeb.toml")"
+# Where the app listens: the port its Dockerfile names, until it has none
+# of its own.
+BOX_PORT=18092
+box() { answer "${2:-$BOX_PORT}" / | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+box_is() {
+    local name
+    for name in "$@"; do
+        [ "$(box "${name%%=*}")" = "${name#*=}" ] || die "the container answers $(answer "$BOX_PORT" /), and not $name"
+    done
+}
+# It runs as the image says, reaches its database on the server, sees
+# nothing of the server, and keeps what the image put where it keeps.
+box_is version=1 user=1234 stage=built-in-a-stage greeting=from-the-image db=reached \
+    seed=from-the-image starts=1 released=- host=hidden key=0 word=-
+
+# On the server it is a process of the app's unit, as a user from a range
+# that is nobody's on this machine.
+box_pid() { remote "pgrep -f '^python3 serve.py\$' | head -n 1" || true; }
+# The port the container was told to listen on, and the same once only
+# one container of the app is left.
+box_port_now() {
+    remote "tr '\\0' '\\n' < /proc/\$(pgrep -f '^python3 serve.py\$' | head -n 1)/environ 2>/dev/null | sed -n 's/^PORT=//p'" || true
+}
+box_port() {
+    local port=""
+    for _ in $(seq 1 40); do
+        if [ "$(remote "pgrep -fc '^python3 serve.py\$'" || true)" = "1" ]; then
+            port="$(box_port_now)"
+            [ -z "$port" ] || break
+        fi
+        sleep 1
+    done
+    printf '%s' "$port"
+}
+pid="$(box_pid)"
+[ -n "$pid" ] || die "the process of the container is not on the server"
+owner="$(remote "stat -c %u /proc/$pid")"
+[ "$owner" -ge 1879048192 ] || die "the container runs as user $owner of the server"
+group="$(remote "sed -n 's/^0:://p' /proc/$pid/cgroup")"
+case "$group" in
+    *merkeb-app-*) ;;
+    *) die "the container is not in the unit of its app: $group" ;;
+esac
+# Its images are in a store of merkeb's own, and in nobody else's.
+box_podman() {
+    remote "HOME=/root podman --root /var/lib/merkeb/containers/storage --runroot /run/merkeb/containers --tmpdir /run/merkeb/containers/libpod --storage-driver \"\$(sed -n 's/^driver=//p' /etc/merkeb/containers)\" $1" || true
+}
+box_app="$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX/merkeb.toml")"
+box_id="$(printf '%s' "$box_app" | tr -d -)"
+[ -n "$box_id" ] || die "merkeb.toml of the container app has no id"
+[ "$(box_podman "images --format '{{.Repository}}'" | grep -c "^localhost/merkeb/$box_id\$")" = "1" ] \
+    || die "the image is not in merkeb's store: $(box_podman 'images')"
+[ "$(remote "HOME=/root podman images --format '{{.Repository}}' 2>/dev/null | grep -c '^localhost/merkeb/' || true")" = "0" ] \
+    || die "an image of merkeb's is in the store of the server's own Podman"
+
+# The second release: a memory limit, variables that are awkward to hand
+# over, a release command and a job, each run in a container of the image.
+sed -i.bak 's/version=1/version=2/' "$BOX/serve.py" && rm -f "$BOX/serve.py.bak"
+cat > "$BOX/merkeb.toml" <<EOF
+name = "st-box"
+dockerfile = "Dockerfile"
+release = "sh setup.sh"
+port = 18092
+memory = 64
+stop_timeout = 30
+persist = ["/srv/kept"]
+database = "postgres"
+id = "$box_app"
+
+[env]
+KEY = "one\ntwo\nthree"
+TRICKY = "a b=c # \"d\" \$e 'f'"
+
+[jobs.note]
+schedule = "@yearly"
+command = "echo \$MERKEB_JOB > /srv/kept/noted.txt"
+EOF
+inside "$BOX" m deploy || die "the second release of the container did not deploy"
+expect "Running: sh setup.sh"
+box_is version=2 user=1234 starts=2 released=yes seed=from-the-image key=3 tricky=whole greeting=from-the-image
+pid="$(box_pid)"
+limit="$(remote "cat /sys/fs/cgroup\$(sed -n 's/^0:://p' /proc/$pid/cgroup)/memory.max")"
+[ "$limit" = "67108864" ] || die "the container may use $limit bytes of memory, not 64 MB"
+inside "$BOX" m jobs run note || die "the job of the container app did not run"
+box_is noted=note
+inside "$BOX" m metrics >/dev/null || die "\`merkeb metrics\` failed for the container app"
+
+# Stopping it does not take the 30 seconds it is given: the stop reaches
+# the app, which is not the first process of its container.
+stopped_at="$(date +%s)"
+inside "$BOX" m restart || die "the container app did not restart"
+for _ in $(seq 1 60); do
+    [ "$(box starts)" != "3" ] || break
+    sleep 1
+done
+took="$(( $(date +%s) - stopped_at ))"
+box_is version=2 starts=3
+box_slow=""
+if [ "$took" -ge 25 ]; then
+    box_slow="restarting the container took $took s: the stop did not reach the app"
+    # What there is to go by.
+    remote "cat /etc/merkeb/containers; podman --version; ls -l /usr/bin/catatonit /usr/libexec/podman /usr/lib/podman 2>&1; ps -eo pid,ppid,user,label,args | grep -E 'serve.py|catatonit|podman-init|/dev/init|conmon' | grep -v grep | cut -c1-260; grep -E '^Sig(Ign|Cgt|Blk)' /proc/\$(pgrep -f '^python3 serve.py\$' | head -n 1)/status; cat /var/lib/merkeb/agent/apps/$box_app/run/*.stop 2>&1 | head -n 40; dmesg 2>/dev/null | grep -i apparmor | tail -n 12" || true
+fi
+
+# With an address, and without a port of its own, a release is started
+# beside the one before, which answers until the new one does. Then the
+# address leads to the new one.
+inside "$BOX" m domain add st-box.localhost || die "could not give the container app an address"
+through_proxy() {
+    remote "curl -sk --max-time 10 --resolve st-box.localhost:443:127.0.0.1 https://st-box.localhost/" | tr ' ' '\n' | sed -n 's/^version=//p' || true
+}
+for _ in $(seq 1 30); do
+    [ "$(through_proxy)" != "2" ] || break
+    sleep 1
+done
+[ "$(through_proxy)" = "2" ] || die "the container app does not answer at its address: '$(through_proxy)'"
+sed -i.bak '/^port = /d; s/^memory = 64$/memory = 96/' "$BOX/merkeb.toml" && rm -f "$BOX/merkeb.toml.bak"
+sed -i.bak 's/version=2/version=3/' "$BOX/serve.py" && rm -f "$BOX/serve.py.bak"
+inside "$BOX" m deploy || die "the release beside the one before did not deploy"
+BOX_PORT="$(box_port)"
+[ -n "$BOX_PORT" ] && [ "$BOX_PORT" != "18092" ] || die "the release was not started beside the one before: port '$BOX_PORT'"
+box_is version=3 released=yes key=3 seed=from-the-image
+[ "$(status_of 18092 /)" != "200" ] || die "the release before still answers on its port"
+for _ in $(seq 1 30); do
+    [ "$(through_proxy)" != "3" ] || break
+    sleep 1
+done
+[ "$(through_proxy)" = "3" ] || die "the address of the container app leads to: '$(through_proxy)'"
+
+# Back to the release before: its image is still here.
+inside "$BOX" m rollback || die "the container app did not go back a release"
+BOX_PORT="$(box_port)"
+for _ in $(seq 1 30); do
+    [ "$(box version)" != "2" ] || break
+    sleep 1
+    BOX_PORT="$(box_port)"
+done
+box_is version=2 released=yes key=3
+
+[ -z "$box_slow" ] || die "$box_slow"
+
+# A Dockerfile that does not build changes nothing.
+cp "$BOX/Dockerfile" "$WORK/Dockerfile.good"
+echo 'RUN echo this image does not build; exit 7' >> "$BOX/Dockerfile"
+if inside "$BOX" m deploy; then die "a Dockerfile that does not build was deployed"; fi
+expect "this image does not build"
+expect "build of the image failed"
+box_is version=2 released=yes
+cp "$WORK/Dockerfile.good" "$BOX/Dockerfile"
+# One that is not there is said to be missing.
+sed -i.bak 's/^dockerfile = .*/dockerfile = "Nowhere"/' "$BOX/merkeb.toml"
+if inside "$BOX" m deploy; then die "a Dockerfile that is not there was deployed"; fi
+expect "names 'Nowhere', and there is no such file in the project"
+mv -f "$BOX/merkeb.toml.bak" "$BOX/merkeb.toml"
+refused_in_box() {
+    printf '%s\n' "$1" > "$BOX/merkeb.toml.try"
+    cat "$BOX/merkeb.toml" >> "$BOX/merkeb.toml.try"
+    cp "$BOX/merkeb.toml" "$BOX/merkeb.toml.good"
+    mv -f "$BOX/merkeb.toml.try" "$BOX/merkeb.toml"
+    if inside "$BOX" m deploy; then die "a Dockerfile with '$1' was deployed"; fi
+    mv -f "$BOX/merkeb.toml.good" "$BOX/merkeb.toml"
+}
+refused_in_box 'build = "make"'
+expect 'has both `dockerfile` and `build`'
+box_is version=2
+
+# The images of releases that are gone are gone with them.
+kept=""
+for _ in $(seq 1 30); do
+    kept="$(box_podman "images --format '{{.Repository}}'" | grep -c "^localhost/merkeb/$box_id\$" || true)"
+    here="$(remote "ls /var/lib/merkeb/agent/apps/$box_app/releases | grep -c . || true")"
+    [ "$kept" != "$here" ] || break
+    sleep 1
+done
+[ "$kept" = "$here" ] && [ "$kept" -ge 1 ] || die "the app has $here releases on the server and $kept images"
+
+# A second app of the same project, started with a command of its own in
+# place of what the image starts. Deleting it takes its image, its
+# containers and what it kept, and leaves the first app's alone.
+BOX2="$WORK/st-box2"
+mkdir -p "$BOX2"
+cp "$BOX/serve.py" "$BOX/setup.sh" "$BOX/Dockerfile" "$BOX2/"
+cat > "$BOX2/merkeb.toml" <<'EOF'
+name = "st-box2"
+dockerfile = "Dockerfile"
+command = "exec python3 serve.py two"
+port = 18093
+persist = ["/srv/kept"]
+EOF
+inside "$BOX2" m deploy || die "the second container app did not deploy"
+[ "$(box word 18093)" = "two" ] && [ "$(box starts 18093)" = "1" ] && [ "$(box db 18093)" = "-" ] \
+    || die "the second container app answers: $(answer 18093 /)"
+box2_id="$(sed -n 's/^id = "\(.*\)"$/\1/p' "$BOX2/merkeb.toml" | tr -d -)"
+of_box2() {
+    printf '%s %s %s' \
+        "$(box_podman "images --format '{{.Repository}}'" | grep -c "$box2_id" || true)" \
+        "$(box_podman "ps --all --format '{{.Labels}}'" | grep -c "$box2_id" || true)" \
+        "$(box_podman "volume ls --format '{{.Name}}'" | grep -c "$box2_id" || true)"
+}
+[ "$(of_box2)" = "1 1 1" ] || die "the second container app has (images, containers, volumes): $(of_box2)"
+inside "$BOX2" m delete --yes || die "could not delete the second container app"
+for _ in $(seq 1 30); do
+    [ "$(of_box2)" != "0 0 0" ] || break
+    sleep 1
+done
+[ "$(of_box2)" = "0 0 0" ] || die "a deleted container app left (images, containers, volumes): $(of_box2)"
+[ "$(box_podman "volume ls --format '{{.Name}}'" | grep -c "$box_id" || true)" = "1" ] \
+    || die "deleting one container app took what another kept"
+box_is version=2 released=yes seed=from-the-image
+
+# The container is killed: the app is started again, with what it kept.
+before="$(box starts)"
+remote "kill -9 $(box_pid)"
+for _ in $(seq 1 40); do
+    [ "$(box starts)" != "$((before + 1))" ] || break
+    sleep 1
+done
+[ "$(box starts)" = "$((before + 1))" ] || die "a container that was killed did not come back: $(answer 18092 /)"
+
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
 inside "$PROJECT/api" m deploy || die "the second deploy failed"
@@ -1370,7 +1679,8 @@ remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/de
 came_back=no
 for _ in $(seq 1 30); do
     if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ] \
-        && [ "$(answer 18090 /)" = "$MOVED" ] && [ "$(answer 18091 /)" = "$TWICE" ]; then
+        && [ "$(answer 18090 /)" = "$MOVED" ] && [ "$(answer 18091 /)" = "$TWICE" ] \
+        && [ "$(box version "$(box_port_now)")" = "2" ]; then
         came_back=yes
         break
     fi
@@ -1445,6 +1755,17 @@ remote '
     # MongoDB came with merkeb, and is nobody else to keep.
     [ ! -e /etc/systemd/system/merkeb-mongodb.service ] || left="$left mongodb-unit"
     ! pgrep -x mongod >/dev/null 2>&1 || left="$left mongod-running"
+    # Podman came with merkeb too, unless one was here before. Nothing of
+    # the containers is left, mounted or running.
+    if [ -z "'"$had_podman"'" ]; then
+        ! command -v podman >/dev/null 2>&1 || left="$left podman"
+        [ ! -e /var/lib/containers ] || left="$left /var/lib/containers"
+    fi
+    ! grep -Eq " (/var/lib/merkeb|/run/merkeb)" /proc/mounts || left="$left mounts"
+    [ ! -e /run/merkeb ] || left="$left /run/merkeb"
+    ! pgrep -f "[p]ython3 serve.py" >/dev/null 2>&1 || left="$left container-running"
+    ! pgrep -x conmon >/dev/null 2>&1 || [ -n "'"$had_podman"'" ] || left="$left conmon-running"
+    [ -n "'"$had_init"'" ] || [ -n "'"$had_podman"'" ] || ! command -v catatonit >/dev/null 2>&1 || left="$left catatonit"
     ! pgrep -x redis-server >/dev/null 2>&1 && ! pgrep -x valkey-server >/dev/null 2>&1 || [ -n "'"$had_redis"'" ] || left="$left redis-running"
     if command -v psql >/dev/null 2>&1; then
         stamped="$(runuser -u postgres -- sh -c "psql -X -q -tA -c \"SELECT count(*) FROM pg_shdescription WHERE description LIKE '"'"'merkeb:%'"'"'\"" 2>/dev/null || echo 0)"

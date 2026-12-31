@@ -44,7 +44,7 @@ CMD ["/usr/lib/systemd/systemd"]
 DOCKERFILE
 
 finish() {
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker rm -f -v "$name" >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap finish EXIT
@@ -53,6 +53,7 @@ docker build -q -t "$name" "$work" >/dev/null
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec \
+    -v /var/tmp \
     -p 127.0.0.1:2222:22 -p 127.0.0.1:8443:8443 "$name" >/dev/null
 
 ssh-keygen -q -t ed25519 -N '' -f "$work/key"

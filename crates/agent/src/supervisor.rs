@@ -445,6 +445,11 @@ impl Run {
                         Some(static_dir) => {
                             format!("Serving the files in {static_dir} (v{version})")
                         }
+                        None if config.contained().is_some()
+                            && config.command.trim().is_empty() =>
+                        {
+                            format!("Starting v{version}: a container of its image")
+                        }
                         None => format!("Starting v{version}: {}", config.command),
                     });
                     let started = self

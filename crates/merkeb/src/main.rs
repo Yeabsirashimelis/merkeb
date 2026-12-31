@@ -15,13 +15,13 @@ mod ssh;
 
 use crate::api::ApiFailure;
 use crate::cli::{
-    Commands, DbAction, DomainAction, EnvAction, OffsiteAction, SecretAction, ServerAction,
-    TokenAction, UserAction, parse_cli,
+    AlertAction, Commands, DbAction, DomainAction, EnvAction, OffsiteAction, SecretAction,
+    ServerAction, TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd, init,
-    install_cmd, logs, metrics_cmd, offsite_cmd, secret_cmd, server_cmd, token_cmd, upgrade_cmd,
-    user_cmd,
+    alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd,
+    init, install_cmd, logs, metrics_cmd, offsite_cmd, secret_cmd, server_cmd, token_cmd,
+    upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -57,6 +57,17 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             TokenAction::Create { name } => token_cmd::create(name).await,
             TokenAction::List => token_cmd::list().await,
             TokenAction::Remove { name } => token_cmd::remove(name).await,
+        },
+        Commands::Alerts { action } => match action {
+            None | Some(AlertAction::List) => alerts_cmd::list().await,
+            Some(AlertAction::Add {
+                url,
+                name,
+                format,
+                all,
+            }) => alerts_cmd::add(url, name, format, all).await,
+            Some(AlertAction::Test { name }) => alerts_cmd::test(name).await,
+            Some(AlertAction::Remove { name }) => alerts_cmd::remove(name).await,
         },
         Commands::Whoami => auth_cmd::whoami().await,
 

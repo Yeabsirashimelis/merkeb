@@ -65,6 +65,8 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool, c
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             proxy,
             containers,
+            // The proxy is what requests pass between servers through.
+            shares: proxy,
             apps,
             usage,
         };

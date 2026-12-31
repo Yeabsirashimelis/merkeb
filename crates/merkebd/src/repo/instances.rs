@@ -386,6 +386,27 @@ mod tests {
         runs(&w, w.second).await;
         assert_eq!(peers(&w.db, w.app).await.unwrap(), ["10.0.0.7"]);
 
+        // A server without a proxy cannot take part, and neither can one
+        // whose agent is from before apps could be on several.
+        let why = agents::cannot_share(&w.db, w.second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("The server 'second' has no proxy"), "{why}");
+        let mut report = shared::AgentReport {
+            proxy: true,
+            ..Default::default()
+        };
+        agents::update_info(&w.db, w.second, &report).await.unwrap();
+        let why = agents::cannot_share(&w.db, w.second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("runs an older merkeb"), "{why}");
+        report.shares = true;
+        agents::update_info(&w.db, w.second, &report).await.unwrap();
+        assert_eq!(agents::cannot_share(&w.db, w.second).await.unwrap(), None);
+
         // A server that went away gets no requests.
         sqlx::query("UPDATE agents SET status = 'OFFLINE' WHERE id = $1")
             .bind(w.second)

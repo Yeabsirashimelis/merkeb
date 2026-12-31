@@ -84,6 +84,9 @@ pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>, mesh: Option<&Mesh
                 spec.name.as_str(),
                 Way {
                     port: port_of(spec),
+                    // Nothing has answered here yet, or it was stopped:
+                    // the others take the requests alone meanwhile.
+                    here: routes.contains_key(&spec.app_id),
                     shared,
                 },
             )
@@ -99,7 +102,7 @@ pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>, mesh: Option<&Mesh
         // What the first server asks for, here and on the others, under
         // the app's name between servers.
         if let Some(mesh) = mesh
-            && (spec.instance || way.shared.is_some())
+            && (spec.instance || (way.shared.is_some() && way.here))
         {
             sites.push((spec.name.as_str(), inner_site(spec, way.port, mesh)));
         }
@@ -118,6 +121,8 @@ pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>, mesh: Option<&Mesh
 /// How one app is reached from this server.
 struct Way<'a> {
     port: i64,
+    /// Whether a release of the app answers on this server.
+    here: bool,
     /// Set when other servers run the app as well.
     shared: Option<(&'a AppSpec, &'a MeshFiles)>,
 }
@@ -131,15 +136,18 @@ impl Way<'_> {
         let inner = shared::inner_host(spec.app_id);
         // This server first, through its own site for the app, so that
         // every one is asked the same way.
-        let mut to = String::from("https://127.0.0.1:443");
+        let mut to: Vec<String> = Vec::new();
+        if self.here {
+            to.push("https://127.0.0.1:443".to_string());
+        }
         for peer in &spec.peers {
-            to.push_str(&match peer.contains(':') {
-                true => format!(" https://[{peer}]:443"),
-                false => format!(" https://{peer}:443"),
+            to.push(match peer.contains(':') {
+                true => format!("https://[{peer}]:443"),
+                false => format!("https://{peer}:443"),
             });
         }
         let lines = [
-            format!("reverse_proxy {to} {{"),
+            format!("reverse_proxy {} {{", to.join(" ")),
             // The others know the app by its name between servers; the
             // name it was asked for under travels beside it.
             format!("\theader_up Host {inner}"),
@@ -150,6 +158,8 @@ impl Way<'_> {
             "\tlb_try_duration 5s".to_string(),
             "\tlb_try_interval 250ms".to_string(),
             "\tfail_duration 10s".to_string(),
+            // So is one whose app does not answer its own proxy.
+            "\tunhealthy_status 502".to_string(),
             "\ttransport http {".to_string(),
             format!("\t\ttls_server_name {inner}"),
             format!(
@@ -522,7 +532,17 @@ mod tests {
         assert!(alone.contains("example.com {\n\treverse_proxy 127.0.0.1:3000\n}"));
 
         web.peers = vec!["10.0.0.7".to_string(), "2001:db8::7".to_string()];
-        let config = render(std::slice::from_ref(&web), &none(), Some(&mesh()));
+        // Before anything answers here, the others take the requests.
+        let early = render(std::slice::from_ref(&web), &none(), Some(&mesh()));
+        assert!(
+            early.contains(
+                "example.com {\n\treverse_proxy https://10.0.0.7:443 https://[2001:db8::7]:443 {\n"
+            ),
+            "{early}"
+        );
+        assert!(!early.contains(&format!("https://{inner} {{")), "{early}");
+        let live = HashMap::from([(web.app_id, 3000)]);
+        let config = render(std::slice::from_ref(&web), &live, Some(&mesh()));
         // Itself and the others, each asked the same way.
         assert!(
             config.contains(
@@ -534,6 +554,7 @@ mod tests {
             format!("\t\theader_up Host {inner}\n"),
             "\t\theader_up X-Merkeb-Host {http.request.hostport}\n".to_string(),
             "\t\tlb_policy round_robin\n".to_string(),
+            "\t\tunhealthy_status 502\n".to_string(),
             format!("\t\t\ttls_server_name {inner}\n"),
             "\t\t\ttls_client_auth /m/cert.pem /m/key.pem\n".to_string(),
             "\t\t\ttls_trusted_ca_certs /m/ca.pem\n".to_string(),
@@ -608,7 +629,8 @@ mod tests {
             strip: false,
         }];
         let inner = shared::inner_host(api.app_id);
-        let config = render(&[web, api], &none(), Some(&mesh()));
+        let live = HashMap::from([(api.app_id, 4000)]);
+        let config = render(&[web, api], &live, Some(&mesh()));
         assert!(
             config.contains(
                 "\thandle @mount0 {\n\t\treverse_proxy https://127.0.0.1:443 https://10.0.0.7:443 {\n"

@@ -259,20 +259,16 @@ pub async fn set_servers(
         }
         let agent = apps::agent_of(&state.db, app_id, user.id).await?;
         if let Some(agent) = agent
-            && !crate::repo::agents::has_proxy(&state.db, agent).await?
+            && let Some(why) = crate::repo::agents::cannot_share(&state.db, agent).await?
         {
-            return Err(ApiError::bad_request(format!(
-                "The server '{first}' has no proxy to share requests out with: it was not set up by `merkeb setup` or `merkeb server add`."
-            )));
+            return Err(ApiError::bad_request(why));
         }
     }
     let mut add = Vec::new();
     for name in added {
         let server = servers::named(&state, &user, name).await?;
-        if !crate::repo::agents::has_proxy(&state.db, server.id).await? {
-            return Err(ApiError::bad_request(format!(
-                "The server '{name}' has no proxy to take requests with: it was not set up by `merkeb server add`."
-            )));
+        if let Some(why) = crate::repo::agents::cannot_share(&state.db, server.id).await? {
+            return Err(ApiError::bad_request(why));
         }
         add.push(server.id);
     }

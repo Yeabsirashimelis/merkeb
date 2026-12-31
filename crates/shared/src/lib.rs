@@ -863,6 +863,10 @@ pub struct AgentReport {
     /// Whether this agent can build a Dockerfile and run containers.
     #[serde(default)]
     pub containers: bool,
+    /// Whether this agent can run an app that is on other servers too:
+    /// take its requests from them, or share them out to them.
+    #[serde(default)]
+    pub shares: bool,
     pub apps: Vec<AppReport>,
     /// What the apps use, of those it can be read for.
     #[serde(default)]

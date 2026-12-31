@@ -93,7 +93,7 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
         "UPDATE agents SET last_heartbeat = $2, status = 'ONLINE',
                 hostname = COALESCE($3, hostname), os = COALESCE($4, os),
                 arch = COALESCE($5, arch), version = COALESCE($6, version), proxy = $7,
-                containers = $8
+                containers = $8, shares = $9
          WHERE id = $1",
     )
     .bind(id)
@@ -104,6 +104,7 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
     .bind(&report.version)
     .bind(report.proxy)
     .bind(report.containers)
+    .bind(report.shares)
     .execute(db)
     .await?;
     Ok(())
@@ -152,6 +153,30 @@ pub async fn can_contain(db: &Db, id: Uuid) -> Result<(bool, String), Error> {
     Ok(match row {
         Some(row) => (row.try_get("containers")?, row.try_get("name")?),
         None => (false, String::new()),
+    })
+}
+
+/// Why an app that is on other servers too cannot run on this one, if
+/// it cannot: the server has no proxy, or its agent is from before apps
+/// could be on several.
+pub async fn cannot_share(db: &Db, id: Uuid) -> Result<Option<String>, Error> {
+    let row = sqlx::query("SELECT name, proxy, shares FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await?;
+    let name: String = row.try_get("name")?;
+    let proxy: bool = row.try_get("proxy")?;
+    let shares: bool = row.try_get("shares")?;
+    Ok(if !proxy {
+        Some(format!(
+            "The server '{name}' has no proxy to pass requests between servers with: it was not set up by `merkeb setup` or `merkeb server add`."
+        ))
+    } else if !shares {
+        Some(format!(
+            "The server '{name}' runs an older merkeb that cannot run an app on several servers yet. Upgrade it with `merkeb server upgrade user`."
+        ))
+    } else {
+        None
     })
 }
 

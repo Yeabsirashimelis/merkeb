@@ -30,6 +30,8 @@ CREATE INDEX app_instances_agent ON app_instances(agent_id);
 -- of address that is: on a private network it is how the other servers
 -- reach this one.
 ALTER TABLE agents ADD COLUMN seen_from TEXT;
+-- Whether the agent there can run an app that is on other servers too.
+ALTER TABLE agents ADD COLUMN shares INTEGER NOT NULL DEFAULT 0;
 -- What a server shows the others to prove it is one of them.
 ALTER TABLE agents ADD COLUMN mesh_cert TEXT;
 ALTER TABLE agents ADD COLUMN mesh_key BLOB;

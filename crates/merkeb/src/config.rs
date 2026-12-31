@@ -68,7 +68,7 @@ pub struct MerkebConfig {
     /// one: the directories below it that are apps of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
-    /// `postgres`, `mysql` or `redis` gives the app a database of that kind
+    /// `postgres`, `mysql`, `mongodb` or `redis` gives the app a database of that kind
     /// on its server, created by the first deploy, with its address in
     /// `DATABASE_URL` (`REDIS_URL` for Redis). A list gives it one of each
     /// kind named.
@@ -168,7 +168,7 @@ impl Wanted {
         };
         if words.is_empty() {
             return Err(
-                "is an empty list. Remove it, or name a kind: \"postgres\", \"mysql\" or \"redis\""
+                "is an empty list. Remove it, or name a kind: \"postgres\", \"mysql\", \"mongodb\" or \"redis\""
                     .to_string(),
             );
         }

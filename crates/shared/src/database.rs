@@ -14,14 +14,19 @@ pub const MYSQL: &str = "mysql";
 /// password and files.
 pub const REDIS: &str = "redis";
 
-/// The engines a database can be made with.
-pub const ENGINES: &[&str] = &[POSTGRES, MYSQL, REDIS];
+/// MongoDB: one server, a database and a user for each.
+pub const MONGODB: &str = "mongodb";
+
+/// The engines a database can be made with, the ones `DATABASE_URL` may
+/// speak of first.
+pub const ENGINES: &[&str] = &[POSTGRES, MYSQL, MONGODB, REDIS];
 
 /// The engine a word stands for: its name, or another name people use.
 pub fn engine_named(word: &str) -> Option<&'static str> {
     match word.trim().to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" | "pg" => Some(POSTGRES),
         "mysql" | "mariadb" => Some(MYSQL),
+        "mongodb" | "mongo" => Some(MONGODB),
         "redis" | "valkey" => Some(REDIS),
         _ => None,
     }
@@ -32,6 +37,7 @@ pub fn engine_title(engine: &str) -> &'static str {
     match engine {
         MYSQL => "MySQL (MariaDB)",
         REDIS => "Redis",
+        MONGODB => "MongoDB",
         _ => "PostgreSQL",
     }
 }
@@ -41,6 +47,7 @@ pub fn default_port(engine: &str) -> i64 {
     match engine {
         MYSQL => 3306,
         REDIS => 6379,
+        MONGODB => 27017,
         _ => 5432,
     }
 }
@@ -85,6 +92,21 @@ fn own_names(engine: &str) -> &'static [&'static str] {
             "REDISHOST",
             "REDISPORT",
             "REDISPASSWORD",
+        ],
+        MONGODB => &[
+            "MONGODB_URI",
+            "MONGODB_URL",
+            "MONGO_URI",
+            "MONGO_URL",
+            "MONGODB_HOST",
+            "MONGODB_PORT",
+            "MONGODB_USER",
+            "MONGODB_PASSWORD",
+            "MONGODB_DATABASE",
+            "MONGOHOST",
+            "MONGOPORT",
+            "MONGOUSER",
+            "MONGOPASSWORD",
         ],
         MYSQL => &[
             "MYSQL_URL",
@@ -131,6 +153,9 @@ pub fn url(engine: &str, name: &str, password: &str, host: &str, port: i64) -> S
         // `default` is the user a password alone logs in as: named, the
         // address is one every client and `redis-cli -u` take.
         REDIS => format!("redis://default:{password}@{host}:{port}"),
+        // The user is kept in the database it is for, which is where a
+        // client looks for it when the address names no other.
+        MONGODB => format!("mongodb://{name}:{password}@{host}:{port}/{name}"),
         _ => format!("postgresql://{name}:{password}@{host}:{port}/{name}"),
     }
 }
@@ -151,7 +176,7 @@ pub fn provided(
         .iter()
         .chain(own_names(engine))
         .map(|variable| {
-            let value = if variable.ends_with("_URL") {
+            let value = if variable.ends_with("_URL") || variable.ends_with("_URI") {
                 url.clone()
             } else if variable.ends_with("HOST") {
                 host.to_string()
@@ -470,6 +495,35 @@ mod tests {
                 && names.contains(&"MYSQL_URL")
                 && names.contains(&"DATABASE_URL")
         );
+    }
+
+    #[test]
+    fn mongodb_is_found_under_the_names_its_apps_read() {
+        let given: std::collections::BTreeMap<_, _> =
+            provided(MONGODB, "shop_mongodb", "pw", "127.0.0.1", 27017)
+                .into_iter()
+                .collect();
+        let address = "mongodb://shop_mongodb:pw@127.0.0.1:27017/shop_mongodb";
+        for name in [
+            "MONGODB_URI",
+            "MONGO_URL",
+            "MONGO_URI",
+            "MONGODB_URL",
+            URL_ENV,
+        ] {
+            assert_eq!(given[name], address, "{name}");
+        }
+        assert_eq!(given["MONGODB_HOST"], "127.0.0.1");
+        assert_eq!(given["MONGOPORT"], "27017");
+        assert_eq!(given["MONGODB_USER"], "shop_mongodb");
+        assert_eq!(given["MONGODB_DATABASE"], "shop_mongodb");
+        assert_eq!(given["MONGOPASSWORD"], "pw");
+        assert_eq!(engine_named("Mongo"), Some(MONGODB));
+        assert_eq!(name_for("shop", MONGODB), "shop_mongodb");
+        // Beside a PostgreSQL or MySQL database it comes second, and
+        // before Redis, which DATABASE_URL never speaks of.
+        assert!(rank(POSTGRES) < rank(MONGODB) && rank(MYSQL) < rank(MONGODB));
+        assert!(rank(MONGODB) < rank(REDIS) && general(MONGODB));
     }
 
     #[test]

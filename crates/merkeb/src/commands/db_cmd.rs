@@ -98,6 +98,7 @@ async fn wait_until_ready(client: &ApiClient, name: &str, engine: &str) -> Resul
             let server = match engine {
                 database::MYSQL => "MariaDB, which serves MySQL databases,",
                 database::REDIS => "Redis",
+                database::MONGODB => "MongoDB",
                 _ => "PostgreSQL",
             };
             output::hint(&format!(
@@ -119,6 +120,7 @@ fn found_under(engine: &str) -> &'static str {
     match engine {
         database::MYSQL => "MYSQL_URL (and as MYSQL_HOST, DB_HOST and the like)",
         database::REDIS => "REDIS_URL (and as REDIS_HOST, REDIS_PORT and REDIS_PASSWORD)",
+        database::MONGODB => "MONGODB_URI (and as MONGO_URL, MONGODB_HOST and the like)",
         _ => "POSTGRES_URL (and as PGHOST, DB_HOST and the like)",
     }
 }
@@ -130,6 +132,9 @@ fn address_names(engine: &str) -> &'static str {
             "MYSQL_URL, and in DATABASE_URL unless it has a PostgreSQL database as well"
         }
         database::REDIS => "REDIS_URL",
+        database::MONGODB => {
+            "MONGODB_URI, and in DATABASE_URL unless it has a PostgreSQL or MySQL database as well"
+        }
         _ => database::URL_ENV,
     }
 }
@@ -428,12 +433,13 @@ fn short(id: Uuid) -> String {
     id.simple().to_string()[..8].to_string()
 }
 
-/// A MySQL backup is gzipped SQL, a Redis one a snapshot, a PostgreSQL one
-/// an archive of its own.
+/// A MySQL backup is gzipped SQL, a Redis one a snapshot, a MongoDB one a
+/// gzipped archive of `mongodump`, a PostgreSQL one an archive of its own.
 fn backup_file_name(db: &DatabaseInfo, backup: &BackupInfo) -> String {
     let ending = match db.engine.as_str() {
         database::MYSQL => "sql.gz",
         database::REDIS => "rdb",
+        database::MONGODB => "archive.gz",
         _ => "dump",
     };
     format!(
@@ -470,6 +476,9 @@ async fn download_to(
         }
         database::REDIS => {
             "It is a Redis snapshot: any Redis starts from it when it is its `dump.rdb`. Restore it here with `merkeb db restore --file`."
+        }
+        database::MONGODB => {
+            "Restore it anywhere with `mongorestore --gzip --archive=<file>`, or here with `merkeb db restore --file`."
         }
         _ => "Restore it anywhere with `pg_restore`, or here with `merkeb db restore --file`.",
     });

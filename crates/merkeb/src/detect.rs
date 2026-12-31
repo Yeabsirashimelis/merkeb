@@ -1441,10 +1441,65 @@ fn is_local_database(url: &str) -> bool {
 pub fn databases(dir: &Path) -> Vec<&'static str> {
     let variables = development_variables(dir);
     let mut found = table_databases(dir, &variables);
+    if uses_mongodb(dir, &variables) {
+        found.push(shared::database::MONGODB);
+    }
     if uses_redis(dir, &variables) {
         found.push(shared::database::REDIS);
     }
+    found.sort_by_key(|engine| shared::database::rank(engine));
     found
+}
+
+/// Whether the project keeps its data in a MongoDB that merkeb should
+/// make: one on the developer's machine, or none named at all.
+fn uses_mongodb(dir: &Path, variables: &BTreeMap<String, String>) -> bool {
+    // Where it is in development says more than the packages do. One at
+    // MongoDB's own hosting (`mongodb+srv://…`) is used as it is.
+    for name in [
+        "MONGODB_URI",
+        "MONGO_URI",
+        "MONGO_URL",
+        "MONGODB_URL",
+        shared::database::URL_ENV,
+    ] {
+        if let Some(address) = variables.get(name).filter(|a| a.starts_with("mongodb")) {
+            return is_local_database(address);
+        }
+    }
+    // Another kind of database is what DATABASE_URL names: the packages
+    // still say whether there is a MongoDB beside it.
+    let prisma = ["prisma/schema.prisma", "schema.prisma"]
+        .iter()
+        .filter_map(|file| read(dir, file))
+        .any(|schema| {
+            schema.lines().any(|line| {
+                line.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    == "provider=\"mongodb\""
+            })
+        });
+    let packages = python_packages(dir);
+    let go_mod = read(dir, "go.mod").unwrap_or_default();
+    let cargo = read(dir, "Cargo.toml").unwrap_or_default();
+    let composer = read(dir, "composer.json").unwrap_or_default();
+    let gemfile = read(dir, "Gemfile").unwrap_or_default();
+    prisma
+        || Package::read(dir).has_any(&["mongoose", "mongodb", "@typegoose/typegoose", "mongoist"])
+        || ["pymongo", "motor", "mongoengine", "beanie", "flask-pymongo"]
+            .iter()
+            .any(|name| packages.contains(*name))
+        || go_mod.contains("go.mongodb.org/mongo-driver")
+        || cargo.lines().any(|line| {
+            line.contains('=') && line.split('=').next().unwrap_or_default().trim() == "mongodb"
+        })
+        || composer.contains("\"mongodb/mongodb\"")
+        || composer.contains("\"ext-mongodb\"")
+        || gemfile.lines().any(|line| {
+            let line = line.trim().replace('\'', "\"");
+            line.starts_with("gem \"mongoid\"") || line.starts_with("gem \"mongo\"")
+        })
 }
 
 /// What the project's example and development settings set.
@@ -2518,9 +2573,79 @@ mod tests {
             found(&[(".env", hosted), ("prisma/schema.prisma", prisma)]),
             None
         );
+        // An address of another kind of database is that kind's.
         assert_eq!(
             found(&[(".env", "DATABASE_URL=mongodb://localhost/shop\n")]),
+            Some("mongodb")
+        );
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=sqlserver://localhost/shop\n")]),
             None
+        );
+    }
+
+    #[test]
+    fn projects_that_use_mongodb_get_a_mongodb() {
+        let found = |files: &[(&str, &str)]| {
+            let dir = project(files);
+            let found = databases(&dir);
+            fs::remove_dir_all(dir).ok();
+            found
+        };
+        assert_eq!(
+            found(&[("package.json", r#"{"dependencies":{"mongoose":"8"}}"#)]),
+            ["mongodb"]
+        );
+        assert_eq!(
+            found(&[("requirements.txt", "fastapi\nmotor==3.4\n")]),
+            ["mongodb"]
+        );
+        assert_eq!(
+            found(&[(
+                "go.mod",
+                "module shop\nrequire go.mongodb.org/mongo-driver v1.15.0\n"
+            )]),
+            ["mongodb"]
+        );
+        assert_eq!(
+            found(&[(
+                "prisma/schema.prisma",
+                "datasource db {\n  provider = \"mongodb\"\n}\n"
+            )]),
+            ["mongodb"]
+        );
+        assert_eq!(
+            found(&[(".env", "MONGODB_URI=mongodb://localhost:27017/shop\n")]),
+            ["mongodb"]
+        );
+        assert_eq!(
+            found(&[(".env", "DATABASE_URL=mongodb://127.0.0.1/shop\n")]),
+            ["mongodb"]
+        );
+        // Beside a PostgreSQL database and a Redis, in the order
+        // DATABASE_URL goes by.
+        assert_eq!(
+            found(&[(
+                "package.json",
+                r#"{"dependencies":{"ioredis":"5","mongoose":"8","pg":"8"}}"#
+            )]),
+            ["postgres", "mongodb", "redis"]
+        );
+        // One hosted elsewhere is used as it is.
+        let hosted = "MONGODB_URI=mongodb+srv://u:p@cluster0.abcde.mongodb.net/shop\n";
+        assert!(
+            found(&[
+                (".env", hosted),
+                ("package.json", r#"{"dependencies":{"mongoose":"8"}}"#)
+            ])
+            .is_empty()
+        );
+        assert!(
+            found(&[(
+                ".env",
+                "DATABASE_URL=mongodb+srv://u:p@cluster0.abcde.mongodb.net/shop\n"
+            )])
+            .is_empty()
         );
     }
 

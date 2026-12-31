@@ -1,6 +1,6 @@
 //! Databases on this server: creating and dropping them, backing them up
 //! and restoring them. What follows is PostgreSQL; MySQL is in `mysql`,
-//! Redis in `redis`.
+//! Redis in `redis`, MongoDB in `mongodb`.
 //!
 //! The agent talks to PostgreSQL over the local socket as the role `merkeb`,
 //! which may create roles and databases and nothing more. On a server, where
@@ -30,6 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 
+mod mongodb;
 mod mysql;
 mod redis;
 
@@ -1213,10 +1214,11 @@ impl Databases {
                     }
                 }
                 database::READY => {
-                    // A Redis is a service of its own: one whose service
-                    // is gone is given it back.
-                    if spec.engine == database::REDIS
-                        && redis::needs_reviving(&self.redis_dir, &spec)
+                    // A Redis is a service of its own, and so is merkeb's
+                    // MongoDB: one whose service is gone is given it back.
+                    if (spec.engine == database::REDIS
+                        && redis::needs_reviving(&self.redis_dir, &spec))
+                        || (spec.engine == database::MONGODB && mongodb::needs_reviving())
                     {
                         if self.busy.lock().unwrap().insert(spec.id) {
                             let this = self.clone();
@@ -1252,6 +1254,8 @@ impl Databases {
             let _turn = self.turn.lock().await;
             match (deleting, spec.engine.as_str()) {
                 (true, database::MYSQL) => mysql::drop_database(spec).await.map(|()| None),
+                (true, database::MONGODB) => mongodb::drop_database(spec).await.map(|()| None),
+                (false, database::MONGODB) => mongodb::create(spec).await.map(Some),
                 (true, database::REDIS) => redis::drop_database(&self.redis_dir, spec)
                     .await
                     .map(|()| None),
@@ -1292,6 +1296,7 @@ impl Databases {
         match engine {
             database::MYSQL => mysql::claim(spec, false).await?,
             database::REDIS => redis::claim(&self.loader, &self.redis_dir, spec).await?,
+            database::MONGODB => mongodb::claim(spec).await?,
             _ => claim(spec).await?,
         }
         let file = self.scratch(id)?;
@@ -1300,6 +1305,7 @@ impl Databases {
         let size: u64 = match engine {
             database::MYSQL => mysql::size(spec).await?,
             database::REDIS => redis::size(&self.redis_dir, spec),
+            database::MONGODB => mongodb::size(spec).await?,
             _ => sql(&format!("SELECT pg_database_size('{}')", spec.name))
                 .await?
                 .parse()
@@ -1399,7 +1405,10 @@ impl Databases {
         let unchanged = |e: anyhow::Error| anyhow!("{e:#}. Nothing was changed.");
         let mysql = spec.engine == database::MYSQL;
         let redis = spec.engine == database::REDIS;
-        if mysql {
+        let mongo = spec.engine == database::MONGODB;
+        if mongo {
+            mongodb::claim(spec).await.map_err(unchanged)?;
+        } else if mysql {
             mysql::claim(spec, journal.switching)
                 .await
                 .map_err(unchanged)?;
@@ -1425,6 +1434,8 @@ impl Databases {
                 redis::inspect(&self.loader, spec, &file)
                     .await
                     .map(|()| None)
+            } else if mongo {
+                mongodb::inspect(&file).await.map(|_| None)
             } else {
                 inspect(&file).await
             }
@@ -1454,10 +1465,10 @@ impl Databases {
                 self.client.upload_backup(job.safety_backup, &before).await
             }
             .await;
-            // MySQL's and Redis's is kept at hand until the restore is
-            // over: it is what goes back in when the database cannot be
-            // filled.
-            if !(mysql || redis) || saved.is_err() {
+            // Kept at hand until the restore is over, where the database
+            // itself is emptied and filled: it is what goes back in when
+            // that cannot be done.
+            if !(mysql || redis || mongo) || saved.is_err() {
                 let _ = tokio::fs::remove_file(&before).await;
             }
             if let Err(e) = saved {
@@ -1482,6 +1493,14 @@ impl Databases {
             cleanup().await;
             let _ = tokio::fs::remove_file(&before).await;
             let _ = tokio::fs::remove_file(before.with_extension("sql")).await;
+            return result;
+        }
+        if mongo {
+            let result = self
+                .replace_mongodb(spec, job, journal, &file, &before)
+                .await;
+            cleanup().await;
+            let _ = tokio::fs::remove_file(&before).await;
             return result;
         }
         if redis {
@@ -1538,7 +1557,48 @@ impl Databases {
         match spec.engine.as_str() {
             database::MYSQL => mysql::dump(spec, file).await,
             database::REDIS => redis::dump(&self.loader, &self.redis_dir, spec, file).await,
+            database::MONGODB => mongodb::dump(spec, file).await,
             _ => dump(spec, file).await,
+        }
+    }
+
+    /// Put an archive in the place of what a MongoDB database holds. As
+    /// for MySQL: tried out beside the database first, and from the moment
+    /// the database itself is emptied the restore is carried through, or
+    /// what the database held is loaded back.
+    async fn replace_mongodb(
+        &self,
+        spec: &DatabaseSpec,
+        job: &RestoreJob,
+        journal: &mut Journal,
+        file: &Path,
+        before: &Path,
+    ) -> Result<Option<String>> {
+        let unchanged = |e: anyhow::Error| anyhow!("{e:#}. Nothing was changed.");
+        let gzipped = mongodb::inspect(file).await.map_err(unchanged)?;
+        if !journal.switching {
+            mongodb::try_out(&self.loader, spec, file, gzipped)
+                .await
+                .map_err(unchanged)?;
+            self.may_switch(job.id).await.map_err(unchanged)?;
+            journal.switching = true;
+            self.write_journal(job.id, journal).map_err(unchanged)?;
+        }
+        match mongodb::fill(&self.loader, spec, file, gzipped).await {
+            Ok(()) => Ok(None),
+            Err(failure) => {
+                let put_back = async {
+                    if !before.exists() {
+                        self.client
+                            .download_backup(job.safety_backup, before)
+                            .await?;
+                    }
+                    let gzipped = mongodb::inspect(before).await?;
+                    mongodb::fill(&self.loader, spec, before, gzipped).await
+                }
+                .await;
+                Err(not_filled(failure, put_back, job.safety_backup))
+            }
         }
     }
 

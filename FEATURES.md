@@ -23,6 +23,9 @@ to use the features listed as done.
       and personal keys kept back, and the deploy says what it kept back
 - [x] Releases kept on the server; `merkeb releases`, `merkeb rollback [version]`
 - [x] Ports chosen by the server, so apps on one server never collide
+- [x] One app on several servers (`also_on`): the first shares the
+      requests out, over port 443 with certificates of merkeb's own;
+      a release reaches the others once it runs on the first
 - [x] The running release serves until the new one answers; a failed build
       or start changes nothing
 - [x] No new release when nothing changed (`--force` makes one)
@@ -155,5 +158,4 @@ to use the features listed as done.
       when started by hand)
 - [ ] A domain of merkeb's own for automatic addresses, with its own
       certificate allowance
-- [ ] Several instances of one app, across servers
 - [ ] Log retention settings and log search

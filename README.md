@@ -250,6 +250,7 @@ stop_timeout = 10              # optional: seconds between SIGTERM and SIGKILL
 memory = 512                   # optional: most memory the app may use, in megabytes
 persist = ["uploads", "data.db"]   # optional: files kept from one release to the next
 worker = true                  # optional: a background worker with no port and no address
+also_on = ["second"]           # optional: other servers the app runs on as well
 
 [env]
 NODE_ENV = "production"
@@ -667,6 +668,47 @@ merkeb team share core                # in a project's directory: its apps go in
   members, apps and databases. A team is unknown to anyone who is not in
   it, the administrator included, and being in a team gives no access to
   a server: making a new app still takes `merkeb server grant`.
+
+### One app on several servers
+
+An app runs on one server unless `merkeb.toml` names more:
+
+```toml
+also_on = ["second", "third"]   # servers added with `merkeb server add`
+```
+
+The next `merkeb deploy` starts the app on them too, and taking a name
+out stops it there.
+
+- The server the app was first deployed to stays its **first**: the
+  app's addresses point at it and its certificate is there. It shares
+  the requests out in turn between itself and the others. A server that
+  does not answer is passed over at once and tried again a little later,
+  so a server that goes away costs no requests as long as the first one
+  is up. When the first one is down, the app cannot be reached.
+- The servers ask each other on port 443, which they have open anyway:
+  nothing else is opened. Each proves itself to the other with a
+  certificate signed by your control server, so an instance answers the
+  app's first server and nobody else. The app is asked under its own
+  address, and `X-Forwarded-For` begins with whoever asked first.
+- A release goes to the first server alone. Once it runs there, the
+  others fetch it, build it and start it, each beside the one that
+  answers until the new one does. One that fails on the first server
+  never reaches the others. `merkeb deploy` waits for every server and
+  says how each did; `merkeb rollback`, `restart`, `stop` and `start`
+  reach them all.
+- `merkeb status` shows the app on each server, `merkeb logs` says which
+  server a line is from, and `merkeb metrics` counts what they use
+  together. An [alert](#alerts) names the server the app went down on.
+- The release command and the [scheduled jobs](#scheduled-jobs) run on
+  the first server only, so a migration runs once.
+- What an app keeps in `persist` is kept on each server by itself, and
+  not copied between them: keep what must be shared in a database or in
+  object storage.
+- A database made by merkeb answers on its own server only, so an app
+  that uses one runs on one server, and merkeb says so. An app whose
+  database is elsewhere, with its address in a secret, can run on
+  several. Previews run on the first server.
 
 ### Projects with several services
 
@@ -1234,9 +1276,11 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   the agent run by hand. Its container shares the server's network, so
   it listens on `$PORT` or on the `port` in `merkeb.toml`; images from a
   registry that asks for a login cannot be fetched yet.
-- One process per app, on one server: there is no scaling across servers.
+- One process of an app on each server it runs on. An app on
+  [several servers](#one-app-on-several-servers) is reached through its
+  first one, and cannot use a database made by merkeb.
 - An app with a fixed `port` is stopped before its new release starts.
-- Job schedules are in UTC, and a job runs on the app's one server.
+- Job schedules are in UTC, and a job runs on the app's first server.
 - App logs are kept for 7 days, and the newest 5000 lines per app.
 - The automatic addresses depend on sslip.io and share its certificate
   allowance; use your own domain for anything that matters.

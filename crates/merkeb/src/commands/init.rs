@@ -53,6 +53,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         runtime: detected.runtime,
         command: detected.command.unwrap_or_default(),
         r#static: detected.static_dir,
+        dockerfile: detected.dockerfile,
         install: detected.install,
         build: detected.build,
         release: detected.release,
@@ -78,10 +79,10 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
 pub fn unrecognised(dir: &Path) -> String {
     match detect::unsupported(dir) {
         Some(language) => format!(
-            "This is a {language} project. merkeb installs Node.js, Bun, Deno, Python, Go and Rust on the server by itself, and {language} is not one of them.\n  It can still run the app if {language} is installed on the server: create {CONFIG_FILE} by hand with at least\n    name = \"my-app\"\n    command = \"<command that starts it, listening on $PORT>\""
+            "This is a {language} project. merkeb installs Node.js, Bun, Deno, Python, Go and Rust on the server by itself, and {language} is not one of them.\n  Add a Dockerfile to the project and merkeb builds and runs that. Or, if {language} is installed on the server, create {CONFIG_FILE} by hand with at least\n    name = \"my-app\"\n    command = \"<command that starts it, listening on $PORT>\""
         ),
         None => format!(
-            "Could not tell what kind of project this is (no package.json, requirements.txt, pyproject.toml, go.mod, Cargo.toml, deno.json or index.html).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
+            "Could not tell what kind of project this is (no package.json, requirements.txt, pyproject.toml, go.mod, Cargo.toml, deno.json, index.html or Dockerfile).\n  Create {CONFIG_FILE} by hand with at least:\n    name = \"my-app\"\n    command = \"<command that starts it>\""
         ),
     }
 }
@@ -139,9 +140,15 @@ pub fn describe(config: &MerkebConfig) {
     if let Some(release) = &config.release {
         output::hint(&format!("release  {release} (runs before each start)"));
     }
+    if let Some(dockerfile) = &config.dockerfile {
+        output::hint(&format!(
+            "builds   {dockerfile} on the server, and runs the app as a container"
+        ));
+    }
     match &config.r#static {
         Some(dir) if dir == "." => output::hint("serves   the files in this directory"),
         Some(dir) => output::hint(&format!("serves   the files in {dir}/ after the build")),
+        None if config.dockerfile.is_some() && config.command.trim().is_empty() => {}
         None => output::hint(&format!("command  {}", config.command)),
     }
     if let Some(port) = config.port {

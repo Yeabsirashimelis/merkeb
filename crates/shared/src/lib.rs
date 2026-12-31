@@ -282,6 +282,9 @@ pub struct ServerInfo {
     /// Whether the agent manages a reverse proxy, which domains need.
     #[serde(default)]
     pub proxy: bool,
+    /// Whether the agent can build a Dockerfile and run containers.
+    #[serde(default)]
+    pub containers: bool,
     /// Public IPv4 address of the server, when merkebd could work it out.
     #[serde(default)]
     pub address: Option<String>,
@@ -349,6 +352,8 @@ pub struct ReleaseSettings {
     pub source: Option<String>,
     #[serde(default)]
     pub jobs: Vec<JobSpec>,
+    #[serde(default)]
+    pub dockerfile: Option<String>,
 }
 
 impl ReleaseConfig {
@@ -362,6 +367,7 @@ impl ReleaseConfig {
             flexible_port: self.flexible_port,
             source: self.source.clone(),
             jobs: self.jobs.clone(),
+            dockerfile: self.dockerfile.clone(),
         }
     }
 
@@ -374,7 +380,40 @@ impl ReleaseConfig {
         self.flexible_port = settings.flexible_port;
         self.source = settings.source;
         self.jobs = settings.jobs;
+        self.dockerfile = settings.dockerfile;
     }
+
+    /// The Dockerfile the release is built from and run as a container
+    /// of, when it is one.
+    pub fn contained(&self) -> Option<&str> {
+        self.dockerfile
+            .as_deref()
+            .map(str::trim)
+            .filter(|file| !file.is_empty())
+    }
+}
+
+/// Whether `path` names a file inside a project: nothing absolute, nothing
+/// that climbs out, nothing a shell or a configuration would read as more
+/// than a name.
+pub fn inside_project(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with(['/', '\\', '-'])
+        && !path.contains(':')
+        && !path.split(['/', '\\']).any(|part| part == "..")
+        && !path.contains(['"', '\'', '\n', '{', '}', '$', '`'])
+}
+
+/// Whether `path` can be kept for a container: a directory inside it,
+/// written in full, such as `/app/uploads`.
+pub fn container_path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.len() <= 200
+        && !path.split('/').any(|part| part == ".." || part == ".")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
 }
 
 /// Everything needed to build and run one release of an app.
@@ -433,6 +472,11 @@ pub struct ReleaseConfig {
     /// Commands that are run on a schedule, beside the app.
     #[serde(default)]
     pub jobs: Vec<JobSpec>,
+    /// A Dockerfile inside the project. When set, the server builds an
+    /// image from it and runs the app as a container of that image;
+    /// `command`, when given, is run in place of what the image starts.
+    #[serde(default)]
+    pub dockerfile: Option<String>,
 }
 
 // ── Scheduled jobs ──────────────────────────────────────────────────────────
@@ -716,6 +760,9 @@ pub struct AgentReport {
     /// Whether this agent manages a reverse proxy for app domains.
     #[serde(default)]
     pub proxy: bool,
+    /// Whether this agent can build a Dockerfile and run containers.
+    #[serde(default)]
+    pub containers: bool,
     pub apps: Vec<AppReport>,
     /// What the apps use, of those it can be read for.
     #[serde(default)]

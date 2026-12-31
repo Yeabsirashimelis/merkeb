@@ -35,6 +35,11 @@ pub struct MerkebConfig {
     /// that are only files once built: `dist`, or `.` for the project itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#static: Option<String>,
+    /// A Dockerfile in the project. The server builds it and runs the app
+    /// as a container, in place of `runtime`, `install`, `build` and
+    /// `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
     /// Port the app listens on. Leave it out and the server picks a free
     /// one and passes it to the app as `$PORT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +230,7 @@ impl MerkebConfig {
             // Worked out when the files are packed.
             source: None,
             jobs: self.job_specs(),
+            dockerfile: self.dockerfile.clone().filter(|d| !d.trim().is_empty()),
         }
     }
 
@@ -285,6 +291,7 @@ const SETTINGS: &[&str] = &[
     "release",
     "command",
     "static",
+    "dockerfile",
     "port",
     "server",
     "health_path",
@@ -378,9 +385,43 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
         .r#static
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    if config.command.trim().is_empty() && !serves_files {
+    let contained = config
+        .dockerfile
+        .as_deref()
+        .map(str::trim)
+        .filter(|file| !file.is_empty());
+    if let Some(dockerfile) = contained {
+        if !shared::inside_project(dockerfile) {
+            bail!(
+                "`dockerfile` in {CONFIG_FILE} must be a file inside the project, such as \"Dockerfile\""
+            );
+        }
+        let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        for (name, value) in [
+            ("static", &config.r#static),
+            ("runtime", &config.runtime),
+            ("install", &config.install),
+            ("build", &config.build),
+        ] {
+            if given(value) {
+                bail!(
+                    "{CONFIG_FILE} has both `dockerfile` and `{name}`. Keep one of them: the Dockerfile says how the app is built."
+                );
+            }
+        }
+        if let Some(path) = config
+            .persist
+            .iter()
+            .find(|path| !shared::container_path_ok(path))
+        {
+            bail!(
+                "`persist` in {CONFIG_FILE} has '{path}'. With a Dockerfile it lists directories inside the container, written in full, such as \"/app/uploads\"."
+            );
+        }
+    }
+    if config.command.trim().is_empty() && !serves_files && contained.is_none() {
         bail!(
-            "{CONFIG_FILE} needs `command` (how to start the app) or `static` (a directory of files to serve)"
+            "{CONFIG_FILE} needs `command` (how to start the app), `static` (a directory of files to serve) or `dockerfile` (a Dockerfile to build and run)"
         );
     }
     if !config.command.trim().is_empty() && serves_files {
@@ -611,6 +652,45 @@ A_KEY = "one"
     }
 
     #[test]
+    fn a_dockerfile_stands_in_for_the_command_and_the_build() {
+        let config = parse_config(
+            "name = \"box\"\ndockerfile = \"docker/Dockerfile\"\npersist = [\"/data\"]\n",
+        )
+        .unwrap();
+        let release = config.release_config();
+        assert_eq!(release.dockerfile.as_deref(), Some("docker/Dockerfile"));
+        assert_eq!(release.contained(), Some("docker/Dockerfile"));
+        assert!(release.command.is_empty());
+        // A command of one's own is run in place of what the image starts.
+        assert!(
+            parse_config("name = \"box\"\ndockerfile = \"Dockerfile\"\ncommand = \"run\"\n")
+                .is_ok()
+        );
+
+        let refused = |text: &str| parse_config(text).unwrap_err().to_string();
+        for setting in [
+            "build = \"make\"",
+            "runtime = \"node\"",
+            "install = \"npm ci\"",
+            "static = \"dist\"",
+        ] {
+            let said = refused(&format!(
+                "name = \"box\"\ndockerfile = \"Dockerfile\"\n{setting}\n"
+            ));
+            assert!(said.contains("has both `dockerfile` and"), "{said}");
+        }
+        for file in ["/etc/passwd", "../Dockerfile", "a b$c", "-f"] {
+            let said = refused(&format!("name = \"box\"\ndockerfile = \"{file}\"\n"));
+            assert!(said.contains("must be a file inside the project"), "{said}");
+        }
+        let said =
+            refused("name = \"box\"\ndockerfile = \"Dockerfile\"\npersist = [\"uploads\"]\n");
+        assert!(said.contains("directories inside the container"), "{said}");
+        // Without one, nothing says how to start the app.
+        assert!(refused("name = \"box\"\n").contains("`dockerfile`"));
+    }
+
+    #[test]
     fn every_setting_the_file_can_hold_is_known() {
         let full = MerkebConfig {
             name: "web".to_string(),
@@ -620,6 +700,7 @@ A_KEY = "one"
             release: Some("npm run migrate".to_string()),
             command: "npm start".to_string(),
             r#static: Some("dist".to_string()),
+            dockerfile: Some("Dockerfile".to_string()),
             port: Some(3000),
             server: Some("main".to_string()),
             health_path: Some("/".to_string()),

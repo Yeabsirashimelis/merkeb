@@ -37,6 +37,9 @@ pub struct Detected {
     /// Why this is not something that can be run as it is. Such a project
     /// is not deployed on a guess.
     pub problem: Option<String>,
+    /// The Dockerfile to build and run, for a project that is run as a
+    /// container.
+    pub dockerfile: Option<String>,
 }
 
 /// Languages merkeb installs nothing for, by the file that gives them away.
@@ -82,7 +85,30 @@ const PYTHON_FILES: &[&str] = &[
 ];
 
 /// Guess how to build and run the project in `dir`.
+///
+/// A project merkeb can build itself is built that way, without Docker.
+/// One it cannot, in a language it installs nothing for or with nothing
+/// it could start, is run from its Dockerfile when it has one.
 pub fn detect(dir: &Path) -> Option<Detected> {
+    let dockerfile = dockerfile_in(dir);
+    match (detect_without_docker(dir), dockerfile) {
+        (Some(detected), Some(name)) if detected.problem.is_some() => {
+            let _ = detected;
+            Some(detect_dockerfile(dir, name))
+        }
+        (Some(mut detected), Some(name)) => {
+            detected.notes.push(format!(
+                "This project has a {name}, which is not used: merkeb builds the project itself. To build and run the {name} instead, replace runtime, install, build and command in merkeb.toml with `dockerfile = \"{name}\"`."
+            ));
+            Some(detected)
+        }
+        (Some(detected), None) => Some(detected),
+        (None, Some(name)) => Some(detect_dockerfile(dir, name)),
+        (None, None) => None,
+    }
+}
+
+fn detect_without_docker(dir: &Path) -> Option<Detected> {
     if unsupported(dir).is_some() {
         return None;
     }
@@ -699,6 +725,7 @@ fn detect_node(dir: &Path) -> Detected {
         env,
         notes,
         problem,
+        dockerfile: None,
     }
 }
 
@@ -1293,6 +1320,108 @@ fn detect_rust(dir: &Path) -> Detected {
 }
 
 // ── The port written into the code ─────────────────────────────────────────
+
+/// The names a project's Dockerfile goes by.
+const DOCKERFILES: &[&str] = &["Dockerfile", "dockerfile", "Containerfile"];
+
+/// The Dockerfile in `dir`, by the name it has there.
+pub fn dockerfile_in(dir: &Path) -> Option<&'static str> {
+    // Looked up among the names that are there: on a disk that does not
+    // tell capitals apart, `Dockerfile` would be found under any spelling.
+    let names: Vec<String> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    DOCKERFILES
+        .iter()
+        .find(|name| names.iter().any(|found| found == *name))
+        .copied()
+}
+
+/// The instructions of a Dockerfile, each on one line: the word, and
+/// what follows it. Lines that go on after a `\` are joined.
+fn instructions(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut whole = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(more) = line.strip_suffix('\\') {
+            whole.push_str(more);
+            whole.push(' ');
+            continue;
+        }
+        whole.push_str(line);
+        let instruction = std::mem::take(&mut whole);
+        let instruction = instruction.trim();
+        if instruction.is_empty() {
+            continue;
+        }
+        let (word, rest) = instruction
+            .split_once(char::is_whitespace)
+            .unwrap_or((instruction, ""));
+        found.push((word.to_ascii_uppercase(), rest.trim().to_string()));
+    }
+    found
+}
+
+/// How to run a project from its Dockerfile: the port it says it listens
+/// on, and the directories it says hold what must be kept.
+fn detect_dockerfile(dir: &Path, name: &str) -> Detected {
+    let text = read(dir, name).unwrap_or_default();
+    let all = instructions(&text);
+    // What is run is the last stage; the ones before it only build.
+    let last = all
+        .iter()
+        .rposition(|(word, _)| word == "FROM")
+        .unwrap_or(0);
+    let stage = &all[last..];
+    let port = stage
+        .iter()
+        .filter(|(word, _)| word == "EXPOSE")
+        .flat_map(|(_, rest)| rest.split_whitespace())
+        .filter(|port| !port.ends_with("/udp"))
+        .find_map(|port| {
+            port.trim_end_matches("/tcp")
+                .parse::<i64>()
+                .ok()
+                .filter(|port| (1..=65535).contains(port))
+        });
+    let mut persist: Vec<String> = Vec::new();
+    for (_, rest) in stage.iter().filter(|(word, _)| word == "VOLUME") {
+        let paths: Vec<String> = match serde_json::from_str::<Vec<String>>(rest) {
+            Ok(paths) => paths,
+            Err(_) => rest.split_whitespace().map(str::to_string).collect(),
+        };
+        for path in paths {
+            let path = path.trim_end_matches('/').to_string();
+            if shared::container_path_ok(&path) && !persist.contains(&path) {
+                persist.push(path);
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    match port {
+        Some(port) => notes.push(format!(
+            "The Dockerfile says the app listens on port {port} (EXPOSE), so that is its port. If it listens on $PORT instead, take `port` out of merkeb.toml: the server then picks one, and a deploy switches over without a gap."
+        )),
+        None => notes.push(
+            "The Dockerfile names no port (EXPOSE). The app must listen on $PORT, which the server picks. If it listens on a port of its own, add `port = <that port>` to merkeb.toml, or `worker = true` if it listens on none.".to_string(),
+        ),
+    }
+    Detected {
+        kind: "Dockerfile".to_string(),
+        dockerfile: Some(name.to_string()),
+        port,
+        persist,
+        notes,
+        ..Detected::default()
+    }
+}
 
 const CODE: &[&str] = &["js", "mjs", "cjs", "ts", "py", "go", "rs"];
 
@@ -2647,6 +2776,64 @@ mod tests {
             )])
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_project_merkeb_cannot_build_is_run_from_its_dockerfile() {
+        let dockerfile = "FROM maven AS build\nEXPOSE 9999\nVOLUME /cache\n\
+            # the stage that runs\nfrom eclipse-temurin:21\n\
+            RUN mkdir /data \\\n    && echo expose 1 > /dev/null\n\
+            VOLUME [\"/data/files\", \"/var/log/app/\"]\nVOLUME /tmp/x ../up\n\
+            EXPOSE 53/udp $PORT 8080/tcp 9090\nCMD [\"java\", \"-jar\", \"app.jar\"]\n";
+        let dir = project(&[("pom.xml", "<project/>"), ("Dockerfile", dockerfile)]);
+        let detected = detect(&dir).unwrap();
+        assert_eq!(detected.kind, "Dockerfile");
+        assert_eq!(detected.dockerfile.as_deref(), Some("Dockerfile"));
+        // Of the stage that runs: the first port that is one, and what it keeps.
+        assert_eq!(detected.port, Some(8080));
+        assert_eq!(detected.persist, ["/data/files", "/var/log/app", "/tmp/x"]);
+        assert!(detected.command.is_none() && detected.runtime.is_none());
+        fs::remove_dir_all(dir).ok();
+
+        // No port named: the server picks one, and the note says so.
+        let dir = project(&[("Containerfile", "FROM scratch\n")]);
+        let detected = detect(&dir).unwrap();
+        assert_eq!(detected.dockerfile.as_deref(), Some("Containerfile"));
+        assert_eq!(detected.port, None);
+        assert!(
+            detected.notes[0].contains("names no port"),
+            "{:?}",
+            detected.notes
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_project_merkeb_builds_itself_is_not_put_into_a_container() {
+        let dir = project(&[
+            ("package.json", r#"{"scripts":{"start":"node server.js"}}"#),
+            (
+                "server.js",
+                "require('http').createServer().listen(process.env.PORT)",
+            ),
+            ("Dockerfile", "FROM node:22\nEXPOSE 3000\n"),
+        ]);
+        let detected = detect(&dir).unwrap();
+        assert_eq!(detected.dockerfile, None);
+        assert!(detected.command.is_some());
+        assert!(
+            detected
+                .notes
+                .iter()
+                .any(|note| note.contains("dockerfile = \"Dockerfile\"")),
+            "{:?}",
+            detected.notes
+        );
+        fs::remove_dir_all(dir).ok();
+        // Nothing to go by at all is still nothing.
+        let dir = project(&[("notes.txt", "hello")]);
+        assert_eq!(detect(&dir), None);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

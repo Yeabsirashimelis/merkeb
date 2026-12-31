@@ -46,6 +46,9 @@ pub struct Job<'a> {
     pub run_dir: &'a Path,
     pub memory_mb: Option<i64>,
     pub stop_timeout: Duration,
+    /// The command is Podman running a container. It is root, and what
+    /// shuts the app in is the container, not the unit.
+    pub contained: bool,
 }
 
 /// A command that is handed a file from outside merkeb, such as a dump
@@ -129,8 +132,6 @@ impl Launcher {
         let mut properties = vec![
             format!("WorkingDirectory={}", job.dir.display()),
             format!("EnvironmentFile={}", env_file.display()),
-            "NoNewPrivileges=yes".to_string(),
-            "PrivateTmp=yes".to_string(),
             // What it uses is counted, whatever this machine counts by
             // default: `merkeb metrics` reads it.
             "MemoryAccounting=yes".to_string(),
@@ -141,6 +142,18 @@ impl Launcher {
             "LogRateLimitIntervalSec=0".to_string(),
             format!("TimeoutStopSec={}", job.stop_timeout.as_secs().max(1)),
         ];
+        if job.contained {
+            // Podman puts the container into a part of the unit's own
+            // group, which the unit has to be let divide. A stop goes to
+            // Podman, which passes it on to the container; what is left
+            // when the time is up is killed. Podman sees the server as it
+            // is: what it mounts must be there for the agent too.
+            properties.push("Delegate=yes".to_string());
+            properties.push("KillMode=mixed".to_string());
+            return properties;
+        }
+        properties.push("NoNewPrivileges=yes".to_string());
+        properties.push("PrivateTmp=yes".to_string());
         if let Some(user) = job.user {
             properties.push(format!("User={}", user.name));
             properties.push(format!("Group={}", user.name));
@@ -760,6 +773,7 @@ mod tests {
             run_dir: &dir,
             memory_mb: None,
             stop_timeout: Duration::from_secs(1),
+            contained: false,
         };
         let mut running = Launcher::children().start(&job, &logs).await.unwrap();
         let ended = running.exited().await;

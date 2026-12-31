@@ -217,8 +217,13 @@ fn depends_on(package: &serde_json::Value, name: &str) -> bool {
 /// The app in a subdirectory, when it holds one that goes on a server.
 fn service_in(dir: &Path) -> Option<Detected> {
     let detected = detect::detect(dir)?;
-    // A directory of plain files is not a service of its own.
-    detected.runtime.as_ref()?;
+    // A directory of plain files is not a service of its own. Nor is one
+    // with nothing but a Dockerfile, which is as often a tool of the
+    // project as a part of it; with a language merkeb knows of, it is.
+    let contained = detected.dockerfile.is_some() && detect::unsupported(dir).is_some();
+    if detected.runtime.is_none() && !contained {
+        return None;
+    }
     let package = package_json(dir);
     // Apps for phones are built for a store, not run on a server.
     if depends_on(&package, "react-native") || depends_on(&package, "expo") {

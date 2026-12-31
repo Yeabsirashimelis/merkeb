@@ -1534,7 +1534,7 @@ if [ -n "${SECOND:-}" ]; then
         || die "the second server could not be added"
     m server list || die "could not list the servers"
     expect "st-second"
-    [ "$(remote 'hostname')" != "$(remote2 'hostname')" ] \
+    [ "$(remote 'uname -n')" != "$(remote2 'uname -n')" ] \
         || die "the second server is the first one: the test needs two machines"
 
     SPREAD="$WORK/spread"
@@ -1663,8 +1663,8 @@ EOF
 
     # What it prints says which server printed it.
     inside "$SPREAD" m logs -n 300 || die "could not read the logs of the app"
-    expect "[st-second] spread is up on $(remote2 'hostname')"
-    expect "[main] spread is up on $(remote 'hostname')"
+    expect "[st-second] spread is up on $(remote2 'uname -n')"
+    expect "[main] spread is up on $(remote 'uname -n')"
 
     # An app on two servers uses its databases from both: they stay on
     # the first server, and the second reaches them through ports of its
@@ -1740,8 +1740,8 @@ PY
     got="$(shared_out 2)" || die "with databases the two servers do not both answer: $got"
     [ "$(versions "$got")" = "3 " ] || die "a server still answers with the release before the databases: $got"
 
-    first_name="$(remote 'hostname')"
-    second_name="$(remote2 'hostname')"
+    first_name="$(remote 'uname -n')"
+    second_name="$(remote2 'uname -n')"
     counted_twelve() {
         remote 'for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -sk --max-time 30 --resolve st-spread.localhost:443:127.0.0.1 https://st-spread.localhost/count || true; echo; done' || true
     }

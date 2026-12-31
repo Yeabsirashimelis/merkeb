@@ -189,6 +189,8 @@ pub struct Context {
     /// How long a release that was taken out of the proxy keeps running, so
     /// that the requests the proxy had already handed it are answered.
     pub drain: Duration,
+    /// What the agent's parts tell each other about scheduled jobs.
+    pub jobs: Arc<crate::jobs::Board>,
 }
 
 /// `GET path` on the app's port. Healthy means an answer that is not an
@@ -601,6 +603,11 @@ enum Outcome {
 /// Supervise one app until it is removed or the agent shuts down.
 pub async fn run_app(app_id: Uuid, mut target: watch::Receiver<Target>, ctx: Arc<Context>) {
     let mut live: Option<Runner> = None;
+    // The app's scheduled jobs run beside it, in the release that serves.
+    // They end with this supervisor.
+    let (serving, jobs_in) = watch::channel(None);
+    let jobs = tokio::spawn(crate::jobs::run(app_id, jobs_in, ctx.clone()));
+    let _jobs = EndWith(jobs);
     // What was serving the app when the agent was last here.
     let mut saved = ctx.releases.saved(app_id).await;
     let mut failure: Option<String>;
@@ -654,6 +661,7 @@ pub async fn run_app(app_id: Uuid, mut target: watch::Receiver<Target>, ctx: Arc
         // Nothing more to do for this target: keep the report current and
         // wait for new instructions.
         loop {
+            announce(&serving, live.as_ref(), &ctx);
             if let Target::Spec(spec) = &*target.borrow()
                 && spec.desired == DesiredState::Running
             {
@@ -678,6 +686,45 @@ pub async fn run_app(app_id: Uuid, mut target: watch::Receiver<Target>, ctx: Arc
             }
         }
     }
+}
+
+/// Ends a task when it goes out of scope.
+struct EndWith(JoinHandle<()>);
+
+impl Drop for EndWith {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Tell the app's jobs which release they run in, when that changed.
+fn announce(
+    serving: &watch::Sender<Option<Arc<crate::jobs::Serving>>>,
+    live: Option<&Runner>,
+    ctx: &Context,
+) {
+    serving.send_if_modified(|current| {
+        let same = match (current.as_ref(), live) {
+            (None, None) => true,
+            // The same settings object: nothing about the release changed.
+            (Some(told), Some(runner)) => {
+                Arc::ptr_eq(&told.spec, &runner.spec) && told.port == runner.port
+            }
+            _ => false,
+        };
+        if !same {
+            *current = live.map(|runner| {
+                Arc::new(crate::jobs::Serving {
+                    spec: runner.spec.clone(),
+                    dir: ctx
+                        .releases
+                        .release_dir(runner.spec.app_id, runner.spec.release_id),
+                    port: runner.port,
+                })
+            });
+        }
+        !same
+    });
 }
 
 /// Take up the release that was serving before the agent restarted: adopt
@@ -860,6 +907,12 @@ async fn deploy(
         old.stop().await;
     } else if let Some((old, _)) = &fallback {
         keep.push(old.release_id);
+    }
+    // A job that is still running in an older release keeps it.
+    for release in ctx.jobs.busy(app_id) {
+        if !keep.contains(&release) {
+            keep.push(release);
+        }
     }
     let runner = live
         .as_ref()
@@ -1078,6 +1131,7 @@ mod tests {
             health_interval: Duration::from_millis(200),
             claim_ports: false,
             drain: Duration::ZERO,
+            jobs: Arc::default(),
         });
         (ctx, rx)
     }

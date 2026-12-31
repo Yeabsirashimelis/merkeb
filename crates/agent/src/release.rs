@@ -133,6 +133,11 @@ impl Releases {
         self.app_dir(app_id).join("home")
     }
 
+    /// Where the runs of an app's jobs are noted until they are reported.
+    pub fn jobs_dir(&self, app_id: Uuid) -> PathBuf {
+        self.app_dir(app_id).join("jobs")
+    }
+
     fn run_dir(&self, app_id: Uuid) -> PathBuf {
         self.app_dir(app_id).join("run")
     }
@@ -500,6 +505,54 @@ impl Releases {
             bail!("{what} failed ({})", ended.text);
         }
         Ok(())
+    }
+
+    /// Run a scheduled job of the app to its end, in the release in `dir`,
+    /// as the app's user and with what the app has in its environment. Its
+    /// output goes to the app's log.
+    pub async fn run_job(
+        &self,
+        spec: &AppSpec,
+        dir: &Path,
+        port: i64,
+        job: &shared::JobSpec,
+    ) -> Result<crate::launch::Ended> {
+        let user = self.settle(spec.app_id).await?;
+        let mut env = self.env(spec, port).await?;
+        env.insert("MERKEB_JOB".to_string(), job.name.clone());
+        let run_dir = self.run_dir(spec.app_id);
+        let step = self
+            .launcher
+            .step(&Job {
+                app_id: spec.app_id,
+                name: None,
+                command: &job.command,
+                dir,
+                env: &env,
+                user: user.as_ref(),
+                run_dir: &run_dir,
+                memory_mb: spec.config.memory,
+                stop_timeout: Duration::from_secs(10),
+            })
+            .await
+            .with_context(|| format!("Failed to run `{}`", job.command))?;
+        let limit = job.timeout_secs().clamp(1, 86_400);
+        // Out of time, the step is dropped, which ends what it started.
+        match tokio::time::timeout(
+            Duration::from_secs(limit as u64),
+            step.finish(&self.logs, spec.app_id),
+        )
+        .await
+        {
+            Ok(ended) => ended,
+            Err(_) => Ok(crate::launch::Ended {
+                clean: false,
+                text: format!(
+                    "stopped after {} without finishing",
+                    crate::jobs::length(limit)
+                ),
+            }),
+        }
     }
 
     /// The command that runs the release in `dir`: the app's own, or for a

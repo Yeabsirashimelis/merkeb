@@ -168,6 +168,11 @@ impl ServerClient {
         Ok(())
     }
 
+    /// Say how a run of a scheduled job ended.
+    pub async fn job_run(&self, report: &shared::JobRunReport) -> Result<()> {
+        self.post_json("/agent/jobs/runs".to_string(), report).await
+    }
+
     pub async fn database_status(
         &self,
         database_id: Uuid,

@@ -2,6 +2,7 @@ mod certs;
 mod client;
 mod config;
 mod database;
+mod jobs;
 mod launch;
 mod logs;
 mod metrics;
@@ -213,7 +214,9 @@ async fn run(config: AgentConfig) -> Result<()> {
         health_interval: supervisor::HEALTH_INTERVAL,
         claim_ports: true,
         drain: Duration::from_secs(3),
+        jobs: Arc::default(),
     });
+    tokio::spawn(jobs::deliver(ctx.jobs.clone(), client.clone()));
 
     tokio::spawn(report_loop(client.clone(), reports, proxy.is_some()));
     let databases = database::Databases::new(client.clone(), &config.data_dir);
@@ -271,6 +274,7 @@ async fn run(config: AgentConfig) -> Result<()> {
                 specs = spec.apps.clone();
                 routes.note(&specs);
                 databases.apply(spec.databases);
+                ctx.jobs.note(spec.job_requests);
                 reconcile(spec.apps, &mut apps, &mut leaving, &ctx);
             }
             Some(Err(e)) => {

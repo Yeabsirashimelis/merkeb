@@ -1443,6 +1443,71 @@ if pipeline "$runner/step.yml"; then die "Bitbucket's token still deploys after 
 rm -f "$PROJECT/bitbucket-pipelines.yml"
 git -C "$PROJECT" remote set-url origin https://github.com/st-nobody/stshop.git
 
+# ── Teams ──────────────────────────────────────────────────────────────────
+step "A team works on an app and its database, each member as far as their role goes"
+MERKEB_NEW_PASSWORD="$MERKEB_PASSWORD" m user add -u st-mate || die "could not add a second account"
+MERKEB_HOME="$WORK/mate-home" m login -u st-mate --server "$server" --ca-cert "$runner/server.pem" \
+    || die "the second account could not log in"
+# A command of the second account, in the API's directory.
+mate() { MERKEB_HOME="$WORK/mate-home" inside "$PROJECT/api" m "$@"; }
+if mate status; then die "an account with no part in the app sees it"; fi
+expect "App not found"
+m team create st-team || die "could not make a team"
+m team add st-team st-mate --role viewer || die "could not add a member to the team"
+expect "'st-mate' is a viewer of the team 'st-team'"
+if mate status; then die "a member sees an app that was not put into the team"; fi
+inside "$PROJECT/api" m team share st-team || die "could not put the app into the team"
+expect "stshop-api is in the team 'st-team'"
+
+# A viewer sees the app and its database, and changes neither.
+mate status || die "a viewer cannot see the app of the team"
+expect "st-team (you are a viewer; it is st-admin's)"
+mate logs -n 5 || die "a viewer cannot read the logs of the app"
+MERKEB_HOME="$WORK/mate-home" m db list || die "a viewer cannot list the databases of the team"
+expect "stshop_api"
+case "$said" in *st_both*) die "a member of the team sees a database that is not the team's" ;; esac
+mate db backups || die "a viewer cannot list the backups of the database"
+for refused in "restart" "deploy --force" "secret set ST_MATE=1" "db url" "db backup" \
+    "db backup --download $WORK/mate.dump" "db delete stshop_api --yes" "delete --yes"; do
+    # shellcheck disable=SC2086
+    if mate $refused; then die "a viewer could run: $refused"; fi
+    case "$said" in
+        *"but not change it"* | *"is not yours to delete or to hand on"*) ;;
+        *) die "a viewer was refused '$refused' for another reason" ;;
+    esac
+done
+[ ! -e "$WORK/mate.dump" ] || die "a viewer was given the data of the database"
+
+# A developer deploys and backs up, and deletes nothing.
+m team add st-team st-mate || die "could not make the member a developer"
+expect "'st-mate' is a developer of the team 'st-team'"
+mate db backup || die "a developer could not back the database up"
+mate db url || die "a developer could not read the address of the database"
+mate deploy --force || die "a developer could not deploy the app of the team"
+[ "$(answer 18081 /)" = "version=2 notes=6 greeting=hello" ] \
+    || die "after the deploy of a developer the API answers: $(answer 18081 /)"
+for refused in "db delete stshop_api --yes" "delete --yes" "team unshare"; do
+    # shellcheck disable=SC2086
+    if mate $refused; then die "a developer could run: $refused"; fi
+    case "$said" in
+        *"is not yours to delete or to hand on"*) ;;
+        *) die "a developer was refused '$refused' for another reason" ;;
+    esac
+done
+m team show st-team || die "could not show the team"
+expect "stshop-api"
+expect "Databases: stshop_api"
+
+# Out of the team, the app and its database are their owner's alone.
+inside "$PROJECT/api" m team unshare || die "could not take the app out of the team"
+if mate status; then die "the app is still seen after it left the team"; fi
+MERKEB_HOME="$WORK/mate-home" m db list || die "the second account cannot list its databases"
+case "$said" in *stshop_api*) die "the database is still seen after its app left the team" ;; esac
+m team delete st-team || die "could not delete the team"
+m user remove st-mate --yes || die "could not remove the second account"
+[ "$(answer 18081 /)" = "version=2 notes=6 greeting=hello" ] \
+    || die "after the team was deleted the API answers: $(answer 18081 /)"
+
 # ── What the apps use ──────────────────────────────────────────────────────
 step "What an app uses is read from the machine"
 # Memory with the first reading, the processor with the second: it is the

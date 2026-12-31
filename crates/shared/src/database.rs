@@ -330,6 +330,9 @@ pub struct DatabaseInfo {
     pub apps: Vec<String>,
     /// When the newest finished backup was made.
     pub last_backup: Option<DateTime<Utc>>,
+    /// The team it is in, whose members can use it too.
+    #[serde(default)]
+    pub team: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

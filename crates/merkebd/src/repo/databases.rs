@@ -87,11 +87,14 @@ pub async fn create_with(
 
 /// The user's database of that name.
 pub async fn find(db: &Db, user_id: Uuid, name: &str) -> Result<Option<Stored>, Error> {
-    let row = sqlx::query(&format!("{STORED} WHERE user_id = $1 AND name = $2"))
-        .bind(user_id)
-        .bind(name)
-        .fetch_optional(db)
-        .await?;
+    let row = sqlx::query(&format!(
+        "{STORED} WHERE name = $2 AND (user_id = $1 OR team_id IN
+            (SELECT team_id FROM team_members WHERE user_id = $1))"
+    ))
+    .bind(user_id)
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
     row.as_ref().map(stored).transpose()
 }
 
@@ -145,13 +148,16 @@ async fn info(db: &Db, row: &sqlx::sqlite::SqliteRow) -> Result<DatabaseInfo, Er
         message: row.try_get("message")?,
         apps,
         last_backup,
+        team: row.try_get("team")?,
         created_at: row.try_get("created_at")?,
     })
 }
 
 const INFO: &str =
-    "SELECT d.id, d.name, d.engine, g.name AS server, d.status, d.message, d.created_at
-     FROM databases d JOIN agents g ON g.id = d.agent_id";
+    "SELECT d.id, d.name, d.engine, g.name AS server, d.status, d.message, d.created_at,
+            t.name AS team
+     FROM databases d JOIN agents g ON g.id = d.agent_id
+     LEFT JOIN teams t ON t.id = d.team_id";
 
 pub async fn get(db: &Db, id: Uuid) -> Result<DatabaseInfo, Error> {
     let row = sqlx::query(&format!("{INFO} WHERE d.id = $1"))
@@ -162,10 +168,13 @@ pub async fn get(db: &Db, id: Uuid) -> Result<DatabaseInfo, Error> {
 }
 
 pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<DatabaseInfo>, Error> {
-    let rows = sqlx::query(&format!("{INFO} WHERE d.user_id = $1 ORDER BY d.name"))
-        .bind(user_id)
-        .fetch_all(db)
-        .await?;
+    let rows = sqlx::query(&format!(
+        "{INFO} WHERE d.user_id = $1 OR d.team_id IN
+            (SELECT team_id FROM team_members WHERE user_id = $1) ORDER BY d.name"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
     let mut databases = Vec::with_capacity(rows.len());
     for row in &rows {
         databases.push(info(db, row).await?);

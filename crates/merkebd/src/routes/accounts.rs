@@ -375,6 +375,15 @@ pub async fn remove_user(
             clashing.join(", ")
         )));
     }
+    let alone = crate::repo::teams::only_owner_of(&state.db, user.id).await?;
+    if !alone.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "'{}' is the only owner of the team(s) {}, which have other members. Make one of them an owner first (`merkeb team add <team> <user> --role owner`).",
+            user.username,
+            alone.join(", ")
+        )));
+    }
+    crate::repo::teams::forget_user(&state.db, user.id).await?;
     let (apps, databases) = users::owned(&state.db, user.id).await?;
     users::remove(&state.db, user.id, admin.0.id).await?;
     Ok(HttpResponse::Ok().json(serde_json::json!({

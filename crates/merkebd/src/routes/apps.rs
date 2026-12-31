@@ -10,18 +10,62 @@ use shared::{AppInfo, CreateApp, DesiredState, ReleaseConfig, RollbackRequest};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-/// Load an app the user owns, or fail with 404.
+/// How much of an app or a database a request needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Need {
+    /// To see it: anyone who has a part in it.
+    Look,
+    /// To deploy to it or change it: its owner, and the developers and
+    /// owners of its team.
+    Change,
+    /// To delete it or hand it on: its owner, and the owners of its team.
+    Own,
+}
+
+/// Whether somebody who is `role` to a thing may do what needs `need`.
+pub(crate) fn permit(
+    role: Option<&str>,
+    need: Need,
+    what: &str,
+    team: Option<&str>,
+) -> ApiResult<()> {
+    let needed = match need {
+        Need::Look => 1,
+        Need::Change => 2,
+        Need::Own => 3,
+    };
+    let role = role.unwrap_or_default();
+    if shared::team::rank(role) >= needed {
+        return Ok(());
+    }
+    let team = team.unwrap_or_default();
+    Err(ApiError::forbidden(match need {
+        Need::Own => format!(
+            "'{what}' is not yours to delete or to hand on: in the team '{team}' you are a {role}. Its owner can, and so can an owner of the team."
+        ),
+        _ => format!(
+            "You can look at '{what}' but not change it: in the team '{team}' you are a {role}. A developer or an owner of the team can."
+        ),
+    }))
+}
+
+/// Load an app the user has a part in, as its owner or through its team,
+/// or fail with 404. Fails with 403 when their part does not go as far
+/// as `need`.
 pub(crate) async fn owned_app(
     state: &AppState,
     app_id: Uuid,
     user: &AuthUser,
+    need: Need,
 ) -> ApiResult<AppInfo> {
-    apps::get(&state.db, app_id, user.id)
+    let app = apps::get(&state.db, app_id, user.id)
         .await
         .map_err(|e| match e {
             sqlx::Error::RowNotFound => ApiError::not_found("App not found"),
             other => other.into(),
-        })
+        })?;
+    permit(app.role.as_deref(), need, &app.name, app.team.as_deref())?;
+    Ok(app)
 }
 
 /// Create the preview of an app that `body` asks for, or return the one
@@ -38,7 +82,7 @@ async fn create_preview(
             "A preview is called by 1 to 20 lowercase letters, digits and '-', such as pr-12",
         ));
     }
-    let of = owned_app(state, parent, user).await?;
+    let of = owned_app(state, parent, user, Need::Change).await?;
     if of.preview_of.is_some() {
         return Err(ApiError::bad_request(format!(
             "'{}' is itself a preview, and a preview has none",
@@ -48,7 +92,7 @@ async fn create_preview(
     // One at a time: two runs for one pull request make one preview.
     let _changing = state.changes.lock().await;
     if let Some(existing) = apps::preview(&state.db, parent, label).await? {
-        return Ok(HttpResponse::Ok().json(owned_app(state, existing, user).await?));
+        return Ok(HttpResponse::Ok().json(owned_app(state, existing, user, Need::Look).await?));
     }
     let open = apps::previews(&state.db, parent).await?.len() as i64;
     if open >= shared::MAX_PREVIEWS {
@@ -58,9 +102,11 @@ async fn create_preview(
         )));
     }
     let name = validate_name("App", &shared::preview_name(&of.name, label))?;
-    if apps::name_taken(&state.db, user.id, &name).await? {
+    // It is the app's owner's, and in the app's team, whoever makes it.
+    let (owner, team) = crate::repo::teams::of_app(&state.db, parent).await?;
+    if apps::name_taken(&state.db, owner, &name).await? {
         return Err(ApiError::conflict(format!(
-            "The preview would be called '{name}', and you already have an app of that name"
+            "The preview would be called '{name}', and there is an app of that name already"
         )));
     }
     let agent_id = apps::agent_of(&state.db, parent, user.id).await?.ok_or_else(|| {
@@ -69,11 +115,14 @@ async fn create_preview(
             of.name
         ))
     })?;
-    let id = apps::create_preview(&state.db, user.id, &name, agent_id, parent, label).await?;
+    let id = apps::create_preview(&state.db, owner, &name, agent_id, parent, label).await?;
+    if team.is_some() {
+        crate::repo::teams::set_app_team(&state.db, id, team).await?;
+    }
     if body.auto_domain != Some(false) {
         crate::routes::settings::attach_automatic_domain(state, id, &name, agent_id).await?;
     }
-    Ok(HttpResponse::Created().json(owned_app(state, id, user).await?))
+    Ok(HttpResponse::Created().json(owned_app(state, id, user, Need::Look).await?))
 }
 
 /// Delete an app. With a preview go the databases that were made for it:
@@ -146,7 +195,7 @@ pub async fn create_app(
     if body.auto_domain != Some(false) {
         crate::routes::settings::attach_automatic_domain(&state, id, &name, server.id).await?;
     }
-    let app = owned_app(&state, id, &user).await?;
+    let app = owned_app(&state, id, &user, Need::Look).await?;
     Ok(HttpResponse::Created().json(app))
 }
 
@@ -161,7 +210,7 @@ pub async fn get_app(
     user: AuthUser,
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
-    Ok(HttpResponse::Ok().json(owned_app(&state, path.into_inner(), &user).await?))
+    Ok(HttpResponse::Ok().json(owned_app(&state, path.into_inner(), &user, Need::Look).await?))
 }
 
 /// `DELETE /apps/{id}` — the agent stops the process once it sees the app gone.
@@ -171,11 +220,11 @@ pub async fn delete_app(
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    let app = owned_app(&state, app_id, &user).await?;
+    let app = owned_app(&state, app_id, &user, Need::Own).await?;
 
     // Its previews are of no use without it.
     for preview in apps::previews(&state.db, app_id).await? {
-        let preview = owned_app(&state, preview, &user).await?;
+        let preview = owned_app(&state, preview, &user, Need::Look).await?;
         remove_app(&state, &user, &preview).await?;
     }
     remove_app(&state, &user, &app).await?;
@@ -190,7 +239,7 @@ async fn change_desired(
     app_id: Uuid,
     desired: DesiredState,
 ) -> ApiResult<HttpResponse> {
-    let app = owned_app(state, app_id, user).await?;
+    let app = owned_app(state, app_id, user, Need::Change).await?;
     if desired == DesiredState::Running && app.release.is_none() {
         return Err(ApiError::bad_request(
             "Nothing has been deployed yet. Run `merkeb deploy` first.",
@@ -210,7 +259,7 @@ async fn change_desired(
 
     apps::set_desired(&state.db, app_id, user.id, desired).await?;
     state.notify_agents();
-    Ok(HttpResponse::Ok().json(owned_app(state, app_id, user).await?))
+    Ok(HttpResponse::Ok().json(owned_app(state, app_id, user, Need::Look).await?))
 }
 
 /// `POST /apps/{id}/start`
@@ -401,7 +450,7 @@ pub async fn create_release(
         )));
     }
     let app_id = path.into_inner();
-    let app = owned_app(&state, app_id, &user).await?;
+    let app = owned_app(&state, app_id, &user, Need::Change).await?;
     let mut body = body.into_inner();
     validate_release(&body)?;
     // A preview is looked at, not left to do an app's regular work: the
@@ -485,7 +534,7 @@ pub async fn upload_artifact(
     mut payload: web::Payload,
 ) -> ApiResult<HttpResponse> {
     let (app_id, release_id) = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     if !releases::is_pending(&state.db, app_id, release_id).await? {
         return Err(ApiError::not_found("Release not found or already uploaded"));
     }
@@ -572,7 +621,7 @@ pub async fn upload_artifact(
     }
 
     state.notify_agents();
-    Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user).await?))
+    Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user, Need::Look).await?))
 }
 
 /// How many backups made before releases are kept for each database.
@@ -636,7 +685,7 @@ pub async fn list_releases(
     path: web::Path<Uuid>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     Ok(HttpResponse::Ok().json(releases::list(&state.db, app_id).await?))
 }
 
@@ -648,7 +697,7 @@ pub async fn rollback(
     body: Option<web::Json<RollbackRequest>>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Change).await?;
     let wanted = body.and_then(|b| b.version);
     let _changing = state.changes.lock().await;
 
@@ -673,7 +722,7 @@ pub async fn rollback(
     backup_before_release(&state, app_id, release_id, agent_id).await?;
     apps::activate_release(&state.db, app_id, release_id).await?;
     state.notify_agents();
-    Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user).await?))
+    Ok(HttpResponse::Ok().json(owned_app(&state, app_id, &user, Need::Look).await?))
 }
 
 #[derive(Deserialize)]
@@ -690,7 +739,7 @@ pub async fn get_logs(
     query: web::Query<LogQuery>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
 
     let limit = query.limit.unwrap_or(100).clamp(1, 5000);
     let entries = match query.after {
@@ -714,7 +763,7 @@ pub async fn get_metrics(
     query: web::Query<MetricsQuery>,
 ) -> ApiResult<HttpResponse> {
     let app_id = path.into_inner();
-    owned_app(&state, app_id, &user).await?;
+    owned_app(&state, app_id, &user, Need::Look).await?;
     let kept = crate::repo::metrics::kept().num_hours();
     let hours = query.hours.unwrap_or(1).clamp(1, kept);
     let since = chrono::Utc::now() - chrono::Duration::hours(hours);

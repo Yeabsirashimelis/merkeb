@@ -6,14 +6,26 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Error, Row};
 use uuid::Uuid;
 
+/// The apps `$1` has a part in: their own, and those of their teams.
+const SEEN: &str =
+    "(a.user_id = $1 OR a.team_id IN (SELECT team_id FROM team_members WHERE user_id = $1))";
+/// The same where the app's table has no other name and the user is `$2`.
+const THEIRS: &str =
+    "(user_id = $2 OR team_id IN (SELECT team_id FROM team_members WHERE user_id = $2))";
+
 const APP_QUERY: &str =
     "SELECT a.id, a.name, a.desired, a.status, a.message, a.pid, a.restarts, a.health, a.serving,
             a.generation, a.reported_generation, a.created_at, a.updated_at,
-            a.preview_of, a.preview,
+            a.preview_of, a.preview, u.username AS owner, t.name AS team,
+            CASE WHEN a.user_id = $1 THEN 'owner'
+                 ELSE (SELECT m.role FROM team_members m
+                        WHERE m.team_id = a.team_id AND m.user_id = $1) END AS role,
             ag.name AS server_name, ag.status AS server_status,
             r.version AS release_version, r.settings AS release_settings, COALESCE(a.live_port, r.port) AS release_port, CASE WHEN r.static_dir IS NOT NULL THEN 'static files in ' || r.static_dir
                  ELSE r.command END AS release_command
      FROM apps a
+     JOIN users u ON u.id = a.user_id
+     LEFT JOIN teams t ON t.id = a.team_id
      LEFT JOIN agents ag ON ag.id = a.agent_id
      LEFT JOIN releases r ON r.id = a.current_release_id";
 
@@ -48,6 +60,9 @@ fn app_from_row(row: &SqliteRow) -> Result<AppInfo, Error> {
         domains: Vec::new(),
         preview_of: row.try_get("preview_of")?,
         preview: row.try_get("preview")?,
+        owner: row.try_get("owner")?,
+        team: row.try_get("team")?,
+        role: row.try_get("role")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -126,12 +141,13 @@ pub async fn previews(db: &Db, parent: Uuid) -> Result<Vec<Uuid>, Error> {
         .await
 }
 
-/// Fetch one app. Returns `RowNotFound` when it does not exist or belongs to
-/// someone else, so callers cannot tell the two apart.
+/// Fetch one app. Returns `RowNotFound` when it does not exist or is one
+/// the user has no part in, so callers cannot tell the two apart. What
+/// the user may do with it is the app's `role`.
 pub async fn get(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<AppInfo, Error> {
-    let row = sqlx::query(&format!("{APP_QUERY} WHERE a.id = $1 AND a.user_id = $2"))
-        .bind(app_id)
+    let row = sqlx::query(&format!("{APP_QUERY} WHERE a.id = $2 AND {SEEN}"))
         .bind(user_id)
+        .bind(app_id)
         .fetch_one(db)
         .await?;
     let mut app = app_from_row(&row)?;
@@ -141,7 +157,7 @@ pub async fn get(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<AppInfo, Error>
 
 pub async fn list(db: &Db, user_id: Uuid) -> Result<Vec<AppInfo>, Error> {
     let rows = sqlx::query(&format!(
-        "{APP_QUERY} WHERE a.user_id = $1 ORDER BY a.created_at ASC"
+        "{APP_QUERY} WHERE {SEEN} ORDER BY a.created_at ASC"
     ))
     .bind(user_id)
     .fetch_all(db)
@@ -172,16 +188,18 @@ pub async fn name_of(db: &Db, app_id: Uuid) -> Result<Option<String>, Error> {
 }
 
 pub async fn agent_of(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<Option<Uuid>, Error> {
-    let row = sqlx::query("SELECT agent_id FROM apps WHERE id = $1 AND user_id = $2")
-        .bind(app_id)
-        .bind(user_id)
-        .fetch_one(db)
-        .await?;
+    let row = sqlx::query(&format!(
+        "SELECT agent_id FROM apps WHERE id = $1 AND {THEIRS}"
+    ))
+    .bind(app_id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
     row.try_get("agent_id")
 }
 
 pub async fn delete(db: &Db, app_id: Uuid, user_id: Uuid) -> Result<u64, Error> {
-    let result = sqlx::query("DELETE FROM apps WHERE id = $1 AND user_id = $2")
+    let result = sqlx::query(&format!("DELETE FROM apps WHERE id = $1 AND {THEIRS}"))
         .bind(app_id)
         .bind(user_id)
         .execute(db)
@@ -289,11 +307,11 @@ pub async fn set_desired(
 ) -> Result<u64, Error> {
     let result = match desired {
         DesiredState::Running => {
-            sqlx::query(
+            sqlx::query(&format!(
                 "UPDATE apps SET desired = 'RUNNING', generation = generation + 1, status = 'PENDING',
                         pid = NULL, restarts = 0, health = NULL, message = 'waiting for server', updated_at = $3
-                 WHERE id = $1 AND user_id = $2 AND current_release_id IS NOT NULL",
-            )
+                 WHERE id = $1 AND {THEIRS} AND current_release_id IS NOT NULL"
+            ))
             .bind(app_id)
             .bind(user_id)
             .bind(Utc::now())
@@ -302,12 +320,12 @@ pub async fn set_desired(
         }
         // An app with no server has nothing to stop it, so it is stopped here.
         DesiredState::Stopped => {
-            sqlx::query(
+            sqlx::query(&format!(
                 "UPDATE apps SET desired = 'STOPPED', generation = generation + 1, updated_at = $3,
                         status = CASE WHEN agent_id IS NULL THEN 'STOPPED' ELSE status END,
                         pid = CASE WHEN agent_id IS NULL THEN NULL ELSE pid END
-                 WHERE id = $1 AND user_id = $2",
-            )
+                 WHERE id = $1 AND {THEIRS}"
+            ))
             .bind(app_id)
             .bind(user_id)
             .bind(Utc::now())

@@ -151,7 +151,7 @@ pub async fn job_run(
             &report.outcome,
             chrono::Utc::now(),
         );
-        crate::alerts::tell_owner(&state.db, app.owner, &event).await?;
+        crate::alerts::tell_owner(&state.db, app.owner, report.app_id, &event).await?;
     }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "recorded": added })))
 }

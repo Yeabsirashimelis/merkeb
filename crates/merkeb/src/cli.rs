@@ -176,6 +176,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Teams: work on the same apps with other accounts, each as a
+    /// viewer, a developer or an owner
+    Team {
+        #[command(subcommand)]
+        action: Option<TeamAction>,
+    },
     /// Be told when an app or a server goes down: in Slack, Discord,
     /// Telegram, ntfy, or at any address that takes a POST
     Alerts {
@@ -589,6 +595,34 @@ pub enum UserAction {
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TeamAction {
+    /// Make a team. You are its first owner
+    Create { name: String },
+    /// List the teams you are in
+    List,
+    /// Show a team: its members, apps and databases
+    Show { name: String },
+    /// Add an account to a team, or change what it is in it
+    Add {
+        team: String,
+        user: String,
+        /// viewer: sees. developer: also deploys and changes. owner: also
+        /// deletes, and says who is in the team
+        #[arg(long, default_value = "developer")]
+        role: String,
+    },
+    /// Take an account out of a team. Your own name leaves it
+    Remove { team: String, user: String },
+    /// Delete a team. Its apps stay with their owners
+    Delete { name: String },
+    /// Put the apps of the project in this directory into a team, with
+    /// their databases and previews
+    Share { team: String },
+    /// Take the apps of the project in this directory out of their team
+    Unshare,
 }
 
 #[derive(Debug, Subcommand)]

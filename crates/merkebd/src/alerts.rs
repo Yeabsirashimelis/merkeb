@@ -338,8 +338,13 @@ pub fn server_event(
 }
 
 /// Put what happened to an app in line for whoever is told about it.
-pub async fn tell_owner(db: &Db, owner: uuid::Uuid, event: &Event) -> Result<(), sqlx::Error> {
-    let to = store::for_app(db, owner).await?;
+pub async fn tell_owner(
+    db: &Db,
+    owner: uuid::Uuid,
+    app: uuid::Uuid,
+    event: &Event,
+) -> Result<(), sqlx::Error> {
+    let to = store::for_app(db, owner, app).await?;
     store::queue(
         db,
         &to,
@@ -354,7 +359,7 @@ pub async fn watch(db: &Db, now: DateTime<Utc>, started: DateTime<Utc>) -> Resul
     for app in store::watched(db).await? {
         if let Some((event, alerted)) = app_event(&app, now) {
             if !event.event.is_empty() {
-                let to = store::for_app(db, app.owner).await?;
+                let to = store::for_app(db, app.owner, app.id).await?;
                 store::queue(
                     db,
                     &to,
@@ -370,7 +375,7 @@ pub async fn watch(db: &Db, now: DateTime<Utc>, started: DateTime<Utc>) -> Resul
             // alert a minute later hears of the next one.
             let mut told = None;
             if let Some(event) = &event {
-                let to = store::for_app(db, app.owner).await?;
+                let to = store::for_app(db, app.owner, app.id).await?;
                 store::queue(
                     db,
                     &to,
@@ -1303,7 +1308,13 @@ mod flow {
             "{listed:?}"
         );
         // The owner of another app hears nothing of Bob's.
-        assert!(store::for_app(&world.db, user).await.unwrap().len() == 1);
+        assert!(
+            store::for_app(&world.db, user, uuid::Uuid::nil())
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
 
         // Removed, what waited for it goes with it.
         assert_eq!(world.waiting().await, 1);
@@ -1327,12 +1338,23 @@ mod flow {
             .await;
 
         // Its own apps only, until it asks for all.
-        assert!(store::for_app(&world.db, user).await.unwrap().is_empty());
+        assert!(
+            store::for_app(&world.db, user, uuid::Uuid::nil())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         sqlx::query("UPDATE alert_destinations SET everything = 1")
             .execute(&world.db)
             .await
             .unwrap();
-        assert_eq!(store::for_app(&world.db, user).await.unwrap().len(), 1);
+        assert_eq!(
+            store::for_app(&world.db, user, uuid::Uuid::nil())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // The server `main` goes away, and comes back.
         sqlx::query("UPDATE agents SET status = 'OFFLINE' WHERE id = $1")

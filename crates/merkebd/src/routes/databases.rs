@@ -8,6 +8,7 @@ use crate::auth::{AgentAuth, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::apps;
 use crate::repo::databases::{self, Stored};
+use crate::routes::apps::{Need, owned_app, permit};
 use crate::routes::servers;
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
@@ -77,10 +78,19 @@ pub fn variables(state: &AppState, stored: &Stored) -> Result<Vec<(&'static str,
     ))
 }
 
-async fn owned(state: &AppState, user: &AuthUser, name: &str) -> ApiResult<Stored> {
-    databases::find(&state.db, user.id, name)
+/// Whether the user's part in a database goes as far as `need`.
+async fn allowed(state: &AppState, user: &AuthUser, stored: &Stored, need: Need) -> ApiResult<()> {
+    let (role, team) = crate::repo::teams::role_for_database(&state.db, stored.id, user.id).await?;
+    permit(role.as_deref(), need, &stored.name, team.as_deref())
+}
+
+/// A database the user has a part in, as its owner or through its team.
+async fn owned(state: &AppState, user: &AuthUser, name: &str, need: Need) -> ApiResult<Stored> {
+    let stored = databases::find(&state.db, user.id, name)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("No database named '{name}'")))
+        .ok_or_else(|| ApiError::not_found(format!("No database named '{name}'")))?;
+    allowed(state, user, &stored, need).await?;
+    Ok(stored)
 }
 
 /// Replace the processes of the apps connected to a database, so they see a
@@ -99,6 +109,7 @@ async fn attach_app(
     stored: &Stored,
     app_id: Uuid,
 ) -> ApiResult<()> {
+    owned_app(state, app_id, user, Need::Change).await?;
     let agent = apps::agent_of(&state.db, app_id, user.id)
         .await
         .map_err(|e| match e {
@@ -143,6 +154,7 @@ pub async fn create(
     };
 
     if let Some(existing) = databases::find(&state.db, user.id, &name).await? {
+        allowed(&state, &user, &existing, Need::Change).await?;
         if body.engine.is_some() && existing.engine != engine {
             return Err(ApiError::conflict(format!(
                 "The database '{name}' is a {} one, not {}. Give the new one another name.",
@@ -177,6 +189,9 @@ pub async fn create(
         )));
     }
 
+    if let Some(app_id) = body.app {
+        owned_app(&state, app_id, &user, Need::Change).await?;
+    }
     let agent_id = match (body.app, body.server.as_deref().map(str::trim)) {
         (Some(app_id), _) => apps::agent_of(&state.db, app_id, user.id)
             .await
@@ -195,6 +210,8 @@ pub async fn create(
     let id = databases::create_with(&state.db, user.id, agent_id, &name, engine, &sealed).await?;
     if let Some(app_id) = body.app {
         databases::attach(&state.db, id, app_id).await?;
+        // Made for an app of a team, it is the team's too.
+        crate::repo::teams::database_follows_app(&state.db, id, app_id).await?;
     }
     state.notify_agents();
     Ok(HttpResponse::Created().json(databases::get(&state.db, id).await?))
@@ -206,7 +223,7 @@ pub async fn get(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Look).await?;
     Ok(HttpResponse::Ok().json(databases::get(&state.db, stored.id).await?))
 }
 
@@ -216,7 +233,7 @@ pub async fn get_url(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Change).await?;
     let url = url(&state, &stored).map_err(ApiError::internal)?;
     Ok(HttpResponse::Ok().json(DatabaseUrl { url }))
 }
@@ -228,7 +245,7 @@ pub async fn delete(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Own).await?;
     if databases::restore_pending(&state.db, stored.id).await? {
         return Err(ApiError::conflict(format!(
             "A restore of '{}' is under way. Delete the database when it has finished.",
@@ -253,7 +270,7 @@ pub async fn attach(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, app_id) = path.into_inner();
-    let stored = owned(&state, &user, &name).await?;
+    let stored = owned(&state, &user, &name, Need::Change).await?;
     attach_app(&state, &user, &stored, app_id).await?;
     apps::restart_if_running(&state.db, app_id).await?;
     state.notify_agents();
@@ -267,7 +284,7 @@ pub async fn detach(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, app_id) = path.into_inner();
-    let stored = owned(&state, &user, &name).await?;
+    let stored = owned(&state, &user, &name, Need::Change).await?;
     if databases::detach(&state.db, stored.id, app_id).await? == 0 {
         return Err(ApiError::not_found(format!(
             "That app is not connected to '{name}'"
@@ -368,7 +385,7 @@ pub async fn list_backups(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Look).await?;
     Ok(HttpResponse::Ok().json(databases::backups(&state.db, stored.id).await?))
 }
 
@@ -378,7 +395,7 @@ pub async fn request_backup(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Change).await?;
     must_be_ready(&stored)?;
     if databases::count_backups(&state.db, stored.id, database::MANUAL).await? >= MAX_MANUAL {
         return Err(ApiError::conflict(format!(
@@ -401,7 +418,7 @@ pub async fn upload_backup(
     path: web::Path<String>,
     payload: web::Payload,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Change).await?;
     must_be_ready(&stored)?;
     let id = databases::add_backup(
         &state.db,
@@ -435,8 +452,9 @@ async fn owned_backup(
     user: &AuthUser,
     name: &str,
     id: Uuid,
+    need: Need,
 ) -> ApiResult<(Stored, shared::database::BackupInfo)> {
-    let stored = owned(state, user, name).await?;
+    let stored = owned(state, user, name, need).await?;
     let backup = databases::backup_of(&state.db, stored.id, id)
         .await?
         .ok_or_else(|| ApiError::not_found("Backup not found"))?;
@@ -450,7 +468,7 @@ pub async fn get_backup(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, id) = path.into_inner();
-    let (_, backup) = owned_backup(&state, &user, &name, id).await?;
+    let (_, backup) = owned_backup(&state, &user, &name, id, Need::Look).await?;
     Ok(HttpResponse::Ok().json(backup))
 }
 
@@ -461,7 +479,7 @@ pub async fn download_backup(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, id) = path.into_inner();
-    let (stored, backup) = owned_backup(&state, &user, &name, id).await?;
+    let (stored, backup) = owned_backup(&state, &user, &name, id, Need::Change).await?;
     if backup.status != database::READY {
         return Err(ApiError::conflict("That backup is not finished"));
     }
@@ -478,7 +496,7 @@ pub async fn delete_backup(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, id) = path.into_inner();
-    let (stored, backup) = owned_backup(&state, &user, &name, id).await?;
+    let (stored, backup) = owned_backup(&state, &user, &name, id, Need::Own).await?;
     if databases::backup_in_use(&state.db, id).await? {
         return Err(ApiError::conflict(
             "A restore that is under way uses this backup. Delete it when the restore has finished.",
@@ -502,7 +520,8 @@ pub async fn request_restore(
     path: web::Path<String>,
     body: web::Json<RestoreRequest>,
 ) -> ApiResult<HttpResponse> {
-    let (stored, backup) = owned_backup(&state, &user, &path.into_inner(), body.backup).await?;
+    let (stored, backup) =
+        owned_backup(&state, &user, &path.into_inner(), body.backup, Need::Change).await?;
     must_be_ready(&stored)?;
     if backup.status != database::READY {
         return Err(ApiError::conflict("That backup is not finished"));
@@ -545,7 +564,7 @@ pub async fn get_restore(
     path: web::Path<(String, Uuid)>,
 ) -> ApiResult<HttpResponse> {
     let (name, id) = path.into_inner();
-    let stored = owned(&state, &user, &name).await?;
+    let stored = owned(&state, &user, &name, Need::Look).await?;
     let restore = databases::restore_of(&state.db, stored.id, id)
         .await?
         .ok_or_else(|| ApiError::not_found("Restore not found"))?;
@@ -753,7 +772,7 @@ pub async fn cancel_restore(
     user: AuthUser,
     path: web::Path<String>,
 ) -> ApiResult<HttpResponse> {
-    let stored = owned(&state, &user, &path.into_inner()).await?;
+    let stored = owned(&state, &user, &path.into_inner(), Need::Change).await?;
     if !databases::restore_pending(&state.db, stored.id).await? {
         return Err(ApiError::not_found(format!(
             "No restore of '{}' is waiting or under way",

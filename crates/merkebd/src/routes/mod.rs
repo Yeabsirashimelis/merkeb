@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod offsite;
 pub mod servers;
 pub mod settings;
+pub mod teams;
 
 use actix_web::{HttpResponse, web};
 
@@ -57,6 +58,20 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/servers/{name}/access/{username}",
             web::delete().to(accounts::revoke_access),
         )
+        .route("/teams", web::get().to(teams::list))
+        .route("/teams", web::post().to(teams::create))
+        .route("/teams/{name}", web::get().to(teams::get))
+        .route("/teams/{name}", web::delete().to(teams::delete))
+        .route(
+            "/teams/{name}/members/{username}",
+            web::put().to(teams::set_member),
+        )
+        .route(
+            "/teams/{name}/members/{username}",
+            web::delete().to(teams::remove_member),
+        )
+        .route("/apps/{id}/team", web::put().to(teams::share_app))
+        .route("/apps/{id}/team", web::delete().to(teams::unshare_app))
         // Servers
         .route("/audit", web::get().to(accounts::audit))
         .route("/offsite", web::get().to(offsite::status))

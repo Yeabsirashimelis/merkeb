@@ -16,12 +16,12 @@ mod ssh;
 use crate::api::ApiFailure;
 use crate::cli::{
     AlertAction, Commands, DbAction, DomainAction, EnvAction, JobAction, OffsiteAction,
-    PreviewAction, SecretAction, ServerAction, TokenAction, UserAction, parse_cli,
+    PreviewAction, SecretAction, ServerAction, TeamAction, TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
     alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, forge_cmd,
     github_cmd, init, install_cmd, jobs_cmd, logs, metrics_cmd, offsite_cmd, preview_cmd,
-    secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
+    secret_cmd, server_cmd, team_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -108,6 +108,16 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Gitlab { branch, .. } => forge_cmd::gitlab(branch).await,
         Commands::Bitbucket { remove: true, .. } => forge_cmd::bitbucket_remove().await,
         Commands::Bitbucket { branch, .. } => forge_cmd::bitbucket(branch).await,
+        Commands::Team { action } => match action {
+            None | Some(TeamAction::List) => team_cmd::list().await,
+            Some(TeamAction::Create { name }) => team_cmd::create(name).await,
+            Some(TeamAction::Show { name }) => team_cmd::show(name).await,
+            Some(TeamAction::Add { team, user, role }) => team_cmd::add(team, user, role).await,
+            Some(TeamAction::Remove { team, user }) => team_cmd::remove(team, user).await,
+            Some(TeamAction::Delete { name }) => team_cmd::delete(name).await,
+            Some(TeamAction::Share { team }) => team_cmd::share(team).await,
+            Some(TeamAction::Unshare) => team_cmd::unshare().await,
+        },
         Commands::Preview { action } => match action {
             None | Some(PreviewAction::List) => preview_cmd::list().await,
             Some(PreviewAction::Delete { name, yes }) => preview_cmd::delete(name, yes).await,

@@ -133,14 +133,17 @@ pub async fn delivered(
     Ok(())
 }
 
-/// Who is told about an app: its owner, and administrators who asked to
-/// hear of everybody's apps.
-pub async fn for_app(db: &Db, owner: Uuid) -> Result<Vec<Uuid>, Error> {
+/// Who is told about an app: its owner, the members of the team it is
+/// in, and administrators who asked to hear of everybody's apps.
+pub async fn for_app(db: &Db, owner: Uuid, app_id: Uuid) -> Result<Vec<Uuid>, Error> {
     sqlx::query_scalar(
         "SELECT d.id FROM alert_destinations d JOIN users u ON u.id = d.user_id
-          WHERE d.user_id = $1 OR (d.everything = 1 AND u.is_admin = 1)",
+          WHERE d.user_id = $1 OR (d.everything = 1 AND u.is_admin = 1)
+             OR d.user_id IN (SELECT m.user_id FROM team_members m
+                                JOIN apps a ON a.team_id = m.team_id WHERE a.id = $2)",
     )
     .bind(owner)
+    .bind(app_id)
     .fetch_all(db)
     .await
 }
@@ -150,7 +153,9 @@ pub async fn for_server(db: &Db, agent_id: Uuid) -> Result<Vec<Uuid>, Error> {
     sqlx::query_scalar(
         "SELECT d.id FROM alert_destinations d JOIN users u ON u.id = d.user_id
           WHERE u.is_admin = 1
-             OR EXISTS (SELECT 1 FROM apps a WHERE a.user_id = d.user_id AND a.agent_id = $1)",
+             OR EXISTS (SELECT 1 FROM apps a WHERE a.agent_id = $1 AND (a.user_id = d.user_id
+                        OR a.team_id IN (SELECT team_id FROM team_members
+                                          WHERE user_id = d.user_id)))",
     )
     .bind(agent_id)
     .fetch_all(db)

@@ -57,6 +57,16 @@ pub fn describe(method: &str, path: &str) -> Option<String> {
         ("DELETE", ["offsite"]) => "stopped keeping copies outside the server".to_string(),
         ("GET", ["offsite", "key"]) => "read the recovery key".to_string(),
         ("GET", ["snapshot"]) => "downloaded a copy of the server's data".to_string(),
+        ("POST", ["teams"]) => "made the team {name}".to_string(),
+        ("DELETE", ["teams", team]) => format!("deleted the team '{team}'"),
+        ("PUT", ["teams", team, "members", user]) => {
+            format!("set what '{user}' is in the team '{team}'")
+        }
+        ("DELETE", ["teams", team, "members", user]) => {
+            format!("took '{user}' out of the team '{team}'")
+        }
+        ("PUT", ["apps", _, "team"]) => "put {app} into the team {name}".to_string(),
+        ("DELETE", ["apps", _, "team"]) => "took {app} out of its team".to_string(),
         ("POST", ["servers"]) => "added the server {name}".to_string(),
         ("DELETE", ["servers", server]) => format!("removed the server '{server}'"),
         ("POST", ["servers", server, "key"]) => {

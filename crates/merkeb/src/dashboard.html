@@ -334,7 +334,7 @@ function appsView(main) {
       el("td", null, badge(app.status), !app.server_online && el("div", { class: "note" }, "server offline")),
       el("td", null, app.release ? `v${app.release}` : "–"),
       el("td", null, app.domains.length ? address(app.domains[0]) : el("span", { class: "dim" }, "none")),
-      el("td", null, app.server || "–"))));
+      el("td", null, app.server || "–", app.team && el("div", { class: "note" }, `team ${app.team}`)))));
   });
 }
 
@@ -380,12 +380,17 @@ function appView(main, id, tab) {
   every(3000, async () => {
     app = await get(`/apps/${id}`);
     title.textContent = app.name;
+    // What one's part in an app of a team does not reach is not offered.
+    const role = app.role || "owner";
+    restart.hidden = power.hidden = role === "viewer";
+    remove.hidden = role !== "owner";
     state.replaceChildren(badge(app.status));
     message.replaceChildren(...(app.message ? [el("div", { class: "message" }, app.message)] : []));
     const fact = (name, value) => el("span", null, `${name} `, el("b", null, value));
     facts.replaceChildren(...[
       fact("Release", app.release ? `v${app.release}` : "none"),
       fact("Server", `${app.server || "none"}${app.server_online ? "" : " (offline)"}`),
+      app.team && fact("Team", role === "owner" ? app.team : `${app.team} (you are a ${role}; it is ${app.owner}'s)`),
       app.port && fact("Port", app.port),
       app.health && fact("Health", app.health),
       fact("Restarts", app.restarts),

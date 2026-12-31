@@ -111,6 +111,9 @@ to use the features listed as done.
       the servers they were let onto (`merkeb server grant`)
 - [x] Access tokens for scripts and CI (`merkeb token`)
 - [x] Deploying on every push to GitHub, set up by one command
+- [x] The same from GitLab (`merkeb gitlab`, also a GitLab of your own)
+      and Bitbucket (`merkeb bitbucket`): the deploy is added to the
+      pipeline that is there without changing anything else in it
 - [x] A preview of every pull request: the project deployed a second
       time beside its apps, with its own address, its own empty
       databases and the app's secrets, its address in a comment under

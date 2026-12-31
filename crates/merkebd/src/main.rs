@@ -5,6 +5,7 @@ mod auth;
 mod config;
 mod db;
 mod error;
+mod mesh;
 mod offsite;
 mod repo;
 mod routes;

@@ -2,7 +2,7 @@
 //! server. Caddy terminates HTTPS, obtaining certificates by itself, and
 //! forwards each domain to the port of its app.
 
-use shared::{AppSpec, DesiredState};
+use shared::{AppSpec, DesiredState, Mesh};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -26,11 +26,40 @@ pub struct Proxy {
     applied: Mutex<Option<String>>,
     /// What Caddy last refused, and when.
     refused: Mutex<Option<(String, Instant)>>,
+    /// What this server proves itself to the others with, as last stored.
+    trusted: Mutex<Option<Mesh>>,
 }
 
-/// The Caddy configuration for the given apps. Stopped apps and apps without
-/// domains get no entry.
-pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>) -> String {
+/// The files a server proves itself to the others with, where Caddy
+/// reads them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshFiles {
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+impl MeshFiles {
+    fn within(dir: &std::path::Path) -> Self {
+        let dir = dir.join("mesh");
+        Self {
+            ca: dir.join("ca.pem"),
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+        }
+    }
+
+    fn all_there(&self) -> bool {
+        [&self.ca, &self.cert, &self.key]
+            .iter()
+            .all(|path| path.is_file())
+    }
+}
+
+/// The Caddy configuration for the given apps. Stopped apps get no entry,
+/// and neither do apps nobody can ask for: those without domains that no
+/// other server sends requests to.
+pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>, mesh: Option<&MeshFiles>) -> String {
     // The port each app answers on right now: the one its running release
     // was started on, which during a deploy is not the one in its settings.
     let port_of = |spec: &AppSpec| {
@@ -39,17 +68,45 @@ pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>) -> String {
             .copied()
             .unwrap_or(spec.config.port)
     };
-    let by_name: HashMap<&str, i64> = specs
+    let serves = |spec: &&AppSpec| spec.desired == DesiredState::Running && !spec.config.worker;
+    // Where requests for an app go: to its port here, or, when other
+    // servers run it too, to all of them in turn.
+    let ways: HashMap<&str, Way> = specs
         .iter()
-        .map(|spec| (spec.name.as_str(), port_of(spec)))
-        .collect();
-    let mut sites: Vec<(&str, String)> = specs
-        .iter()
-        .filter(|spec| {
-            spec.desired == DesiredState::Running && !spec.domains.is_empty() && !spec.config.worker
+        .map(|spec| {
+            let shared = match mesh {
+                Some(mesh) if !spec.instance && !spec.peers.is_empty() && serves(&spec) => {
+                    Some((spec, mesh))
+                }
+                _ => None,
+            };
+            (
+                spec.name.as_str(),
+                Way {
+                    port: port_of(spec),
+                    // Nothing has answered here yet, or it was stopped:
+                    // the others take the requests alone meanwhile.
+                    here: routes.contains_key(&spec.app_id),
+                    shared,
+                },
+            )
         })
-        .map(|spec| (spec.name.as_str(), site(spec, port_of(spec), &by_name)))
         .collect();
+
+    let mut sites: Vec<(&str, String)> = Vec::new();
+    for spec in specs.iter().filter(serves) {
+        let way = &ways[spec.name.as_str()];
+        if !spec.instance && !spec.domains.is_empty() {
+            sites.push((spec.name.as_str(), site(spec, way, &ways)));
+        }
+        // What the first server asks for, here and on the others, under
+        // the app's name between servers.
+        if let Some(mesh) = mesh
+            && (spec.instance || (way.shared.is_some() && way.here))
+        {
+            sites.push((spec.name.as_str(), inner_site(spec, way.port, mesh)));
+        }
+    }
     sites.sort();
 
     let mut config =
@@ -61,15 +118,99 @@ pub fn render(specs: &[AppSpec], routes: &HashMap<Uuid, i64>) -> String {
     config
 }
 
-/// The site block of one app: its domains go to its port, except the paths
-/// other apps are mounted under, which go to theirs.
-fn site(spec: &AppSpec, port: i64, ports: &HashMap<&str, i64>) -> String {
+/// How one app is reached from this server.
+struct Way<'a> {
+    port: i64,
+    /// Whether a release of the app answers on this server.
+    here: bool,
+    /// Set when other servers run the app as well.
+    shared: Option<(&'a AppSpec, &'a MeshFiles)>,
+}
+
+impl Way<'_> {
+    /// The `reverse_proxy` of the app, each line starting with `indent`.
+    fn forward(&self, indent: &str) -> String {
+        let Some((spec, mesh)) = &self.shared else {
+            return format!("{indent}reverse_proxy 127.0.0.1:{}\n", self.port);
+        };
+        let inner = shared::inner_host(spec.app_id);
+        // This server first, through its own site for the app, so that
+        // every one is asked the same way.
+        let mut to: Vec<String> = Vec::new();
+        if self.here {
+            to.push("https://127.0.0.1:443".to_string());
+        }
+        for peer in &spec.peers {
+            to.push(match peer.contains(':') {
+                true => format!("https://[{peer}]:443"),
+                false => format!("https://{peer}:443"),
+            });
+        }
+        let lines = [
+            format!("reverse_proxy {} {{", to.join(" ")),
+            // The others know the app by its name between servers; the
+            // name it was asked for under travels beside it.
+            format!("\theader_up Host {inner}"),
+            "\theader_up X-Merkeb-Host {http.request.hostport}".to_string(),
+            "\tlb_policy round_robin".to_string(),
+            // A server that does not answer is passed over at once, and
+            // left alone for a while.
+            "\tlb_try_duration 5s".to_string(),
+            "\tlb_try_interval 250ms".to_string(),
+            "\tfail_duration 10s".to_string(),
+            // So is one whose app does not answer its own proxy.
+            "\tunhealthy_status 502".to_string(),
+            "\ttransport http {".to_string(),
+            format!("\t\ttls_server_name {inner}"),
+            format!(
+                "\t\ttls_client_auth {} {}",
+                mesh.cert.display(),
+                mesh.key.display()
+            ),
+            format!("\t\ttls_trusted_ca_certs {}", mesh.ca.display()),
+            "\t}".to_string(),
+            "}".to_string(),
+        ];
+        lines
+            .iter()
+            .map(|line| format!("{indent}{line}\n"))
+            .collect()
+    }
+}
+
+/// The site another server asks for an app under. It answers only one
+/// that shows a certificate of this merkeb, so what such a one says about
+/// who asked first is believed.
+fn inner_site(spec: &AppSpec, port: i64, mesh: &MeshFiles) -> String {
+    format!(
+        "# {name}, as the app's servers ask each other for it\n\
+         https://{inner} {{\n\
+         \ttls {cert} {key} {{\n\
+         \t\tclient_auth {{\n\
+         \t\t\tmode require_and_verify\n\
+         \t\t\ttrusted_ca_cert_file {ca}\n\
+         \t\t}}\n\
+         \t}}\n\
+         \treverse_proxy 127.0.0.1:{port} {{\n\
+         \t\theader_up Host {{http.request.header.X-Merkeb-Host}}\n\
+         \t\theader_up -X-Merkeb-Host\n\
+         \t\ttrusted_proxies 0.0.0.0/0 ::/0\n\
+         \t}}\n\
+         }}\n",
+        name = spec.name,
+        inner = shared::inner_host(spec.app_id),
+        cert = mesh.cert.display(),
+        key = mesh.key.display(),
+        ca = mesh.ca.display(),
+    )
+}
+
+/// The site block of one app: its domains go to the app, except the paths
+/// other apps are mounted under, which go to those.
+fn site(spec: &AppSpec, way: &Way, ways: &HashMap<&str, Way>) -> String {
     let domains = spec.domains.join(", ");
     if spec.mounts.is_empty() {
-        return format!(
-            "# {}\n{domains} {{\n\treverse_proxy 127.0.0.1:{port}\n}}\n",
-            spec.name
-        );
+        return format!("# {}\n{domains} {{\n{}}}\n", spec.name, way.forward("\t"));
     }
 
     let mut site = format!("# {}\n{domains} {{\n", spec.name);
@@ -80,17 +221,16 @@ fn site(spec: &AppSpec, port: i64, ports: &HashMap<&str, i64>) -> String {
         } else {
             String::new()
         };
+        let forward = match ways.get(mount.app.as_str()) {
+            Some(way) => way.forward("\t\t"),
+            None => format!("\t\treverse_proxy 127.0.0.1:{}\n", mount.port),
+        };
         site.push_str(&format!(
-            "\t# {}\n\t@mount{number} path {} {}/*\n\thandle @mount{number} {{\n{strip}\t\treverse_proxy 127.0.0.1:{}\n\t}}\n",
-            mount.app,
-            mount.path,
-            mount.path,
-            ports.get(mount.app.as_str()).copied().unwrap_or(mount.port)
+            "\t# {}\n\t@mount{number} path {} {}/*\n\thandle @mount{number} {{\n{strip}{forward}\t}}\n",
+            mount.app, mount.path, mount.path,
         ));
     }
-    site.push_str(&format!(
-        "\thandle {{\n\t\treverse_proxy 127.0.0.1:{port}\n\t}}\n}}\n"
-    ));
+    site.push_str(&format!("\thandle {{\n{}\t}}\n}}\n", way.forward("\t\t")));
     site
 }
 
@@ -101,7 +241,41 @@ impl Proxy {
             reload: reload.unwrap_or_else(|| DEFAULT_RELOAD.to_string()),
             applied: Mutex::new(None),
             refused: Mutex::new(None),
+            trusted: Mutex::new(None),
         }
+    }
+
+    /// Keep what this server proves itself to the others with where
+    /// Caddy reads it. The files stay when the control server cannot be
+    /// asked, so an app on several servers survives a restart without it.
+    pub fn trust(&self, mesh: Option<&Mesh>) -> Result<(), String> {
+        let Some(mesh) = mesh else { return Ok(()) };
+        if self.trusted.lock().unwrap().as_ref() == Some(mesh) {
+            return Ok(());
+        }
+        let files = MeshFiles::within(&self.dir);
+        let dir = files.ca.parent().unwrap_or(&self.dir).to_path_buf();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let owner = caddy_user();
+        for (path, content) in [
+            (&files.ca, &mesh.ca),
+            (&files.cert, &mesh.cert),
+            (&files.key, &mesh.key),
+        ] {
+            // The key is for the proxy and nobody else on this machine:
+            // an app that could read it could pass for a server.
+            crate::sandbox::write_private(path, content.as_bytes())
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            give(path, owner)?;
+        }
+        give(&dir, owner)?;
+        *self.trusted.lock().unwrap() = Some(mesh.clone());
+        Ok(())
+    }
+
+    fn mesh(&self) -> Option<MeshFiles> {
+        let files = MeshFiles::within(&self.dir);
+        files.all_there().then_some(files)
     }
 
     /// Write the configuration and reload Caddy when anything changed.
@@ -109,7 +283,7 @@ impl Proxy {
     /// is then put back to the last one Caddy accepted, so a later restart
     /// of Caddy still finds a configuration that works.
     pub async fn apply(&self, specs: &[AppSpec], routes: &HashMap<Uuid, i64>) -> Option<String> {
-        let config = render(specs, routes);
+        let config = render(specs, routes, self.mesh().as_ref());
         if self.applied.lock().unwrap().as_deref() == Some(config.as_str()) {
             return None;
         }
@@ -201,6 +375,43 @@ impl Proxy {
     }
 }
 
+/// The user Caddy runs as, where it has one of its own.
+#[cfg(unix)]
+fn caddy_user() -> Option<(u32, u32)> {
+    let users = std::fs::read_to_string("/etc/passwd").ok()?;
+    users.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == "caddy").then_some(())?;
+        fields.next()?;
+        Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+    })
+}
+#[cfg(not(unix))]
+fn caddy_user() -> Option<(u32, u32)> {
+    None
+}
+
+/// Hand a file to the user Caddy runs as. Where Caddy has no user of its
+/// own it runs as the one this agent does, and the file is right as it is.
+#[cfg(unix)]
+fn give(path: &std::path::Path, owner: Option<(u32, u32)>) -> Result<(), String> {
+    let Some((user, group)) = owner else {
+        return Ok(());
+    };
+    // Not a failure when this agent is not root: it was started by hand,
+    // and so was the Caddy beside it.
+    match std::os::unix::fs::chown(path, Some(user), Some(group)) {
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+            Err(format!("give {} to the proxy: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+#[cfg(not(unix))]
+fn give(_path: &std::path::Path, _owner: Option<(u32, u32)>) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +435,9 @@ mod tests {
             released: false,
             backup_first: None,
             more_backups_first: Vec::new(),
+            instance: false,
+            peers: Vec::new(),
+            spread: false,
         }
     }
 
@@ -240,7 +454,7 @@ mod tests {
             port: 4000,
             strip: false,
         }];
-        let config = render(&[web], &none());
+        let config = render(&[web], &none(), None);
         assert!(
             config.contains(
                 "shop.example.com {\n\t# api\n\t@mount0 path /api /api/*\n\thandle @mount0 {\n\t\treverse_proxy 127.0.0.1:4000\n\t}\n\thandle {\n\t\treverse_proxy 127.0.0.1:3000\n\t}\n}\n"
@@ -258,7 +472,7 @@ mod tests {
             port: 4000,
             strip: true,
         }];
-        let config = render(&[web], &none());
+        let config = render(&[web], &none(), None);
         assert!(
             config.contains(
                 "\thandle @mount0 {\n\t\turi strip_prefix /api\n\t\treverse_proxy 127.0.0.1:4000\n\t}\n"
@@ -279,7 +493,7 @@ mod tests {
         }];
         // Both were deployed again and now answer on spare ports.
         let routes = HashMap::from([(web.app_id, 20_001), (api.app_id, 20_002)]);
-        let config = render(&[web, api], &routes);
+        let config = render(&[web, api], &routes, None);
         assert!(
             config.contains("handle @mount0 {\n\t\treverse_proxy 127.0.0.1:20002"),
             "{config}"
@@ -292,6 +506,181 @@ mod tests {
             !config.contains(":3000") && !config.contains(":4000"),
             "{config}"
         );
+    }
+
+    fn mesh() -> MeshFiles {
+        MeshFiles {
+            ca: PathBuf::from("/m/ca.pem"),
+            cert: PathBuf::from("/m/cert.pem"),
+            key: PathBuf::from("/m/key.pem"),
+        }
+    }
+
+    #[test]
+    fn the_first_server_of_an_app_shares_its_requests_out() {
+        let mut web = spec("web", 3000, &["example.com"], DesiredState::Running);
+        web.spread = true;
+        let inner = shared::inner_host(web.app_id);
+
+        // Nobody else up: as an app on one server.
+        let alone = render(std::slice::from_ref(&web), &none(), Some(&mesh()));
+        assert_eq!(
+            alone,
+            render(std::slice::from_ref(&web), &none(), None),
+            "{alone}"
+        );
+        assert!(alone.contains("example.com {\n\treverse_proxy 127.0.0.1:3000\n}"));
+
+        web.peers = vec!["10.0.0.7".to_string(), "2001:db8::7".to_string()];
+        // Before anything answers here, the others take the requests.
+        let early = render(std::slice::from_ref(&web), &none(), Some(&mesh()));
+        assert!(
+            early.contains(
+                "example.com {\n\treverse_proxy https://10.0.0.7:443 https://[2001:db8::7]:443 {\n"
+            ),
+            "{early}"
+        );
+        assert!(!early.contains(&format!("https://{inner} {{")), "{early}");
+        let live = HashMap::from([(web.app_id, 3000)]);
+        let config = render(std::slice::from_ref(&web), &live, Some(&mesh()));
+        // Itself and the others, each asked the same way.
+        assert!(
+            config.contains(
+                "example.com {\n\treverse_proxy https://127.0.0.1:443 https://10.0.0.7:443 https://[2001:db8::7]:443 {\n"
+            ),
+            "{config}"
+        );
+        for line in [
+            format!("\t\theader_up Host {inner}\n"),
+            "\t\theader_up X-Merkeb-Host {http.request.hostport}\n".to_string(),
+            "\t\tlb_policy round_robin\n".to_string(),
+            "\t\tunhealthy_status 502\n".to_string(),
+            format!("\t\t\ttls_server_name {inner}\n"),
+            "\t\t\ttls_client_auth /m/cert.pem /m/key.pem\n".to_string(),
+            "\t\t\ttls_trusted_ca_certs /m/ca.pem\n".to_string(),
+        ] {
+            assert!(
+                config.contains(&line),
+                "{line:?} is missing from:\n{config}"
+            );
+        }
+        // And its own site for what it asks itself, which goes to the app.
+        assert!(
+            config.contains(&format!(
+                "https://{inner} {{\n\ttls /m/cert.pem /m/key.pem {{\n\t\tclient_auth {{\n\t\t\tmode require_and_verify\n\t\t\ttrusted_ca_cert_file /m/ca.pem\n\t\t}}\n\t}}\n\treverse_proxy 127.0.0.1:3000 {{\n\t\theader_up Host {{http.request.header.X-Merkeb-Host}}\n\t\theader_up -X-Merkeb-Host\n\t\ttrusted_proxies 0.0.0.0/0 ::/0\n\t}}\n}}\n"
+            )),
+            "{config}"
+        );
+        // Braces pair up: Caddy is given something it can read.
+        assert_eq!(config.matches('{').count(), config.matches('}').count());
+
+        // Without the files to prove itself with, it keeps to itself.
+        let unproven = render(std::slice::from_ref(&web), &none(), None);
+        assert!(
+            unproven.contains("\treverse_proxy 127.0.0.1:3000\n"),
+            "{unproven}"
+        );
+        assert!(!unproven.contains("merkeb.internal"), "{unproven}");
+
+        // Stopped, it has no site of either kind.
+        web.desired = DesiredState::Stopped;
+        let stopped = render(&[web], &none(), Some(&mesh()));
+        assert!(!stopped.contains("example.com") && !stopped.contains("merkeb.internal"));
+    }
+
+    #[test]
+    fn another_server_of_an_app_answers_only_its_first() {
+        let mut web = spec("web", 3000, &[], DesiredState::Running);
+        web.instance = true;
+        web.spread = true;
+        let inner = shared::inner_host(web.app_id);
+        let routes = HashMap::from([(web.app_id, 20004)]);
+
+        let config = render(std::slice::from_ref(&web), &routes, Some(&mesh()));
+        assert!(
+            config.contains(&format!("https://{inner} {{\n")),
+            "{config}"
+        );
+        assert!(config.contains("mode require_and_verify"), "{config}");
+        // On the port the release that runs was started on.
+        assert!(
+            config.contains("\treverse_proxy 127.0.0.1:20004 {\n"),
+            "{config}"
+        );
+        assert_eq!(config.matches("reverse_proxy").count(), 1, "{config}");
+
+        // Nothing to prove itself with yet: nothing is opened.
+        assert!(!render(std::slice::from_ref(&web), &routes, None).contains("reverse_proxy"));
+        // A worker takes no requests on any server.
+        web.config.worker = true;
+        assert!(!render(&[web], &routes, Some(&mesh())).contains("reverse_proxy"));
+    }
+
+    #[test]
+    fn an_app_mounted_under_another_is_shared_out_too() {
+        let mut web = spec("web", 3000, &["example.com"], DesiredState::Running);
+        let mut api = spec("api", 4000, &[], DesiredState::Running);
+        api.spread = true;
+        api.peers = vec!["10.0.0.7".to_string()];
+        web.mounts = vec![shared::Mount {
+            path: "/api".to_string(),
+            app: "api".to_string(),
+            port: 4000,
+            strip: false,
+        }];
+        let inner = shared::inner_host(api.app_id);
+        let live = HashMap::from([(api.app_id, 4000)]);
+        let config = render(&[web, api], &live, Some(&mesh()));
+        assert!(
+            config.contains(
+                "\thandle @mount0 {\n\t\treverse_proxy https://127.0.0.1:443 https://10.0.0.7:443 {\n"
+            ),
+            "{config}"
+        );
+        assert!(
+            config.contains(&format!("\t\t\t\ttls_server_name {inner}\n")),
+            "{config}"
+        );
+        // The app that is on one server is reached as before.
+        assert!(
+            config.contains("\thandle {\n\t\treverse_proxy 127.0.0.1:3000\n\t}"),
+            "{config}"
+        );
+        assert!(config.contains(&format!("https://{inner} {{")), "{config}");
+        assert_eq!(config.matches('{').count(), config.matches('}').count());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_server_proves_itself_with_is_kept_for_the_proxy_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("merkeb-mesh-{}", Uuid::new_v4()));
+        let proxy = Proxy::new(dir.clone(), Some("true".to_string()));
+        assert_eq!(proxy.mesh(), None);
+        proxy.trust(None).unwrap();
+        assert_eq!(proxy.mesh(), None);
+        let given = Mesh {
+            ca: "ca".to_string(),
+            cert: "cert".to_string(),
+            key: "key".to_string(),
+        };
+        proxy.trust(Some(&given)).unwrap();
+        let files = proxy.mesh().expect("the files are there");
+        assert_eq!(std::fs::read_to_string(&files.key).unwrap(), "key");
+        assert_eq!(std::fs::read_to_string(&files.ca).unwrap(), "ca");
+        let mode = std::fs::metadata(&files.key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // They outlast the agent: one started again finds them.
+        assert_eq!(Proxy::new(dir.clone(), None).mesh(), Some(files));
+        // Caddy does not take them for configuration.
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|e| e != "caddy")
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -322,6 +711,7 @@ mod tests {
                 worker,
             ],
             &none(),
+            None,
         );
 
         assert!(

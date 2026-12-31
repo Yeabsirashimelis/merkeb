@@ -201,7 +201,9 @@ pub async fn app_for_agent(
 ) -> Result<Option<Uuid>, Error> {
     let row = sqlx::query(
         "SELECT r.app_id FROM releases r JOIN apps a ON a.id = r.app_id
-         WHERE r.id = $1 AND a.agent_id = $2 AND r.ready = 1",
+         WHERE r.id = $1 AND r.ready = 1
+           AND (a.agent_id = $2 OR EXISTS (SELECT 1 FROM app_instances i
+                                             WHERE i.app_id = a.id AND i.agent_id = $2))",
     )
     .bind(release_id)
     .bind(agent_id)
@@ -225,6 +227,8 @@ pub async fn prune(db: &Db, app_id: Uuid, keep: i64) -> Result<Vec<Uuid>, Error>
              SELECT r.id, r.version FROM releases r JOIN apps a ON a.id = r.app_id
              WHERE r.app_id = $1 AND r.ready = 1
                AND (a.current_release_id IS NULL OR a.current_release_id != r.id)
+               AND r.id NOT IN (SELECT release_id FROM app_instances
+                                 WHERE app_id = $1 AND release_id IS NOT NULL)
              ORDER BY r.version DESC LIMIT -1 OFFSET $2
          )
          UNION

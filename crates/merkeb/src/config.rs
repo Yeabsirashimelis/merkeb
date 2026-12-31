@@ -47,6 +47,10 @@ pub struct MerkebConfig {
     /// Server the app was first deployed to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// Other servers the app runs on as well. Requests come in at the
+    /// first server, which shares them out between itself and these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<String>,
     /// HTTP path that answers 2xx when the app is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_path: Option<String>,
@@ -294,6 +298,7 @@ const SETTINGS: &[&str] = &[
     "dockerfile",
     "port",
     "server",
+    "also_on",
     "health_path",
     "stop_timeout",
     "start_timeout",
@@ -803,6 +808,7 @@ A_KEY = "one"
             dockerfile: Some("Dockerfile".to_string()),
             port: Some(3000),
             server: Some("main".to_string()),
+            also_on: vec!["second".to_string()],
             health_path: Some("/".to_string()),
             stop_timeout: Some(10),
             start_timeout: Some(60),

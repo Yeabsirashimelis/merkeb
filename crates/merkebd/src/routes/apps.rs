@@ -199,6 +199,93 @@ pub async fn create_app(
     Ok(HttpResponse::Created().json(app))
 }
 
+/// `PUT /apps/{id}/servers` — every server the app runs on. The first
+/// is the one it was created on: its address, its databases and its jobs
+/// are there, and it shares the requests out between itself and the
+/// others.
+pub async fn set_servers(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    req: HttpRequest,
+    path: web::Path<Uuid>,
+    body: web::Json<shared::SetServers>,
+) -> ApiResult<HttpResponse> {
+    let app_id = path.into_inner();
+    let mut wanted: Vec<String> = Vec::new();
+    for name in &body.servers {
+        let name = name.trim().to_string();
+        if !name.is_empty() && !wanted.contains(&name) {
+            wanted.push(name);
+        }
+    }
+    crate::audit::detail(&req, &wanted.join(", "));
+    let app = owned_app(&state, app_id, &user, Need::Change).await?;
+    let first = app
+        .server
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("The app is not on any server"))?;
+    if wanted.first() != Some(&first) {
+        return Err(ApiError::bad_request(format!(
+            "'{}' was created on the server '{first}', and that stays its first: its address is there. List '{first}' first, and the others after it.",
+            app.name
+        )));
+    }
+    let others = &wanted[1..];
+
+    // One at a time, so two changes cannot each add what the other refuses.
+    let _one = state.changes.lock().await;
+    let now = crate::repo::instances::servers(&state.db, app_id).await?;
+    let added: Vec<&String> = others
+        .iter()
+        .filter(|name| !now.iter().any(|(_, has)| has == *name))
+        .collect();
+    if !added.is_empty() {
+        if app.preview_of.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "'{}' is a preview, and a preview runs on the first server of its app only.",
+                app.name
+            )));
+        }
+        // A database of merkeb's answers on its own server and nowhere
+        // else: the app on another server would not reach it.
+        if let Some(database) = crate::repo::databases::names_for_app(&state.db, app_id)
+            .await?
+            .first()
+        {
+            return Err(ApiError::bad_request(format!(
+                "'{}' uses the database '{database}', which is on the server '{first}' and answers only there. An app with a database made by merkeb runs on one server; one whose database is elsewhere (its address in a secret) can run on several.",
+                app.name
+            )));
+        }
+        let agent = apps::agent_of(&state.db, app_id, user.id).await?;
+        if let Some(agent) = agent
+            && let Some(why) = crate::repo::agents::cannot_share(&state.db, agent).await?
+        {
+            return Err(ApiError::bad_request(why));
+        }
+    }
+    let mut add = Vec::new();
+    for name in added {
+        let server = servers::named(&state, &user, name).await?;
+        if let Some(why) = crate::repo::agents::cannot_share(&state.db, server.id).await? {
+            return Err(ApiError::bad_request(why));
+        }
+        add.push(server.id);
+    }
+    for id in add {
+        crate::repo::instances::add(&state.db, app_id, id).await?;
+    }
+    for (id, name) in &now {
+        if !others.contains(name) {
+            crate::repo::instances::remove(&state.db, app_id, *id).await?;
+        }
+    }
+    drop(_one);
+    state.notify_agents();
+    let app = owned_app(&state, app_id, &user, Need::Look).await?;
+    Ok(HttpResponse::Ok().json(app))
+}
+
 /// `GET /apps`
 pub async fn list_apps(state: web::Data<AppState>, user: AuthUser) -> ApiResult<HttpResponse> {
     Ok(HttpResponse::Ok().json(apps::list(&state.db, user.id).await?))

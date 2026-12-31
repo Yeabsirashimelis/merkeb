@@ -153,7 +153,11 @@ pub async fn for_server(db: &Db, agent_id: Uuid) -> Result<Vec<Uuid>, Error> {
     sqlx::query_scalar(
         "SELECT d.id FROM alert_destinations d JOIN users u ON u.id = d.user_id
           WHERE u.is_admin = 1
-             OR EXISTS (SELECT 1 FROM apps a WHERE a.agent_id = $1 AND (a.user_id = d.user_id
+             OR EXISTS (SELECT 1 FROM apps a
+                         WHERE (a.agent_id = $1 OR EXISTS (
+                                SELECT 1 FROM app_instances i
+                                 WHERE i.app_id = a.id AND i.agent_id = $1))
+                           AND (a.user_id = d.user_id
                         OR a.team_id IN (SELECT team_id FROM team_members
                                           WHERE user_id = d.user_id)))",
     )
@@ -237,6 +241,8 @@ pub async fn retry(db: &Db, id: i64, next_try: DateTime<Utc>) -> Result<(), Erro
 #[derive(Debug, Clone)]
 pub struct Watched {
     pub id: Uuid,
+    /// The server this is about, when it is not the app's first.
+    pub on: Option<Uuid>,
     pub owner: Uuid,
     pub name: String,
     pub server: String,
@@ -259,12 +265,21 @@ pub async fn watched(db: &Db) -> Result<Vec<Watched>, Error> {
     let rows = sqlx::query(
         "SELECT a.id, a.user_id, a.name, g.name AS server, a.desired, a.status, a.message,
                 a.serving, r.version AS release, a.restarts, a.alerted, a.alerted_restarts,
-                a.alerted_restart_at
+                a.alerted_restart_at, NULL AS at_server
            FROM apps a
            JOIN agents g ON g.id = a.agent_id
            LEFT JOIN releases r ON r.id = a.current_release_id
           WHERE g.status = 'ONLINE' AND a.reported_generation = a.generation
-            AND a.preview_of IS NULL",
+            AND a.preview_of IS NULL
+          UNION ALL
+         SELECT a.id, a.user_id, a.name, g.name AS server, i.desired, i.status, i.message,
+                i.serving, r.version AS release, i.restarts, i.alerted, i.alerted_restarts,
+                i.alerted_restart_at, i.agent_id AS at_server
+           FROM app_instances i
+           JOIN apps a ON a.id = i.app_id
+           JOIN agents g ON g.id = i.agent_id
+           JOIN releases r ON r.id = i.release_id
+          WHERE g.status = 'ONLINE'",
     )
     .fetch_all(db)
     .await?;
@@ -272,6 +287,7 @@ pub async fn watched(db: &Db) -> Result<Vec<Watched>, Error> {
         .map(|row| {
             Ok(Watched {
                 id: row.try_get("id")?,
+                on: row.try_get("at_server")?,
                 owner: row.try_get("user_id")?,
                 name: row.try_get("name")?,
                 server: row.try_get("server")?,
@@ -290,10 +306,15 @@ pub async fn watched(db: &Db) -> Result<Vec<Watched>, Error> {
 }
 
 /// Note what was said about an app.
-pub async fn set_alerted(db: &Db, app_id: Uuid, alerted: Option<&str>) -> Result<(), Error> {
-    sqlx::query("UPDATE apps SET alerted = $2 WHERE id = $1")
-        .bind(app_id)
+pub async fn set_alerted(db: &Db, app: &Watched, alerted: Option<&str>) -> Result<(), Error> {
+    let query = match app.on {
+        None => "UPDATE apps SET alerted = $2 WHERE id = $1 AND $3 IS NULL",
+        Some(_) => "UPDATE app_instances SET alerted = $2 WHERE app_id = $1 AND agent_id = $3",
+    };
+    sqlx::query(query)
+        .bind(app.id)
         .bind(alerted)
+        .bind(app.on)
         .execute(db)
         .await?;
     Ok(())
@@ -302,20 +323,29 @@ pub async fn set_alerted(db: &Db, app_id: Uuid, alerted: Option<&str>) -> Result
 /// Note how many restarts of an app are known, and when they were told of.
 pub async fn set_restarts(
     db: &Db,
-    app_id: Uuid,
+    app: &Watched,
     restarts: i64,
     told: Option<DateTime<Utc>>,
 ) -> Result<(), Error> {
-    sqlx::query(
-        "UPDATE apps SET alerted_restarts = $2,
-                alerted_restart_at = COALESCE($3, alerted_restart_at)
-          WHERE id = $1",
-    )
-    .bind(app_id)
-    .bind(restarts)
-    .bind(told)
-    .execute(db)
-    .await?;
+    let table = match app.on {
+        None => {
+            "UPDATE apps SET alerted_restarts = $2,
+                    alerted_restart_at = COALESCE($3, alerted_restart_at)
+              WHERE id = $1 AND $4 IS NULL"
+        }
+        Some(_) => {
+            "UPDATE app_instances SET alerted_restarts = $2,
+                    alerted_restart_at = COALESCE($3, alerted_restart_at)
+              WHERE app_id = $1 AND agent_id = $4"
+        }
+    };
+    sqlx::query(table)
+        .bind(app.id)
+        .bind(restarts)
+        .bind(told)
+        .bind(app.on)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
@@ -341,7 +371,8 @@ pub async fn watched_servers(db: &Db) -> Result<Vec<WatchedServer>, Error> {
         let id: Uuid = row.try_get("id")?;
         let status: String = row.try_get("status")?;
         let apps = sqlx::query_scalar(
-            "SELECT name FROM apps WHERE agent_id = $1 AND desired = 'RUNNING' ORDER BY name",
+            "SELECT name FROM apps WHERE desired = 'RUNNING' AND (agent_id = $1 OR id IN
+                (SELECT app_id FROM app_instances WHERE agent_id = $1)) ORDER BY name",
         )
         .bind(id)
         .fetch_all(db)

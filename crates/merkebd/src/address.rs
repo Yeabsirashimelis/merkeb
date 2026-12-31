@@ -75,6 +75,14 @@ pub async fn agent_address(peer: Option<IpAddr>, public_host: Option<&str>) -> O
     }
 }
 
+/// Where another server finds the one that connected from `peer`: there,
+/// private network or not. One on this machine connects over loopback,
+/// which is no address for anybody else.
+pub fn between_servers(peer: Option<IpAddr>) -> Option<String> {
+    let ip = peer?.to_canonical();
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+}
+
 /// Turn a host name or address into a public address, IPv4 when it has
 /// both.
 async fn resolve(host: &str) -> Option<String> {

@@ -122,6 +122,26 @@ pub fn print_app(app: &AppInfo) {
     if let Some(message) = &app.message {
         kv("Detail", message);
     }
+    // The servers it runs on besides the first, each with how it is there.
+    for instance in &app.instances {
+        let mut state = status_cell(instance.status, 0);
+        if !instance.online {
+            state.push_str(&dim("  (server offline; last known)"));
+        } else if instance.status == AppStatus::RUNNING && instance.serving != app.release {
+            // Still on the release before: the new one has not run on the
+            // first server yet, or is on its way here.
+            state.push_str(&dim(&format!(
+                "  (release v{})",
+                instance.serving.unwrap_or(0)
+            )));
+        }
+        if let Some(message) = &instance.message
+            && instance.status != AppStatus::RUNNING
+        {
+            state.push_str(&dim(&format!("  {message}")));
+        }
+        kv(&format!("On {}", instance.server), &state);
+    }
     if let Some(health) = &app.health {
         kv("Health", health);
     }
@@ -164,6 +184,15 @@ pub fn print_app(app: &AppInfo) {
 }
 
 /// The table shown by `merkeb apps`.
+/// The servers of an app in one cell: its first, and the others after it.
+fn servers_label(app: &AppInfo) -> String {
+    let mut label = server_label(app);
+    for instance in &app.instances {
+        label.push_str(&format!(" +{}", instance.server));
+    }
+    label
+}
+
 pub fn print_apps(apps: &[AppInfo]) {
     if apps.is_empty() {
         info("You have no apps yet.");
@@ -202,8 +231,8 @@ pub fn print_apps(apps: &[AppInfo]) {
                 6
             ),
             match &app.team {
-                Some(team) => format!("{}  {}", server_label(app), dim(&format!("team {team}"))),
-                None => server_label(app),
+                Some(team) => format!("{}  {}", servers_label(app), dim(&format!("team {team}"))),
+                None => servers_label(app),
             },
         );
     }
@@ -286,7 +315,16 @@ pub fn print_log(entry: &LogEntry) {
         "system" => cyan("sys"),
         _ => green("out"),
     };
-    println!("{} {tag} {}", dim(&time.to_string()), entry.message);
+    // An app on several servers: which of them said it.
+    match &entry.server {
+        Some(server) => println!(
+            "{} {tag} {} {}",
+            dim(&time.to_string()),
+            dim(&format!("[{server}]")),
+            entry.message
+        ),
+        None => println!("{} {tag} {}", dim(&time.to_string()), entry.message),
+    }
 }
 
 /// The env-var table shown by `merkeb env list`.

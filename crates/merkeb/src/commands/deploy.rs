@@ -48,6 +48,165 @@ struct Shared {
     restart: BTreeSet<Uuid>,
 }
 
+/// Have the app run on the servers `merkeb.toml` lists besides its first,
+/// and on no others.
+async fn place(client: &ApiClient, config: &MerkebConfig, app_id: Uuid) -> Result<()> {
+    // A preview runs beside its app's first server only.
+    if config::preview_label().is_some() {
+        return Ok(());
+    }
+    let app: AppInfo = client.get(&format!("/apps/{app_id}")).await?;
+    let first = app.server.clone().unwrap_or_default();
+    let mut wanted: Vec<String> = Vec::new();
+    for name in &config.also_on {
+        let name = name.trim();
+        if name == first {
+            continue;
+        }
+        if name.is_empty() {
+            bail!("`also_on` in merkeb.toml has an empty name in it.");
+        }
+        if !wanted.iter().any(|has| has == name) {
+            wanted.push(name.to_string());
+        }
+    }
+    let mut now: Vec<&str> = app
+        .instances
+        .iter()
+        .map(|instance| instance.server.as_str())
+        .collect();
+    let mut asked: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    now.sort_unstable();
+    asked.sort_unstable();
+    if now == asked {
+        return Ok(());
+    }
+    let added: Vec<&str> = asked
+        .iter()
+        .filter(|name| !now.contains(name))
+        .copied()
+        .collect();
+    let left: Vec<&str> = now
+        .iter()
+        .filter(|name| !asked.contains(name))
+        .copied()
+        .collect();
+    let mut servers = vec![first.clone()];
+    servers.extend(wanted.iter().cloned());
+    let _: AppInfo = client
+        .put(
+            &format!("/apps/{app_id}/servers"),
+            &shared::SetServers { servers },
+        )
+        .await
+        .map_err(|e| {
+            if is_not_found(&e) && !format!("{e:#}").contains("Server '") {
+                anyhow::anyhow!(
+                    "This server runs an older merkeb that cannot run an app on several servers yet. Upgrade it with `merkeb server upgrade user@host`, or take `also_on` out of merkeb.toml."
+                )
+            } else {
+                e
+            }
+        })?;
+    if !added.is_empty() {
+        output::info(&format!(
+            "{} now also runs on {}: '{first}' shares the requests out. A release goes there once it runs on '{first}'.",
+            app.name,
+            added.join(", ")
+        ));
+    }
+    if !left.is_empty() {
+        output::info(&format!(
+            "{} no longer runs on {}.",
+            app.name,
+            left.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// How long the other servers of an app are waited for after its first
+/// runs a release: each has to fetch it, build it and start it.
+const OTHERS_LIMIT: Duration = Duration::from_secs(900);
+
+/// Wait until the app's other servers run the release its first one
+/// runs, and say how each of them did.
+async fn wait_for_others(client: &ApiClient, app: &AppInfo) -> Result<()> {
+    if app.instances.is_empty() {
+        return Ok(());
+    }
+    let first = app.server.as_deref().unwrap_or("?");
+    output::info(&format!(
+        "Running on '{first}'. Waiting for {}…",
+        app.instances
+            .iter()
+            .map(|instance| format!("'{}'", instance.server))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let started = Instant::now();
+    let mut said: BTreeSet<String> = BTreeSet::new();
+    let mut failed: Vec<String> = Vec::new();
+    loop {
+        let app: AppInfo = client.get(&format!("/apps/{}", app.id)).await?;
+        for instance in &app.instances {
+            if said.contains(&instance.server) {
+                continue;
+            }
+            let reason = instance.message.as_deref().unwrap_or("no details");
+            let verdict = if !instance.online {
+                Some(Err(
+                    "is offline. The release starts there by itself when the server is back"
+                        .to_string(),
+                ))
+            } else if instance.status == AppStatus::RUNNING && instance.serving == app.release {
+                Some(Ok(()))
+            } else if matches!(instance.status, AppStatus::FAILED | AppStatus::CRASHED)
+                && instance.serving != app.release
+            {
+                Some(Err(format!("did not start the release: {reason}")))
+            } else {
+                None
+            };
+            match verdict {
+                Some(Ok(())) => {
+                    output::success(&format!("Running on '{}'", instance.server));
+                    said.insert(instance.server.clone());
+                }
+                Some(Err(why)) => {
+                    failed.push(format!("'{}' {why}", instance.server));
+                    said.insert(instance.server.clone());
+                }
+                None => {}
+            }
+        }
+        if said.len() >= app.instances.len() {
+            break;
+        }
+        if started.elapsed() > OTHERS_LIMIT {
+            for instance in &app.instances {
+                if !said.contains(&instance.server) {
+                    failed.push(format!(
+                        "'{}' is still not running it after {} minutes (last status: {})",
+                        instance.server,
+                        OTHERS_LIMIT.as_secs() / 60,
+                        instance.status
+                    ));
+                }
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "The release runs on '{first}', but {}.\n  '{first}' answers every request meanwhile. See `merkeb status` and `merkeb logs`.",
+        failed.join("; ")
+    );
+}
+
 /// Create the app on the server the first time this project is deployed.
 /// Returns its id and whether it was created just now.
 async fn ensure_app(
@@ -691,6 +850,7 @@ async fn prepare(
         options.new_app,
     )
     .await?;
+    place(client, &config, app_id).await?;
     if config.database.is_some() && db_cmd::ensure_for_app(client, &config, app_id, created).await?
     {
         shared.restart.insert(app_id);
@@ -945,6 +1105,7 @@ async fn release(
     output::info("Waiting for the app to start…");
     let app = wait_until_running(client, app_id, after).await?;
     if app.status == AppStatus::RUNNING {
+        wait_for_others(client, &app).await?;
         print_running(&app);
         check_address(client, &app).await;
     }

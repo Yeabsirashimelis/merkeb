@@ -226,6 +226,9 @@ mod tests {
             released: false,
             backup_first: None,
             more_backups_first: Vec::new(),
+            instance: false,
+            peers: Vec::new(),
+            spread: false,
         }
     }
 

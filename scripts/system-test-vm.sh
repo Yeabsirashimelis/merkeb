@@ -14,6 +14,9 @@ set -euo pipefail
 image="${1:?address of a cloud image (qcow2)}"
 here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
+# The address of this computer the machine's API is reached at. One that a
+# second machine reaches too, when the test is given one (API_ADDRESS).
+api="${API_ADDRESS:-127.0.0.1}"
 
 finish() {
     [ ! -f "$work/pid" ] || kill "$(cat "$work/pid")" 2>/dev/null || true
@@ -42,7 +45,7 @@ cloud-localds "$work/seed.iso" "$work/user-data" "$work/meta-data"
 qemu-system-x86_64 -enable-kvm -cpu host -m 3072 -smp 2 -display none \
     -drive "file=$work/disk.qcow2,if=virtio" \
     -drive "file=$work/seed.iso,if=virtio,format=raw" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8443-:8443" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:$api:8443-:8443" \
     -device virtio-net-pci,netdev=net0 \
     -serial "file:$work/console.log" -pidfile "$work/pid" -daemonize
 
@@ -76,7 +79,7 @@ if [ -n "${EXPECT_SELINUX:-}" ] && [ "$mode" != "$EXPECT_SELINUX" ]; then
 fi
 
 status=0
-TARGET=tester@127.0.0.1 SSH_PORT=2222 IDENTITY="$work/key" ADDRESS=127.0.0.1 \
+TARGET=tester@127.0.0.1 SSH_PORT=2222 IDENTITY="$work/key" ADDRESS="$api" \
     bash "$here/system-test.sh" || status=$?
 echo "── what SELinux refused during the test"
 on_vm 'sudo ausearch -m avc -ts boot 2>/dev/null | grep -c "^type=AVC" || true' || true

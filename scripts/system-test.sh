@@ -1657,6 +1657,10 @@ EOF
     inside "$SPREAD" m start || die "could not start the app"
     got="$(shared_out 2)" || die "after a start the two servers do not both answer: $got"
 
+    # On the second server it is a unit of its own, as on the first.
+    remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ." \
+        || die "the app has no unit of its own on the second server"
+
     # What it prints says which server printed it.
     inside "$SPREAD" m logs -n 300 || die "could not read the logs of the app"
     expect "[st-second] spread is up on $(remote2 'hostname')"
@@ -1675,8 +1679,6 @@ EOF
     sed -i.bak '/^also_on = /d' "$SPREAD/merkeb.toml" && rm -f "$SPREAD/merkeb.toml.bak"
     inside "$SPREAD" m deploy || die "the app could not be taken off the second server"
     expect "st-spread no longer runs on st-second"
-    remote2 "systemctl list-units --all --no-legend 'merkeb-app-$spread_id-*' | grep -q ." \
-        || die "the app has no unit of its own on the second server"
     gone=no
     for _ in $(seq 1 30); do
         if ! remote2 "grep -q '$inner {' /etc/merkeb/caddy/apps.caddy" \

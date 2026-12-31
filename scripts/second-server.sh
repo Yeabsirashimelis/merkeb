@@ -11,8 +11,9 @@
 #
 #   SECOND=root@$(cat DIR/address) SECOND_IDENTITY=DIR/key
 #
-# and with TARGET and ADDRESS at an address the container reaches this
-# computer at (the one of the docker0 interface), not at 127.0.0.1.
+# and with the first machine at an address the container reaches. With
+# PUBLISH set, as in 127.0.0.1:443:443, a port of the machine is opened
+# on this computer as well, for a first machine that reaches it there.
 # `scripts/second-server.sh DIR stop` removes the machine again.
 # Needs Docker, on Linux.
 set -euo pipefail
@@ -36,9 +37,11 @@ CMD ["/usr/lib/systemd/systemd"]
 DOCKERFILE
 docker build -q -t "$name" "$dir" >/dev/null
 docker rm -f "$name" >/dev/null 2>&1 || true
+publish=()
+[ -z "${PUBLISH:-}" ] || publish=(-p "$PUBLISH")
 docker run -d --name "$name" --hostname st-second-machine --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec \
-    -v /var/tmp "$name" >/dev/null
+    -v /var/tmp "${publish[@]}" "$name" >/dev/null
 
 rm -f "$dir/key" "$dir/key.pub"
 ssh-keygen -q -t ed25519 -N '' -f "$dir/key"

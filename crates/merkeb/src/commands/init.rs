@@ -69,6 +69,7 @@ pub fn config_from(dir: &Path, detected: Detected) -> Result<MerkebConfig> {
         database: detect::database(dir).map(str::to_string),
         mounts: None,
         env: (!detected.env.is_empty()).then_some(detected.env),
+        jobs: None,
     })
 }
 

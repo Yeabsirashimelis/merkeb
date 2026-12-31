@@ -103,7 +103,7 @@ pub async fn add(
         added.name, added.host, added.kind
     ));
     output::hint(&format!(
-        "It is told when one of {} goes down, did not start after a deploy, keeps being restarted, or is back, and when a server it runs on goes offline.",
+        "It is told when one of {} goes down, did not start after a deploy, keeps being restarted, or is back, when one of its scheduled jobs fails, and when a server it runs on goes offline.",
         scope(&added)
     ));
     output::hint(&format!(

@@ -210,6 +210,7 @@ fn validate_release(config: &ReleaseConfig) -> ApiResult<()> {
             "`start_timeout` must be between 5 and 3600 seconds",
         ));
     }
+    crate::routes::jobs::validate(config)?;
     if config.persist.len() > 32 {
         return Err(ApiError::bad_request("`persist` can list at most 32 paths"));
     }

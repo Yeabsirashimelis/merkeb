@@ -259,6 +259,12 @@ pub enum Commands {
         #[arg(long, default_value_t = 1)]
         hours: i64,
     },
+    /// The commands the app's server runs on a schedule, from [jobs.<name>]
+    /// in merkeb.toml: list them, run one now, see how its runs ended
+    Jobs {
+        #[command(subcommand)]
+        action: Option<JobAction>,
+    },
     /// List the releases kept on the server
     Releases,
     /// Go back to an earlier release without uploading anything
@@ -559,6 +565,26 @@ pub enum TokenAction {
     List,
     /// Remove a token. Whatever used it stops working
     Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobAction {
+    /// List the app's jobs, when each runs next and how it last ended
+    List,
+    /// Run a job now, beside its schedule, and wait for how it ends
+    Run {
+        name: String,
+        /// Do not wait for it to end
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Show how the last runs of a job ended
+    Runs {
+        name: String,
+        /// How many runs to show, up to the 100 that are kept
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: i64,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -9,6 +9,7 @@ pub mod env_cmd;
 pub mod github_cmd;
 pub mod init;
 pub mod install_cmd;
+pub mod jobs_cmd;
 pub mod logs;
 pub mod metrics_cmd;
 pub mod offsite_cmd;

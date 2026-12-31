@@ -72,10 +72,12 @@ pub async fn spec(
         }
     }
     let databases = crate::routes::databases::specs_for_agent(&state, agent.id).await?;
+    let job_requests = crate::repo::jobs::requests_for_agent(&state.db, agent.id).await?;
     Ok(HttpResponse::Ok().json(SpecResponse {
         revision,
         apps,
         databases,
+        job_requests,
     }))
 }
 
@@ -114,6 +116,38 @@ pub async fn report(
         crate::repo::metrics::record(&state.db, agent.id, usage, now).await?;
     }
     Ok(HttpResponse::Ok().json(serde_json::json!({ "applied": applied })))
+}
+
+/// `POST /agent/jobs/runs` — how a run of a scheduled job ended. Whoever
+/// is told about the app hears of one that failed.
+pub async fn job_run(
+    state: web::Data<AppState>,
+    agent: AgentAuth,
+    body: web::Json<shared::JobRunReport>,
+) -> ApiResult<HttpResponse> {
+    let mut report = body.into_inner();
+    if report.outcome.len() > 500 {
+        let mut cut = 500;
+        while !report.outcome.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        report.outcome.truncate(cut);
+    }
+    let added = crate::repo::jobs::record(&state.db, agent.id, &report).await?;
+    if added
+        && !report.ok
+        && let Some(app) = crate::repo::jobs::defined(&state.db, report.app_id).await?
+    {
+        let event = crate::alerts::Event::job_failed(
+            &app.name,
+            &app.server,
+            &report.job,
+            &report.outcome,
+            chrono::Utc::now(),
+        );
+        crate::alerts::tell_owner(&state.db, app.owner, &event).await?;
+    }
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "recorded": added })))
 }
 
 /// `POST /agent/logs` — a batch of output lines from the agent's apps.

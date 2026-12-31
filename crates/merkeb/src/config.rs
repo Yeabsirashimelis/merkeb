@@ -80,6 +80,23 @@ pub struct MerkebConfig {
     /// `${service.url}` for that of another service of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
+    /// Commands the server runs on a schedule, in the app's directory and
+    /// with its environment: `[jobs.cleanup]` with a `schedule` of five
+    /// cron fields in UTC and a `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<BTreeMap<String, JobConfig>>,
+}
+
+/// One scheduled job of `merkeb.toml`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JobConfig {
+    /// When it runs: `0 3 * * *` is every day at 03:00 UTC.
+    pub schedule: String,
+    pub command: String,
+    /// Seconds after which a run is stopped. An hour when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<i64>,
 }
 
 /// What answers a path of an app's address: `"/api" = "backend"`, or
@@ -142,7 +159,21 @@ impl MerkebConfig {
             flexible_port: false,
             // Worked out when the files are packed.
             source: None,
+            jobs: self.job_specs(),
         }
+    }
+
+    fn job_specs(&self) -> Vec<shared::JobSpec> {
+        self.jobs
+            .iter()
+            .flatten()
+            .map(|(name, job)| shared::JobSpec {
+                name: name.clone(),
+                schedule: job.schedule.trim().to_string(),
+                command: job.command.clone(),
+                timeout: job.timeout,
+            })
+            .collect()
     }
 
     /// The app id, or an error telling the user to deploy first.
@@ -202,6 +233,7 @@ const SETTINGS: &[&str] = &[
     "database",
     "mounts",
     "env",
+    "jobs",
 ];
 
 /// How many single-character changes turn `a` into `b`.
@@ -256,6 +288,26 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
         toml::from_str(content).with_context(|| format!("{CONFIG_FILE} is not valid"))?;
     if config.name.trim().is_empty() {
         bail!("`name` in {CONFIG_FILE} cannot be empty");
+    }
+    for (name, job) in config.jobs.iter().flatten() {
+        if !shared::job_name_ok(name) {
+            bail!(
+                "{CONFIG_FILE}: `{name}` cannot be the name of a job. Use lowercase letters, digits, - and _, at most 40, starting with a letter or a digit."
+            );
+        }
+        if job.command.trim().is_empty() {
+            bail!("{CONFIG_FILE}: the job `{name}` has an empty `command`");
+        }
+        if let Err(reason) = shared::schedule::Schedule::parse(&job.schedule) {
+            bail!("{CONFIG_FILE}: the `schedule` of the job `{name}` is not one: {reason}");
+        }
+        if let Some(timeout) = job.timeout
+            && !(1..=86_400).contains(&timeout)
+        {
+            bail!(
+                "{CONFIG_FILE}: the `timeout` of the job `{name}` is in seconds, from 1 to 86400 (a day)"
+            );
+        }
     }
     let serves_files = config
         .r#static
@@ -432,6 +484,70 @@ A_KEY = "one"
     }
 
     #[test]
+    fn jobs_are_read_and_checked() {
+        let config = parse_config(
+            "name = \"web\"\ncommand = \"node server.js\"\n\n[jobs.cleanup]\nschedule = \" 0 3 * * * \"\ncommand = \"node cleanup.js\"\n\n[jobs.mail]\nschedule = \"@hourly\"\ncommand = \"node mail.js\"\ntimeout = 120\n",
+        )
+        .unwrap();
+        let jobs = config.release_config().jobs;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].name, "cleanup");
+        assert_eq!(jobs[0].schedule, "0 3 * * *");
+        assert_eq!(jobs[0].command, "node cleanup.js");
+        assert_eq!(jobs[0].timeout, None);
+        assert_eq!(jobs[1].name, "mail");
+        assert_eq!(jobs[1].timeout, Some(120));
+        // No jobs: none are sent.
+        let plain = parse_config("name = \"web\"\ncommand = \"x\"\n").unwrap();
+        assert!(plain.release_config().jobs.is_empty());
+
+        let refused = |job: &str| {
+            format!(
+                "{:#}",
+                parse_config(&format!("name = \"web\"\ncommand = \"x\"\n\n{job}\n")).unwrap_err()
+            )
+        };
+        let said = refused("[jobs.cleanup]\nschedule = \"every night\"\ncommand = \"x\"");
+        assert!(
+            said.contains("the `schedule` of the job `cleanup` is not one")
+                && said.contains("five parts"),
+            "{said}"
+        );
+        let said = refused("[jobs.\"Clean Up\"]\nschedule = \"0 3 * * *\"\ncommand = \"x\"");
+        assert!(said.contains("cannot be the name of a job"), "{said}");
+        let said = refused("[jobs.a]\nschedule = \"0 3 * * *\"\ncommand = \" \"");
+        assert!(said.contains("empty `command`"), "{said}");
+        let said = refused("[jobs.a]\nschedule = \"0 3 * * *\"\ncommand = \"x\"\ntimeout = 0");
+        assert!(said.contains("`timeout` of the job `a`"), "{said}");
+        // A misspelt setting of a job is said, not ignored.
+        let said = refused("[jobs.a]\nshedule = \"0 3 * * *\"\ncommand = \"x\"");
+        assert!(said.contains("shedule"), "{said}");
+        let said = refused("[jobs.a]\ncommand = \"x\"");
+        assert!(said.contains("schedule"), "{said}");
+    }
+
+    #[test]
+    fn saving_keeps_the_jobs_and_what_is_written_about_them() {
+        let source = "name = \"web\"\ncommand = \"node server.js\"\n\n# Every night.\n[jobs.cleanup]\nschedule = \"0 3 * * *\"   # 03:00 UTC\ncommand = \"node cleanup.js\"\n\n[env]\nA = \"b\"\n";
+        let mut config = parse_config(source).unwrap();
+        config.id = Some("7f2c1e9a-4b4e-4b0e-9a55-6f0b1d2c3e4f".parse().unwrap());
+        config.server = Some("main".to_string());
+        let written = updated_text(Some(source), &config).unwrap();
+        assert_eq!(parse_config(&written).unwrap(), config);
+        for kept in [
+            "# Every night.",
+            "[jobs.cleanup]",
+            "schedule = \"0 3 * * *\"   # 03:00 UTC",
+            "[env]",
+        ] {
+            assert!(written.contains(kept), "lost {kept:?} in:\n{written}");
+        }
+        // A file written from nothing holds them too.
+        let fresh = updated_text(None, &config).unwrap();
+        assert_eq!(parse_config(&fresh).unwrap(), config);
+    }
+
+    #[test]
     fn every_setting_the_file_can_hold_is_known() {
         let full = MerkebConfig {
             name: "web".to_string(),
@@ -457,6 +573,14 @@ A_KEY = "one"
                 ("/files".to_string(), MountTo::new("files", true)),
             ])),
             env: Some(BTreeMap::from([("A".to_string(), "b".to_string())])),
+            jobs: Some(BTreeMap::from([(
+                "cleanup".to_string(),
+                JobConfig {
+                    schedule: "0 3 * * *".to_string(),
+                    command: "node cleanup.js".to_string(),
+                    timeout: Some(60),
+                },
+            )])),
         };
         let written: toml::Table = toml::to_string_pretty(&full).unwrap().parse().unwrap();
         let mut keys: Vec<&str> = written.keys().map(String::as_str).collect();

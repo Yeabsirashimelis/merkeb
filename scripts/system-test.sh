@@ -389,6 +389,157 @@ told '"event":"app_recovered"' 60
 [ "$(times_told '"event":"app_down"')" = "1" ] || die "the app going down was told more than once"
 [ "$(times_told '"event":"app_recovered"')" = "1" ] || die "the app coming back was told more than once"
 
+step "Scheduled jobs run when their time comes and when asked, and say when they fail"
+JOBS="$WORK/st-jobs"
+mkdir -p "$JOBS"
+cat > "$JOBS/server.py" <<'EOF'
+import http.server, os
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"jobs")
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$JOBS/job.py" <<'EOF'
+import os, sys, time
+
+what = sys.argv[1]
+print(
+    "job %s as %s word=%s port=%s root=%s here=%s"
+    % (
+        what,
+        os.environ.get("MERKEB_JOB"),
+        os.environ.get("WORD"),
+        os.environ.get("PORT"),
+        "yes" if os.getuid() == 0 else "no",
+        "yes" if os.path.exists("job.py") else "no",
+    ),
+    flush=True,
+)
+if what == "broken":
+    print("no luck today", file=sys.stderr, flush=True)
+    sys.exit(3)
+if what in ("slow", "long"):
+    time.sleep(900)
+EOF
+cat > "$JOBS/merkeb.toml" <<'EOF'
+name = "st-jobs"
+runtime = "system"
+command = "python3 server.py"
+port = 18088
+
+[env]
+WORD = "selam"
+
+[jobs.tick]
+schedule = "* * * * *"
+command = "python3 job.py tick"
+
+[jobs.report]
+schedule = "0 0 1 1 *"
+command = "python3 job.py report"
+
+[jobs.broken]
+schedule = "@yearly"
+command = "python3 job.py broken"
+
+[jobs.slow]
+schedule = "@yearly"
+command = "python3 job.py slow"
+timeout = 2
+
+[jobs.long]
+schedule = "@yearly"
+command = "python3 job.py long"
+EOF
+inside "$JOBS" m deploy || die "deploying the app with jobs failed"
+inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
+expect "tick"
+expect "* * * * *"
+expect "0 0 1 1 *"
+expect "never"
+
+# Asked for, it runs at once: in the release, as the app's own user and
+# with what the app has around it. What it writes is in the app's log.
+inside "$JOBS" m jobs run report || die "the job that was asked for did not run"
+expect "The job 'report' finished in"
+found=no
+for _ in $(seq 1 20); do
+    inside "$JOBS" m logs -n 200 >/dev/null || die "\`merkeb logs\` failed"
+    case "$said" in
+        *"job report as report word=selam port=18088 root=no here=yes"*) found=yes; break ;;
+    esac
+    sleep 2
+done
+[ "$found" = "yes" ] || die "what the job wrote is not in the log, or it ran as somebody else or somewhere else"
+expect "Job report: python3 job.py report"
+inside "$JOBS" m jobs runs report || die "\`merkeb jobs runs\` failed"
+expect "asked for"
+expect "finished in"
+
+# One that fails says so, here and where the alerts go.
+if inside "$JOBS" m jobs run broken; then die "a job that failed counted as fine"; fi
+expect "did not end well: exit code 3"
+told '"event":"job_failed"' 12
+told 'The job broken of st-jobs on'
+inside "$JOBS" m logs -n 200 >/dev/null || die "\`merkeb logs\` failed"
+expect "no luck today"
+
+# One that takes longer than it may is stopped, and nothing of it is left.
+if inside "$JOBS" m jobs run slow; then die "a job that ran out of time counted as fine"; fi
+expect "stopped after 2 s without finishing"
+gone=no
+for _ in $(seq 1 15); do
+    if ! remote "pgrep -f 'job[.]py slow' >/dev/null"; then gone=yes; break; fi
+    sleep 1
+done
+[ "$gone" = "yes" ] || die "the job that ran out of time is still running"
+
+if inside "$JOBS" m jobs run nothing; then die "a job that does not exist ran"; fi
+expect "st-jobs has no job named 'nothing'"
+
+# When its minute comes, it runs by itself.
+ran=no
+for _ in $(seq 1 45); do
+    inside "$JOBS" m jobs runs tick >/dev/null || die "\`merkeb jobs runs\` failed"
+    case "$said" in *"on time"*"finished in"*) ran=yes; break ;; esac
+    sleep 2
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ "$ran" = "yes" ] || die "the job that runs every minute did not run"
+# At the start of its minute, not some time into it.
+printf '%s\n' "$said" | grep "on time" | grep -Eq ':0[0-5]  ' || die "the job did not start as its minute began"
+inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
+expect "failed: exit code 3"
+
+# A stopped app's jobs wait.
+inside "$JOBS" m stop || die "could not stop the app with jobs"
+inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
+expect "app is stopped"
+if inside "$JOBS" m jobs run report; then die "a job of a stopped app ran"; fi
+expect "its jobs run only while it runs"
+inside "$JOBS" m start || die "could not start the app with jobs"
+for _ in $(seq 1 30); do
+    [ "$(answer 18088 /)" != "jobs" ] || break
+    sleep 1
+done
+[ "$(answer 18088 /)" = "jobs" ] || die "the app with jobs did not start again"
+
+# One that is still running when the agent is restarted, below.
+inside "$JOBS" m jobs run long --no-wait || die "could not ask for the long job"
+running=no
+for _ in $(seq 1 30); do
+    if remote "pgrep -f 'job[.]py long' >/dev/null"; then running=yes; break; fi
+    sleep 1
+done
+[ "$running" = "yes" ] || die "the long job did not start"
+
 step "Being told when a server goes offline, and when it is back"
 remote "systemctl stop merkeb-agent"
 told '"event":"server_offline"' 60
@@ -397,6 +548,17 @@ told 'Its apps cannot be watched until it is back'
 [ "$(answer 18087 /)" = "frail" ] || die "the app stopped with the agent"
 remote "systemctl start merkeb-agent"
 told '"event":"server_online"' 36
+# The job that was running when the agent went is not left running, and
+# is not forgotten: it is on record as stopped.
+found=no
+for _ in $(seq 1 30); do
+    inside "$JOBS" m jobs runs long >/dev/null || die "\`merkeb jobs runs\` failed"
+    case "$said" in *"stopped: the agent was restarted while it ran"*) found=yes; break ;; esac
+    sleep 2
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ "$found" = "yes" ] || die "the job that the agent's restart ended is not on record"
+if remote "pgrep -f 'job[.]py long' >/dev/null"; then die "a job outlived the restart of the agent"; fi
 [ "$(times_told '"event":"server_offline"')" = "1" ] || die "the server going offline was told more than once"
 # Nothing else was made of it: no app went down for it.
 [ "$(times_told '"event":"app_down"')" = "1" ] || die "an app was told to be down while only the agent was away"
@@ -439,6 +601,14 @@ name = "st-dash"
 runtime = "system"
 command = "python3 server.py"
 database = "postgres"
+
+[jobs.hello]
+schedule = "0 0 1 1 *"
+command = "echo hello from the job"
+
+[jobs.broken]
+schedule = "@yearly"
+command = "exit 3"
 EOF
     inside "$DASH" m deploy || die "deploying the dashboard's app failed"
     sed -i.bak 's/dash 1/dash 2/' "$DASH/server.py" && rm -f "$DASH/server.py.bak"
@@ -495,18 +665,38 @@ step "The apps come back after a restart while the control server is down"
 remote "systemctl stop merkebd merkeb-agent; systemctl stop 'merkeb-app-*' 2>/dev/null; systemctl start merkeb-agent"
 came_back=no
 for _ in $(seq 1 30); do
-    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ]; then
+    if [ "$(status_of 18081 /)" = "200" ] && [ "$(status_of 18082 /)" = "200" ] && [ "$(status_of 18088 /)" = "200" ]; then
         came_back=yes
         break
     fi
     sleep 1
 done
+if [ "$came_back" != "yes" ]; then
+    remote "systemctl start merkebd"
+    die "the apps did not start without the control server"
+fi
+# A job whose minute comes while the control server is away runs all the
+# same, and is on record once the server is back.
+minute="$(remote "date -u -d '+70 seconds' '+%Y-%m-%d %H:%M'")"
+for _ in $(seq 1 90); do
+    [ "$(remote "date -u '+%Y-%m-%d %H:%M:%S'")" \< "$minute:08" ] || break
+    sleep 2
+done
 remote "systemctl start merkebd"
-[ "$came_back" = "yes" ] || die "the apps did not start without the control server"
 for _ in $(seq 1 30); do
     if m whoami >/dev/null 2>&1; then break; fi
     sleep 1
 done
+found=no
+for _ in $(seq 1 30); do
+    if inside "$JOBS" m jobs runs tick >/dev/null; then
+        case "$said" in *"$minute:0"*) found=yes; break ;; esac
+    fi
+    sleep 2
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ "$found" = "yes" ] || die "the job of $minute, when the control server was away, is not on record"
+inside "$JOBS" m delete --yes || die "could not delete the app with jobs"
 
 # ── Who did what ───────────────────────────────────────────────────────────
 step "The audit trail"

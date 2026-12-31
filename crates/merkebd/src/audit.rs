@@ -68,6 +68,7 @@ pub fn describe(method: &str, path: &str) -> Option<String> {
         ("POST", ["apps", _, "stop"]) => "stopped {app}".to_string(),
         ("POST", ["apps", _, "restart"]) => "restarted {app}".to_string(),
         ("POST", ["apps", _, "rollback"]) => "rolled {app} back".to_string(),
+        ("POST", ["apps", _, "jobs", job, "run"]) => format!("ran the job '{job}' of {{app}}"),
         // The upload that follows is the deploy.
         ("POST", ["apps", _, "releases"]) => return None,
         ("PUT", ["apps", _, "releases", _, "artifact"]) => "deployed {app}".to_string(),

@@ -84,6 +84,10 @@ $ merkeb deploy
 - **Alerts** in Slack, Discord, Telegram, ntfy or at any webhook
   when an app goes down, a release does not start, or a server goes
   offline, and again when it is back: `merkeb alerts add`.
+- **Scheduled jobs**: commands of the app run on a cron schedule, on its
+  server and with its environment, from a few lines in `merkeb.toml`.
+  `merkeb jobs` shows how each run ended, and an alert says when one
+  failed.
 - **Static sites** served straight from the build output.
 - **Several servers and several users**. Each user sees only their own
   apps and databases, deploys only to the servers they were let onto, and
@@ -193,6 +197,7 @@ have 100 domains.
 | `merkeb status` | Status, health, release and URLs of this app |
 | `merkeb apps` | All your apps |
 | `merkeb logs [-f] [-n 200]` | Show output; `-f` keeps following |
+| `merkeb jobs` / `run name` / `runs name` | The app's scheduled jobs: when each runs next and how it last ended, run one now, the history of one |
 | `merkeb metrics [--hours 24]` | Memory and processor use over the last hour, or up to the week that is kept |
 | `merkeb restart` / `stop` / `start` | Control the app without uploading |
 | `merkeb releases` | Releases kept on the server |
@@ -240,6 +245,10 @@ worker = true                  # optional: a background worker with no port and 
 
 [env]
 NODE_ENV = "production"
+
+[jobs.cleanup]                 # optional: a command run on a schedule
+schedule = "0 3 * * *"         # every day at 03:00 UTC
+command = "node cleanup.js"
 ```
 
 A setting merkeb does not know is reported, with the one that was probably
@@ -327,6 +336,64 @@ encrypted secrets:
 files alone, and without a terminal (in CI) nothing is stored unless
 `--import-env` is given.
 
+### Scheduled jobs
+
+```toml
+[jobs.cleanup]
+schedule = "0 3 * * *"          # every day at 03:00 UTC
+command = "node scripts/cleanup.js"
+
+[jobs.reminders]
+schedule = "*/15 9-17 * * mon-fri"
+command = "python manage.py send_reminders"
+timeout = 600                   # optional: seconds a run may take; an hour when left out
+```
+
+A job is a command that the app's server runs when its time comes. It
+runs in the release that is serving, as the app's own user, with the
+app's environment (`[env]`, the secrets, `DATABASE_URL`) and
+`MERKEB_JOB` set to its name, so it can do what the app can: clean up
+rows, send mail, build a report. What it writes goes to the app's log.
+Jobs take effect with the next `merkeb deploy`.
+
+The schedule is the five fields of cron, in UTC: minute, hour, day of the
+month, month, day of the week. Each is `*`, a number, a range `1-5`, a
+list `0,30`, or any of those with a step `*/15`; months and weekdays may
+be named. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work
+too. A schedule that means nothing is refused when you deploy, with the
+reason.
+
+```console
+$ merkeb jobs
+  NAME       SCHEDULE (UTC)         NEXT RUN (UTC)    LAST RUN (UTC)    RESULT
+  cleanup    0 3 * * *              2026-03-02 03:00  2026-03-01 03:00  finished in 7 s
+  reminders  */15 9-17 * * mon-fri  2026-03-02 09:00  2026-02-27 17:45  failed: exit code 1
+
+$ merkeb jobs run cleanup
+  Running the job 'cleanup' of shop on its server…
+✔ The job 'cleanup' finished in 6 s.
+
+$ merkeb jobs runs reminders
+  STARTED (UTC)        RELEASE  HOW        RESULT
+  2026-02-27 17:45:00  v12      on time    failed: exit code 1
+  2026-02-27 17:30:00  v12      on time    finished in 2 s
+```
+
+- A run that ends with an error, runs out of time or could not be started
+  is on record as failed, and is told where your [alerts](#alerts) go.
+  `merkeb jobs run` ends with an error then too, so a script can rely on
+  it.
+- A job does not run twice at once: when its time comes while the run
+  before is still going, that run is left alone and the new one is on
+  record as not started.
+- Jobs run while the app runs. A stopped app's jobs wait, and a time that
+  passed meanwhile is not made up for.
+- The server keeps the time itself, so jobs run when the control server
+  cannot be reached, and their runs are on record once it is back. A run
+  that was going when the server's agent was restarted (an upgrade, a
+  reboot) is ended and on record as stopped.
+- The last 100 runs of each job are kept.
+
 ### What an app uses
 
 ```console
@@ -363,6 +430,7 @@ Give it the address of a webhook, and you are told there when
 - an app **stopped by itself and was started again** (at most once an
   hour for each app);
 - it is **running again**;
+- a run of a **scheduled job failed**;
 - a **server goes offline**, and when it is back.
 
 The kind of address is told from the address itself:
@@ -378,7 +446,8 @@ The kind of address is told from the address itself:
 `--format slack` (or `discord`, `telegram`, `ntfy`, `json`) says
 it for an address that does not tell, such as your own ntfy or Mattermost.
 The `event` is one of `app_down`, `release_failed`, `app_restarted`,
-`app_recovered`, `server_offline`, `server_online` and `test`.
+`app_recovered`, `job_failed`, `server_offline`, `server_online` and
+`test`.
 
 A test message is sent first, and the alert is added only when it arrived.
 Whoever has the address can post there, so it is asked for without being
@@ -407,7 +476,8 @@ $ merkeb dashboard
 - **Apps**: status, release, address and server of each; its output as it
   is written; its memory and processor use over the last hour, day or
   week; restart, stop, start and delete; its releases, and going back to
-  one; its domains and secrets.
+  one; its scheduled jobs, how their runs ended, and running one now;
+  its domains and secrets.
 - **Databases**: status, the apps that use each, its backups; back up now,
   put a backup back, delete.
 - **Servers**: which are online, what they run, when they were last heard.
@@ -859,6 +929,7 @@ Agent settings are in [agent.toml.example](agent.toml.example).
 - Databases are PostgreSQL, on the same server as the app.
 - One process per app, on one server: there is no scaling across servers.
 - An app with a fixed `port` is stopped before its new release starts.
+- Job schedules are in UTC, and a job runs on the app's one server.
 - App logs are kept for 7 days, and the newest 5000 lines per app.
 - The automatic addresses depend on sslip.io and share its certificate
   allowance; use your own domain for anything that matters.

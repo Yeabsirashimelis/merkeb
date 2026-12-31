@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod database;
 pub mod runtime;
+pub mod schedule;
 
 /// Header carrying the agent API key on every agent request.
 pub const AGENT_KEY_HEADER: &str = "X-Agent-Key";
@@ -346,6 +347,8 @@ pub struct ReleaseSettings {
     pub flexible_port: bool,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
 }
 
 impl ReleaseConfig {
@@ -358,6 +361,7 @@ impl ReleaseConfig {
             worker: self.worker,
             flexible_port: self.flexible_port,
             source: self.source.clone(),
+            jobs: self.jobs.clone(),
         }
     }
 
@@ -369,6 +373,7 @@ impl ReleaseConfig {
         self.worker = settings.worker;
         self.flexible_port = settings.flexible_port;
         self.source = settings.source;
+        self.jobs = settings.jobs;
     }
 }
 
@@ -425,6 +430,97 @@ pub struct ReleaseConfig {
     /// release again can tell, and leave the app alone.
     #[serde(default)]
     pub source: Option<String>,
+    /// Commands that are run on a schedule, beside the app.
+    #[serde(default)]
+    pub jobs: Vec<JobSpec>,
+}
+
+// ── Scheduled jobs ──────────────────────────────────────────────────────────
+
+/// How long a job may run when it does not say: an hour.
+pub const JOB_TIMEOUT_SECS: i64 = 3600;
+
+/// A command of an app that its server runs on a schedule, in the release
+/// that is serving and with the app's environment.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct JobSpec {
+    pub name: String,
+    /// Five cron fields, in UTC. See [`schedule`].
+    pub schedule: String,
+    pub command: String,
+    /// Seconds after which a run is stopped.
+    #[serde(default)]
+    pub timeout: Option<i64>,
+}
+
+/// Whether a job can be called this: it is written in commands, in the
+/// log and in addresses.
+pub fn job_name_ok(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+impl JobSpec {
+    pub fn timeout_secs(&self) -> i64 {
+        self.timeout.unwrap_or(JOB_TIMEOUT_SECS)
+    }
+}
+
+/// A run somebody asked for with `merkeb jobs run`.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct JobRequest {
+    pub id: Uuid,
+    pub app_id: Uuid,
+    pub job: String,
+}
+
+/// What an agent says when a run is over, or could not be made.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct JobRunReport {
+    pub app_id: Uuid,
+    pub job: String,
+    /// The request this run answers; `None` for a run on schedule.
+    #[serde(default)]
+    pub request: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub ok: bool,
+    /// How it ended, in words.
+    pub outcome: String,
+    pub release_version: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct JobRun {
+    pub id: i64,
+    pub job: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub ok: bool,
+    pub outcome: String,
+    pub release_version: i64,
+    pub request: Option<Uuid>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct JobInfo {
+    pub name: String,
+    pub schedule: String,
+    pub command: String,
+    pub timeout: i64,
+    /// When it runs next; `None` while the app is stopped.
+    pub next_run: Option<DateTime<Utc>>,
+    pub last: Option<JobRun>,
+    /// Whether a run that was asked for has not ended yet.
+    pub waiting: bool,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct JobStarted {
+    pub request: Uuid,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -563,6 +659,9 @@ pub struct SpecResponse {
     /// Databases this agent looks after.
     #[serde(default)]
     pub databases: Vec<database::DatabaseSpec>,
+    /// Runs of jobs that were asked for and are not reported yet.
+    #[serde(default)]
+    pub job_requests: Vec<JobRequest>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]

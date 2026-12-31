@@ -89,7 +89,7 @@ impl Kind {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Event {
     /// `app_down`, `release_failed`, `app_restarted`, `app_recovered`,
-    /// `server_offline`, `server_online` or `test`.
+    /// `job_failed`, `server_offline`, `server_online` or `test`.
     pub event: String,
     pub app: Option<String>,
     pub server: Option<String>,
@@ -99,6 +99,25 @@ pub struct Event {
 }
 
 impl Event {
+    /// A run of a scheduled job that did not end well.
+    pub fn job_failed(
+        app: &str,
+        server: &str,
+        job: &str,
+        outcome: &str,
+        at: DateTime<Utc>,
+    ) -> Self {
+        Event {
+            event: "job_failed".to_string(),
+            app: Some(app.to_string()),
+            server: Some(server.to_string()),
+            text: shortened(&format!(
+                "The job {job} of {app} on {server} failed: {outcome}. `merkeb logs` shows what it wrote."
+            )),
+            at,
+        }
+    }
+
     pub fn test(username: &str, at: DateTime<Utc>) -> Self {
         Event {
             event: "test".to_string(),
@@ -316,6 +335,18 @@ pub fn server_event(
         },
         !server.online,
     ))
+}
+
+/// Put what happened to an app in line for whoever is told about it.
+pub async fn tell_owner(db: &Db, owner: uuid::Uuid, event: &Event) -> Result<(), sqlx::Error> {
+    let to = store::for_app(db, owner).await?;
+    store::queue(
+        db,
+        &to,
+        &serde_json::to_string(event).unwrap_or_default(),
+        event.at,
+    )
+    .await
 }
 
 /// Look at every app and server, and put in line what there is to say.

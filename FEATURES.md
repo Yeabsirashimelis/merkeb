@@ -103,6 +103,10 @@ to use the features listed as done.
       (`merkeb dashboard`)
 - [x] Password changes, resets, and a limit on wrong guesses
 - [x] An audit record of every change (`merkeb audit`)
+- [x] Scheduled jobs: commands of an app run on a cron schedule on its
+      server, with a time limit, never two runs of one job at once, run
+      on request (`merkeb jobs run`), with the history of each and an
+      alert when one fails; kept running while the control server is away
 - [x] Alerts when an app goes down, a release does not start, an app
       keeps being restarted or a server goes offline, and when it is
       back: to Slack, Discord, Telegram, ntfy or any webhook, with
@@ -130,6 +134,5 @@ to use the features listed as done.
       certificate allowance
 - [ ] Teams and roles beyond administrator and user
 - [ ] Docker images as an alternative to running processes directly
-- [ ] Scheduled jobs
 - [ ] Several instances of one app, across servers
 - [ ] Log retention settings and log search

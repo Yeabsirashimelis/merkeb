@@ -48,6 +48,22 @@ pub struct Job<'a> {
     pub stop_timeout: Duration,
 }
 
+/// A command that is handed a file from outside merkeb, such as a dump
+/// somebody uploaded: what is in the file must not be able to do anything
+/// on this server.
+pub struct Guarded<'a> {
+    /// What the work is for. It is part of the unit's name.
+    pub id: Uuid,
+    pub command: &'a str,
+    pub env: &'a BTreeMap<String, String>,
+    /// Where the files that describe the unit are written.
+    pub run_dir: &'a Path,
+    /// The file the command reads on its standard input.
+    pub input: &'a Path,
+    /// How long the command may run.
+    pub limit: Duration,
+}
+
 /// How a command ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ended {
@@ -166,28 +182,109 @@ impl Launcher {
             &Uuid::new_v4().simple().to_string()[..8]
         );
         let (script, env_file) = Self::describe(job, &unit).await?;
+        let properties = self.properties(job, &env_file);
+        Self::relayed(&unit, job.run_dir, &script, properties).await
+    }
+
+    /// The `-p` settings of a command that is handed a file from outside:
+    /// it runs as a user that exists for this one run and owns nothing,
+    /// sees the system read-only, and reaches this machine's own
+    /// addresses and no other.
+    fn guard(&self, job: &Guarded<'_>, env_file: &Path) -> Vec<String> {
+        let mut properties = vec![
+            "WorkingDirectory=/".to_string(),
+            format!("EnvironmentFile={}", env_file.display()),
+            // Opened for the command: it could not open the file itself.
+            format!("StandardInput=file:{}", job.input.display()),
+            "DynamicUser=yes".to_string(),
+            "NoNewPrivileges=yes".to_string(),
+            "PrivateTmp=yes".to_string(),
+            "PrivateDevices=yes".to_string(),
+            "ProtectSystem=strict".to_string(),
+            "ProtectHome=yes".to_string(),
+            "ProtectKernelTunables=yes".to_string(),
+            "ProtectKernelModules=yes".to_string(),
+            "ProtectControlGroups=yes".to_string(),
+            // Shared memory outlives a process, and is everybody's.
+            "InaccessiblePaths=-/dev/shm".to_string(),
+            "InaccessiblePaths=-/dev/mqueue".to_string(),
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".to_string(),
+            "IPAddressDeny=any".to_string(),
+            "IPAddressAllow=localhost".to_string(),
+            "TasksMax=64".to_string(),
+            format!("RuntimeMaxSec={}", job.limit.as_secs().max(1)),
+            "TimeoutStopSec=5".to_string(),
+        ];
+        if self.systemd.is_some_and(|version| version >= 242) {
+            properties.push("RestrictSUIDSGID=yes".to_string());
+        }
+        if self.systemd.is_some_and(|version| version >= 247) {
+            properties.push("ProtectProc=invisible".to_string());
+        }
+        properties
+    }
+
+    /// Run a command that reads a file from outside merkeb, shut off from
+    /// everything on this server. Only where commands run in units.
+    pub async fn guarded(&self, job: &Guarded<'_>) -> Result<Step> {
+        if self.systemd.is_none() {
+            bail!("This server has no systemd to shut the command off with");
+        }
+        let unit = format!(
+            "merkeb-build-{}-{}",
+            job.id.simple(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        tokio::fs::create_dir_all(job.run_dir).await?;
+        // The command's user is nobody in particular: it finds its script
+        // and its pipes by being let through, not by owning anything.
+        sandbox::set(job.run_dir, 0, 0, 0o711)?;
+        let script = job.run_dir.join(format!("{unit}.sh"));
+        let env_file = job.run_dir.join(format!("{unit}.env"));
+        tokio::fs::write(&script, format!("{}\n", job.command)).await?;
+        let env = env_file_content(job.env);
+        let target = env_file.clone();
+        tokio::task::spawn_blocking(move || sandbox::write_private(&target, env.as_bytes()))
+            .await
+            .context("write task failed")??;
+        let properties = self.guard(job, &env_file);
+        let step = Self::relayed(&unit, job.run_dir, &script, properties).await;
+        // systemd has read it by the time the command runs or was refused.
+        if step.is_err() {
+            let _ = tokio::fs::remove_file(&env_file).await;
+        }
+        step
+    }
+
+    /// Start a unit whose output arrives on the pipes of the returned step.
+    async fn relayed(
+        unit: &str,
+        run_dir: &Path,
+        script: &Path,
+        properties: Vec<String>,
+    ) -> Result<Step> {
         // The step writes into two named pipes that it opens itself, and
         // the agent reads them. Handing systemd the agent's own pipes
         // (`systemd-run --pipe`) is refused where SELinux enforces.
-        let out = job.run_dir.join(format!("{unit}.out"));
-        let err = job.run_dir.join(format!("{unit}.err"));
-        let launcher = job.run_dir.join(format!("{unit}.run"));
+        let out = run_dir.join(format!("{unit}.out"));
+        let err = run_dir.join(format!("{unit}.err"));
+        let launcher = run_dir.join(format!("{unit}.run"));
         tokio::fs::write(
             &launcher,
             format!(
                 "exec >{} 2>{}\nexec /bin/sh {}\n",
                 quoted(&out),
                 quoted(&err),
-                quoted(&script)
+                quoted(script)
             ),
         )
         .await?;
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", RELAY, "sh"]).arg(&out).arg(&err);
         cmd.arg("systemd-run")
-            .args(["--wait", "--quiet", "--collect", "--unit", &unit])
+            .args(["--wait", "--quiet", "--collect", "--unit", unit])
             .args(["--slice", BUILDS_SLICE]);
-        for property in self.properties(job, &env_file) {
+        for property in properties {
             cmd.arg("-p").arg(property);
         }
         cmd.arg("--").arg("/bin/sh").arg(&launcher);
@@ -199,7 +296,7 @@ impl Launcher {
         let tree = ProcessTree::run(cmd).context("could not run systemd-run")?;
         Ok(Step {
             tree,
-            unit: Some(unit),
+            unit: Some(unit.to_string()),
         })
     }
 
@@ -386,6 +483,26 @@ pub struct Step {
 }
 
 impl Step {
+    /// What the step writes as errors, for the caller to read itself.
+    pub fn errors(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.tree.take_stderr()
+    }
+
+    /// Wait for the step to end. What it prints is dropped.
+    pub async fn ended(mut self) -> Result<std::process::ExitStatus> {
+        let printed = self.tree.take_stdout().map(|mut out| {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+            })
+        });
+        let status = self.tree.wait().await?;
+        if let Some(task) = printed {
+            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        }
+        self.unit = None;
+        Ok(status)
+    }
+
     /// Send the step's output to the app's log, wait for it to finish and
     /// say how it ended.
     pub async fn finish(mut self, logs: &LogSink, app_id: Uuid) -> Result<Ended> {
@@ -583,6 +700,49 @@ mod tests {
         assert!(content.contains("LINES=\"one\ntwo\"\n"));
         assert!(!content.contains("bad name"));
         assert!(!content.contains("1BAD"));
+    }
+
+    #[tokio::test]
+    async fn a_file_from_outside_is_read_by_nobody_with_nothing() {
+        let env = BTreeMap::new();
+        let job = Guarded {
+            id: Uuid::new_v4(),
+            command: "exec psql -f -",
+            env: &env,
+            run_dir: Path::new("/var/lib/merkeb/agent/database-run"),
+            input: Path::new("/var/lib/merkeb/agent/databases/x.dump"),
+            limit: Duration::from_secs(90),
+        };
+        let old = Launcher { systemd: Some(239) };
+        let properties = old.guard(&job, Path::new("/run/x.env"));
+        for needed in [
+            "DynamicUser=yes",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "InaccessiblePaths=-/dev/shm",
+            "IPAddressDeny=any",
+            "IPAddressAllow=localhost",
+            "RuntimeMaxSec=90",
+            "EnvironmentFile=/run/x.env",
+            "StandardInput=file:/var/lib/merkeb/agent/databases/x.dump",
+        ] {
+            assert!(properties.iter().any(|p| p == needed), "{needed}");
+        }
+        // It is never given a user of this server to run as.
+        assert!(!properties.iter().any(|p| p.starts_with("User=")));
+        // Settings an old systemd does not know would stop the unit.
+        assert!(!properties.iter().any(|p| p.starts_with("ProtectProc")));
+        assert!(!properties.iter().any(|p| p.starts_with("RestrictSUIDSGID")));
+        let new = Launcher { systemd: Some(252) };
+        let properties = new.guard(&job, Path::new("/run/x.env"));
+        assert!(properties.iter().any(|p| p == "ProtectProc=invisible"));
+        assert!(properties.iter().any(|p| p == "RestrictSUIDSGID=yes"));
+
+        // Without units there is nothing to shut the command off with.
+        assert!(Launcher::children().guarded(&job).await.is_err());
     }
 
     #[tokio::test]

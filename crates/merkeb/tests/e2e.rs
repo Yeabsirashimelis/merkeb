@@ -803,7 +803,7 @@ fn deploy_lifecycle_through_the_cli() {
         said.contains("'oracle', which is not a kind of database merkeb makes"),
         "{said}"
     );
-    assert!(said.contains("postgres, mysql, redis"), "{said}");
+    assert!(said.contains("postgres, mysql, mongodb, redis"), "{said}");
     fs::write(app_dir.join("merkeb.toml"), &before_database).unwrap();
     let out = platform.merkeb(&root, &["db", "create", "things", "--engine", "oracle"]);
     assert!(!out.status.success());
@@ -839,6 +839,19 @@ fn deploy_lifecycle_through_the_cli() {
     platform.ok(&root, &["db", "delete", "cache", "--yes"]);
     let out = platform.ok(&root, &["db", "list"]);
     assert!(!out.contains("cache"), "{out}");
+    // The same goes for MongoDB, which is a service of merkeb's own.
+    let out = platform.merkeb(&root, &["db", "create", "docs", "--engine", "mongo"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        said.contains("MongoDB databases need a Linux server set up by merkeb"),
+        "{said}"
+    );
+    let out = platform.ok(&root, &["db", "list"]);
+    assert!(out.contains("docs") && out.contains("mongodb"), "{out}");
+    platform.ok(&root, &["db", "delete", "docs", "--yes"]);
+    let out = platform.ok(&root, &["db", "list"]);
+    assert!(!out.contains("docs"), "{out}");
 
     // ── Scheduled jobs ──────────────────────────────────────────────────────
     let out = platform.ok(&app_dir, &["jobs"]);

@@ -328,6 +328,12 @@ if (role === "user") {
         "MySQL",
       );
     }
+    if (process.env.MONGODB_DATABASE) {
+      assert.equal(
+        (await page.locator(`[data-test="kind-${process.env.MONGODB_DATABASE}"]`).innerText()).trim(),
+        "MongoDB",
+      );
+    }
     if (process.env.REDIS_DATABASE) {
       assert.equal(
         (await page.locator(`[data-test="kind-${process.env.REDIS_DATABASE}"]`).innerText()).trim(),

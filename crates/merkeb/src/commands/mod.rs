@@ -6,6 +6,7 @@ pub mod db_cmd;
 pub mod deploy;
 pub mod domain_cmd;
 pub mod env_cmd;
+pub mod forge_cmd;
 pub mod github_cmd;
 pub mod init;
 pub mod install_cmd;

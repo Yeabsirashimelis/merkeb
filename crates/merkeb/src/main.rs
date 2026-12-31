@@ -19,9 +19,9 @@ use crate::cli::{
     PreviewAction, SecretAction, ServerAction, TokenAction, UserAction, parse_cli,
 };
 use crate::commands::{
-    alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, github_cmd,
-    init, install_cmd, jobs_cmd, logs, metrics_cmd, offsite_cmd, preview_cmd, secret_cmd,
-    server_cmd, token_cmd, upgrade_cmd, user_cmd,
+    alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, forge_cmd,
+    github_cmd, init, install_cmd, jobs_cmd, logs, metrics_cmd, offsite_cmd, preview_cmd,
+    secret_cmd, server_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -104,6 +104,10 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Github {
             branch, previews, ..
         } => github_cmd::connect(branch, previews).await,
+        Commands::Gitlab { remove: true, .. } => forge_cmd::gitlab_remove().await,
+        Commands::Gitlab { branch, .. } => forge_cmd::gitlab(branch).await,
+        Commands::Bitbucket { remove: true, .. } => forge_cmd::bitbucket_remove().await,
+        Commands::Bitbucket { branch, .. } => forge_cmd::bitbucket(branch).await,
         Commands::Preview { action } => match action {
             None | Some(PreviewAction::List) => preview_cmd::list().await,
             Some(PreviewAction::Delete { name, yes }) => preview_cmd::delete(name, yes).await,

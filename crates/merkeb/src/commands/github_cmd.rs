@@ -19,11 +19,11 @@ const WORKFLOW: &str = ".github/workflows/merkeb.yml";
 const PREVIEW_WORKFLOW: &str = ".github/workflows/merkeb-preview.yml";
 /// The repository secret that holds the access token.
 const SECRET: &str = "MERKEB_TOKEN";
-const INSTALLER: &str =
+pub(super) const INSTALLER: &str =
     "https://raw.githubusercontent.com/Yeabsirashimelis/merkeb/master/install.sh";
 
 /// What git prints for a command run in `dir`, when the command worked.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -54,6 +54,11 @@ fn repository(remote: &str) -> Option<String> {
 
 /// A name the server takes for the token of a repository.
 fn token_name(repository: &str) -> String {
+    token_name_for("github", repository)
+}
+
+/// The same for a repository kept at `forge`.
+pub(super) fn token_name_for(forge: &str, repository: &str) -> String {
     let name = repository.rsplit('/').next().unwrap_or(repository);
     let mut cleaned: String = name
         .to_ascii_lowercase()
@@ -67,7 +72,7 @@ fn token_name(repository: &str) -> String {
         })
         .collect();
     cleaned.truncate(40);
-    format!("github-{cleaned}")
+    format!("{forge}-{cleaned}")
 }
 
 /// A string as YAML takes it whatever is in it.
@@ -240,7 +245,7 @@ fn preview_workflow(dir: &str, server: &str, certificate: Option<&str>) -> Strin
 }
 
 /// Whether an address is one only this computer or its own network reaches.
-fn out_of_reach(server: &str) -> bool {
+pub(super) fn out_of_reach(server: &str) -> bool {
     let rest = server.split_once("://").map_or(server, |(_, rest)| rest);
     let authority = rest.split('/').next().unwrap_or(rest);
     let host = match authority.strip_prefix('[') {
@@ -266,10 +271,17 @@ struct Place {
     repository: String,
 }
 
-fn place(here: &Path) -> Result<Place> {
+/// The root of the repository `here` is in, where in it `here` lies, and
+/// the address of its remote 'origin'. `forge` is who it is to be pushed
+/// to, as `command` is called.
+pub(super) fn checkout(
+    here: &Path,
+    command: &str,
+    forge: &str,
+) -> Result<(PathBuf, String, String)> {
     let Some(prefix) = git(here, &["rev-parse", "--show-prefix"]) else {
         bail!(
-            "This directory is not in a git repository. `merkeb github` deploys what is pushed to GitHub: put the project there first."
+            "This directory is not in a git repository. `merkeb {command}` deploys what is pushed to {forge}: put the project there first."
         );
     };
     let dir = prefix.trim_matches('/').to_string();
@@ -277,11 +289,24 @@ fn place(here: &Path) -> Result<Place> {
     for _ in dir.split('/').filter(|part| !part.is_empty()) {
         root.pop();
     }
-    let remote = git(here, &["remote", "get-url", "origin"]).context(
-        "This repository has no remote named 'origin'. Add the GitHub repository with `git remote add origin <address>`.",
-    )?;
-    let repository = repository(&remote)
-        .with_context(|| format!("The remote 'origin' ({remote}) is not a GitHub repository."))?;
+    let remote = git(here, &["remote", "get-url", "origin"]).with_context(|| {
+        format!(
+            "This repository has no remote named 'origin'. Add the {forge} repository with `git remote add origin <address>`."
+        )
+    })?;
+    Ok((root, dir, remote))
+}
+
+fn place(here: &Path) -> Result<Place> {
+    let (root, dir, remote) = checkout(here, "github", "GitHub")?;
+    let repository = repository(&remote).with_context(|| {
+        let other = if remote.contains("bitbucket.org") {
+            " For a repository at Bitbucket there is `merkeb bitbucket`."
+        } else {
+            " For a repository at GitLab there is `merkeb gitlab`."
+        };
+        format!("The remote 'origin' ({remote}) is not a GitHub repository.{other}")
+    })?;
     Ok(Place {
         root,
         dir,
@@ -291,7 +316,7 @@ fn place(here: &Path) -> Result<Place> {
 
 /// The branch whose pushes are deployed when none was named: the one
 /// GitHub shows first, or else the one checked out here.
-fn default_branch(here: &Path) -> String {
+pub(super) fn default_branch(here: &Path) -> String {
     git(
         here,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -306,6 +331,10 @@ fn default_branch(here: &Path) -> String {
 /// app that exists: a workflow that created apps would create them again
 /// on every push, as what it writes to `merkeb.toml` is not kept.
 fn config_files(here: &Path) -> Result<Vec<PathBuf>> {
+    config_files_for(here, "github")
+}
+
+pub(super) fn config_files_for(here: &Path, command: &str) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     match project::load(here)? {
         Some(project) => {
@@ -321,7 +350,7 @@ fn config_files(here: &Path) -> Result<Vec<PathBuf>> {
         let deployed = file.exists() && config::load_config_in(&dir)?.id.is_some();
         if !deployed {
             bail!(
-                "This project has not been deployed yet. Run `merkeb deploy` here once, then `merkeb github`."
+                "This project has not been deployed yet. Run `merkeb deploy` here once, then `merkeb {command}`."
             );
         }
         if !files.contains(&file) {
@@ -333,7 +362,11 @@ fn config_files(here: &Path) -> Result<Vec<PathBuf>> {
 
 /// A path as git names it, from the root of the repository.
 fn from_root(place: &Place, file: &Path) -> String {
-    file.strip_prefix(&place.root)
+    below(&place.root, file)
+}
+
+pub(super) fn below(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
         .unwrap_or(file)
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_string())
@@ -388,7 +421,7 @@ fn remove_secret(repository: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-async fn remove_token(client: &ApiClient, name: &str) -> Result<bool> {
+pub(super) async fn remove_token(client: &ApiClient, name: &str) -> Result<bool> {
     let tokens: Vec<TokenInfo> = client.get("/auth/tokens").await?;
     if !tokens.iter().any(|token| token.name == name) {
         return Ok(false);

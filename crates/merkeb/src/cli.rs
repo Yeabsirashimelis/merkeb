@@ -219,6 +219,26 @@ pub enum Commands {
         #[arg(long, value_name = "NAME", conflicts_with_all = ["server", "new"])]
         preview: Option<String>,
     },
+    /// Deploy on every push to GitLab: writes a job for its pipelines and
+    /// gives it an access token
+    Gitlab {
+        /// Deploy pushes to this branch, not the repository's main one
+        #[arg(long)]
+        branch: Option<String>,
+        /// Stop deploying on push: remove the job, its token and its variable
+        #[arg(long, conflicts_with = "branch")]
+        remove: bool,
+    },
+    /// Deploy on every push to Bitbucket: writes a step for its pipelines
+    /// and gives it an access token
+    Bitbucket {
+        /// Deploy pushes to this branch, not the repository's main one
+        #[arg(long)]
+        branch: Option<String>,
+        /// Stop deploying on push: remove the step and its token
+        #[arg(long, conflicts_with = "branch")]
+        remove: bool,
+    },
     /// Previews of this project: list them, or delete one
     Preview {
         #[command(subcommand)]

@@ -1083,6 +1083,134 @@ fn deploy_lifecycle_through_the_cli() {
     let out = platform.ok(&root, &["alerts"]);
     assert!(out.contains("You are not told"), "{out}");
 
+    // ── Deploys from GitLab and Bitbucket ───────────────────────────────────
+    // What their pipelines are given, written beside what is there already
+    // and taken out again without a trace.
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args(args)
+            .current_dir(&app_dir)
+            .output()
+            .expect("git runs");
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@gitlab.com:ada/team/web.git"]);
+    let own_pipeline = "stages: [check, ship]\ncheck:\n  stage: check\n  script:\n    - npm test\n";
+    fs::write(app_dir.join(".gitlab-ci.yml"), own_pipeline).unwrap();
+    let out = platform.ok(&app_dir, &["gitlab", "--branch", "main"]);
+    assert!(out.contains("Wrote .gitlab/merkeb.yml"), "{out}");
+    assert!(
+        out.contains("Added it to what .gitlab-ci.yml includes"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Created the access token 'gitlab-web'"),
+        "{out}"
+    );
+    assert!(
+        out.contains("https://gitlab.com/ada/team/web/-/settings/ci_cd"),
+        "{out}"
+    );
+    assert!(out.contains("Every push to 'main' deploys"), "{out}");
+    let job = fs::read_to_string(app_dir.join(".gitlab/merkeb.yml")).unwrap();
+    // The pipeline names its own stages: the deploy is in the last of them.
+    assert!(job.contains("  stage: 'ship'\n"), "{job}");
+    assert!(
+        job.contains(&format!(
+            "export MERKEB_SERVER=''http://127.0.0.1:{}''",
+            platform.api_port
+        )),
+        "{job}"
+    );
+    assert!(job.contains("    - 'merkeb deploy'\n"), "{job}");
+    assert!(
+        fs::read_to_string(app_dir.join(".gitlab-ci.yml"))
+            .unwrap()
+            .ends_with("include:\n  - local: '.gitlab/merkeb.yml'\n")
+    );
+    assert!(
+        platform
+            .ok(&root, &["token", "list"])
+            .contains("gitlab-web")
+    );
+    let out = platform.ok(&app_dir, &["gitlab", "--remove"]);
+    assert!(
+        out.contains("Removed the access token 'gitlab-web'"),
+        "{out}"
+    );
+    assert!(!app_dir.join(".gitlab").exists());
+    assert_eq!(
+        fs::read_to_string(app_dir.join(".gitlab-ci.yml")).unwrap(),
+        own_pipeline
+    );
+    assert!(
+        !platform
+            .ok(&root, &["token", "list"])
+            .contains("gitlab-web")
+    );
+    fs::remove_file(app_dir.join(".gitlab-ci.yml")).unwrap();
+    // The wrong command for where the repository is says which is right.
+    for (command, right) in [
+        ("github", "merkeb gitlab"),
+        ("bitbucket", "not a repository at bitbucket.org"),
+    ] {
+        let out = platform.merkeb(&app_dir, &[command]);
+        assert!(!out.status.success(), "{command} took a GitLab repository");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(right),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://ada@bitbucket.org/ada/web.git",
+    ]);
+    let out = platform.ok(&app_dir, &["bitbucket", "--branch", "main"]);
+    assert!(out.contains("Wrote bitbucket-pipelines.yml"), "{out}");
+    assert!(
+        out.contains("Created the access token 'bitbucket-web'"),
+        "{out}"
+    );
+    assert!(out.contains("Repository variables"), "{out}");
+    let pipeline = fs::read_to_string(app_dir.join("bitbucket-pipelines.yml")).unwrap();
+    assert!(
+        pipeline.contains("pipelines:\n  branches:\n    'main':\n      # merkeb:begin"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("            - 'merkeb deploy'\n      # merkeb:end\n"),
+        "{pipeline}"
+    );
+    // A pipeline in which `default` runs for the branch is left alone,
+    // and the step is shown to be added by hand.
+    let own_pipeline =
+        "pipelines:\n  default:\n    - step:\n        script:\n          - npm test\n";
+    fs::write(app_dir.join("bitbucket-pipelines.yml"), own_pipeline).unwrap();
+    let out = platform.ok(&app_dir, &["bitbucket", "--branch", "main"]);
+    assert!(
+        out.contains("bitbucket-pipelines.yml was left as it is"),
+        "{out}"
+    );
+    assert!(out.contains("      name: Deploy with merkeb"), "{out}");
+    assert_eq!(
+        fs::read_to_string(app_dir.join("bitbucket-pipelines.yml")).unwrap(),
+        own_pipeline
+    );
+    let out = platform.ok(&app_dir, &["bitbucket", "--remove"]);
+    assert!(
+        out.contains("Removed the access token 'bitbucket-web'"),
+        "{out}"
+    );
+    let out = platform.ok(&app_dir, &["bitbucket", "--remove"]);
+    assert!(out.contains("there was nothing to remove"), "{out}");
+    fs::remove_file(app_dir.join("bitbucket-pipelines.yml")).unwrap();
+    fs::remove_dir_all(app_dir.join(".git")).unwrap();
+
     // ── Previews ────────────────────────────────────────────────────────────
     // The project deployed a second time, beside the app: an app of its
     // own on a port of its own, with the app's secrets, and merkeb.toml

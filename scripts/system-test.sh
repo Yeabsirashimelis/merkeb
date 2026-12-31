@@ -1365,6 +1365,84 @@ expect "Removed .github/workflows/merkeb-preview.yml"
 [ ! -e "$workflow" ] && [ ! -e "$preview_workflow" ] || die "a workflow is still there"
 if pushed; then die "the token still deploys after it was removed"; fi
 
+# The same from GitLab and from Bitbucket. What their pipelines would run
+# is read out of the files that were written, and run as written, but for
+# the two commands that install merkeb.
+piped() {
+    awk -v q="'" '
+        /^ *script:$/ { on = 1; next }
+        !on { next }
+        /merkeb:end/ { exit }
+        block && length($0) >= n && substr($0, 1, n) ~ /^ +$/ { print substr($0, n + 1); next }
+        { block = 0 }
+        /^ *- \|$/ { n = index($0, "-") + 1; block = 1; next }
+        $0 ~ "^ *- " q ".*" q "$" {
+            s = $0
+            sub("^ *- " q, "", s)
+            sub(q "$", "", s)
+            gsub(q q, q, s)
+            print s
+        }
+    ' "$1"
+}
+pipeline() {
+    local status=0
+    piped "$1" > "$runner/pipeline.sh"
+    sed -n '1p' "$runner/pipeline.sh" | grep -q '^apt-get update' || die "the pipeline does not begin by getting curl: $(sed -n '1p' "$runner/pipeline.sh")"
+    sed -n '2p' "$runner/pipeline.sh" | grep -q 'install.sh | MERKEB_INSTALL_DIR=/usr/local/bin sh$' || die "the pipeline does not install merkeb: $(sed -n '2p' "$runner/pipeline.sh")"
+    sed -i.bak '1,2d' "$runner/pipeline.sh" && rm -f "$runner/pipeline.sh.bak"
+    said="$(cd "$runner/checkout" && MERKEB_HOME="$runner/home" MERKEB_TOKEN="$token" \
+        PATH="$(cd "$(dirname "$(command -v "$MERKEB")")" && pwd):$PATH" sh -eu "$runner/pipeline.sh" 2>&1 </dev/null)" || status=$?
+    printf '%s\n' "$said" | sed 's/^/    /'
+    return "$status"
+}
+git -C "$PROJECT" remote set-url origin https://gitlab.com/st-nobody/team/stshop.git
+if inside "$PROJECT/api" m github; then die "\`merkeb github\` took a GitLab repository"; fi
+expect "there is \`merkeb gitlab\`"
+printf 'check:\n  script:\n    - "true"\n' > "$PROJECT/.gitlab-ci.yml"
+inside "$PROJECT/api" m gitlab || die "\`merkeb gitlab\` failed"
+expect "Wrote .gitlab/merkeb.yml"
+expect "Added it to what .gitlab-ci.yml includes"
+expect "https://gitlab.com/st-nobody/team/stshop/-/settings/ci_cd"
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token for GitLab was not shown"
+grep -q "local: '.gitlab/merkeb.yml'" "$PROJECT/.gitlab-ci.yml" || die ".gitlab-ci.yml does not include the job"
+grep -q '^check:$' "$PROJECT/.gitlab-ci.yml" || die ".gitlab-ci.yml lost what it held"
+sed -i.bak 's/version=5/version=6/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+cp "$PROJECT/.gitlab/merkeb.yml" "$runner/gitlab.yml"
+pipeline "$runner/gitlab.yml" || die "what GitLab's pipeline runs did not deploy"
+[ "$(answer 18081 /)" = "version=6 notes=4 greeting=hello" ] \
+    || die "after GitLab's pipeline the API answers: $(answer 18081 /)"
+inside "$PROJECT/api" m gitlab --remove || die "\`merkeb gitlab --remove\` failed"
+expect "Removed the access token"
+[ ! -e "$PROJECT/.gitlab/merkeb.yml" ] && [ ! -d "$PROJECT/.gitlab" ] || die "the job for GitLab is still there"
+[ "$(cat "$PROJECT/.gitlab-ci.yml")" = "$(printf 'check:\n  script:\n    - "true"\n')" ] \
+    || die ".gitlab-ci.yml is not what it was: $(cat "$PROJECT/.gitlab-ci.yml")"
+if pipeline "$runner/gitlab.yml"; then die "GitLab's token still deploys after it was removed"; fi
+rm -f "$PROJECT/.gitlab-ci.yml"
+
+git -C "$PROJECT" remote set-url origin git@bitbucket.org:st-nobody/stshop.git
+printf 'pipelines:\n  branches:\n    main:\n      - step:\n          script:\n            - make\n' > "$PROJECT/bitbucket-pipelines.yml"
+inside "$PROJECT/api" m bitbucket --branch main || die "\`merkeb bitbucket\` failed"
+expect "Added the deploy to what bitbucket-pipelines.yml runs on a push to 'main'"
+expect "Repository variables"
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token for Bitbucket was not shown"
+sed -i.bak 's/version=6/version=7/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+# Only the step that was added: the one before it is the repository's own.
+sed -n '/merkeb:begin/,$p' "$PROJECT/bitbucket-pipelines.yml" > "$runner/step.yml"
+pipeline "$runner/step.yml" || die "what Bitbucket's pipeline runs did not deploy"
+[ "$(answer 18081 /)" = "version=7 notes=5 greeting=hello" ] \
+    || die "after Bitbucket's pipeline the API answers: $(answer 18081 /)"
+inside "$PROJECT/api" m bitbucket --remove || die "\`merkeb bitbucket --remove\` failed"
+expect "Took the deploy out of bitbucket-pipelines.yml"
+expect "Removed the access token"
+[ "$(cat "$PROJECT/bitbucket-pipelines.yml")" = "$(printf 'pipelines:\n  branches:\n    main:\n      - step:\n          script:\n            - make\n')" ] \
+    || die "bitbucket-pipelines.yml is not what it was: $(cat "$PROJECT/bitbucket-pipelines.yml")"
+if pipeline "$runner/step.yml"; then die "Bitbucket's token still deploys after it was removed"; fi
+rm -f "$PROJECT/bitbucket-pipelines.yml"
+git -C "$PROJECT" remote set-url origin https://github.com/st-nobody/stshop.git
+
 # ── What the apps use ──────────────────────────────────────────────────────
 step "What an app uses is read from the machine"
 # Memory with the first reading, the processor with the second: it is the

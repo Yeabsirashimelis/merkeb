@@ -195,6 +195,16 @@ function ago(when) {
 }
 const exact = (when) => (when ? new Date(when).toLocaleString() : "");
 function time(when) { return el("span", { title: exact(when) }, ago(when)); }
+// How long until a time that is still to come.
+function ahead(when) {
+  const seconds = Math.round((new Date(when).getTime() - Date.now()) / 1000);
+  if (seconds < 60) return "in less than a minute";
+  const steps = [[60, "minute"], [3600, "hour"], [86400, "day"], [2592000, "month"], [31536000, "year"]];
+  let word = "minute", size = 60;
+  for (const [length, name] of steps) if (seconds >= length) { word = name; size = length; }
+  const count = Math.max(1, Math.round(seconds / size));
+  return `in ${count} ${word}${count === 1 ? "" : "s"}`;
+}
 function bytes(count) {
   if (count < 1024) return `${count} B`;
   const units = ["KB", "MB", "GB", "TB"];
@@ -361,7 +371,7 @@ function appView(main, id, tab) {
   const buttons = el("div", { class: "actions", hidden: true }, restart, power, remove);
 
   const section = el("section");
-  const tabs = el("div", { class: "tabs" }, ["logs", "metrics", "releases", "domains", "secrets"].map((name) =>
+  const tabs = el("div", { class: "tabs" }, ["logs", "metrics", "jobs", "releases", "domains", "secrets"].map((name) =>
     el("a", { href: `#/apps/${id}/${name}`, class: name === tab ? "here" : null, "data-tab": name },
       name[0].toUpperCase() + name.slice(1))));
   main.append(el("a", { class: "back", href: "#/apps" }, "← Apps"),
@@ -388,7 +398,7 @@ function appView(main, id, tab) {
     // What is under a tab speaks of the app by name, so it is put there
     // once the app is known.
     if (!section.hasChildNodes()) {
-      ({ logs: logsTab, metrics: metricsTab, releases: releasesTab, domains: domainsTab, secrets: secretsTab })[tab](section, id, () => app);
+      ({ logs: logsTab, metrics: metricsTab, jobs: jobsTab, releases: releasesTab, domains: domainsTab, secrets: secretsTab })[tab](section, id, () => app);
     }
   });
 }
@@ -620,6 +630,55 @@ function metricsTab(section, id) {
   const again = () => { if (mine === showing) draw(); else window.removeEventListener("resize", again); };
   window.addEventListener("resize", again);
   every(20000, load);
+}
+
+function jobsTab(section, id, app) {
+  const list = table("jobs", ["Job", "Schedule (UTC)", "Next run", "Last run", ">"],
+    "This app has no scheduled jobs. Describe one under [jobs.<name>] in merkeb.toml, with a schedule and a command, and deploy.");
+  const heading = el("h2", { "data-test": "runs-title", hidden: true });
+  const runs = table("runs", ["Started", "Release", "How", "Result"], "It has not run yet.");
+  runs.panel.hidden = true;
+  section.append(list.panel, el("p", { class: "note" },
+    "Jobs run on the app's server, in the release that is serving and with the app's environment, while the app runs. What they write is in the logs. Schedules are in UTC."),
+    heading, runs.panel);
+  // The job whose runs are listed.
+  let shown = null;
+  const ended = (run) => run.ok || /^(not started|stopped)/.test(run.outcome) ? run.outcome : `failed: ${run.outcome}`;
+  const refresh = async () => {
+    const jobs = await get(`/apps/${id}/jobs`);
+    if (!jobs.some((job) => job.name === shown)) shown = jobs.length ? jobs[0].name : null;
+    list.fill(jobs.map((job) => {
+      const run = el("button", { class: "small", "data-test": `run-job-${job.name}`, onclick: () => act(run, async () => {
+        await api("POST", `/apps/${id}/jobs/${job.name}/run`);
+        shown = job.name;
+        say(`${job.name} was asked to run`);
+        await refresh();
+      }) }, "Run now");
+      const show = el("button", { class: "small", "data-test": `show-runs-${job.name}`, "aria-pressed": String(job.name === shown), onclick: () => act(show, async () => {
+        shown = job.name;
+        await refresh();
+      }) }, "Runs");
+      const last = job.last
+        ? el("span", null, time(job.last.started_at), " ", el("span", { class: job.last.ok ? "badge good" : "badge bad", "data-test": `job-result-${job.name}`, title: job.last.outcome }, job.last.ok ? "fine" : "failed"))
+        : el("span", { class: "dim" }, "never");
+      return el("tr", { "data-job": job.name },
+        el("td", null, el("b", null, job.name), el("div", { class: "mono dim" }, job.command)),
+        el("td", { class: "mono" }, job.schedule),
+        el("td", null, job.next_run ? el("span", { title: exact(job.next_run), "data-test": `job-next-${job.name}` }, ahead(job.next_run)) : el("span", { class: "dim" }, "the app is stopped")),
+        el("td", null, last, job.waiting && el("div", { class: "dim", "data-test": `job-waiting-${job.name}` }, "a run was asked for")),
+        el("td", { class: "right" }, el("div", { class: "actions", style: "margin:0;justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap" }, show, run)));
+    }));
+    heading.hidden = runs.panel.hidden = !shown;
+    if (!shown) return;
+    heading.textContent = `The last runs of ${shown}`;
+    const past = await get(`/apps/${id}/jobs/${shown}/runs?limit=10`);
+    runs.fill(past.map((run) => el("tr", { "data-run": run.id },
+      el("td", null, time(run.started_at)),
+      el("td", null, run.release_version > 0 ? `v${run.release_version}` : "-"),
+      el("td", null, run.request ? "asked for" : "on time"),
+      el("td", { class: run.ok ? "" : "bad", "data-test": "run-result" }, ended(run)))));
+  };
+  every(3000, refresh);
 }
 
 function releasesTab(section, id, app) {
@@ -854,7 +913,7 @@ function alertsView(main) {
   } }, address, name, session.is_admin && el("label", { for: "alert-all", style: "align-self:center" }, all, " Everybody's apps"), add);
   list.panel.append(form);
   main.append(el("h1", null, "Alerts"),
-    el("p", { class: "dim" }, "Where you are told when an app goes down, does not start after a deploy, keeps being restarted, or is back, and when a server goes offline."),
+    el("p", { class: "dim" }, "Where you are told when an app goes down, does not start after a deploy, keeps being restarted, or is back, when a scheduled job fails, and when a server goes offline."),
     list.panel,
     el("p", { class: "note" }, "A webhook of Slack, Discord or Telegram, an ntfy topic, or any address that takes a POST, which is sent JSON. A test message is sent first, and the alert is added only when that arrived. The address is kept sealed and never shown again."));
   refresh = async () => {
@@ -906,7 +965,7 @@ function activityView(main) {
 // ── Getting around ──────────────────────────────────────────────────────────
 const ROUTES = [
   [/^#\/apps$/, appsView, "apps"],
-  [/^#\/apps\/([0-9a-f-]{36})(?:\/(logs|metrics|releases|domains|secrets))?$/, appView, "apps"],
+  [/^#\/apps\/([0-9a-f-]{36})(?:\/(logs|metrics|jobs|releases|domains|secrets))?$/, appView, "apps"],
   [/^#\/databases$/, databasesView, "databases"],
   [/^#\/databases\/([a-z0-9_-]+)$/, databaseView, "databases"],
   [/^#\/servers$/, serversView, "servers"],

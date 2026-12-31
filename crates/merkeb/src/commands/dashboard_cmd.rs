@@ -203,6 +203,9 @@ fn allowed(method: &Method, path: &str) -> bool {
                     "start" | "stop" | "restart" | "rollback" | "domains"
                 ]
             )
+            | ("GET", ["apps", _, "jobs"])
+            | ("GET", ["apps", _, "jobs", _, "runs"])
+            | ("POST", ["apps", _, "jobs", _, "run"])
             | ("PUT" | "DELETE", ["apps", _, "secrets", _])
             | ("DELETE", ["apps", _, "domains", _])
             | ("GET" | "POST", ["databases", _, "backups"])

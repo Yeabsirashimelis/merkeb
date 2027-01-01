@@ -13,7 +13,8 @@
 #
 # and with the first machine at an address the container reaches. With
 # PUBLISH set, as in 127.0.0.1:443:443, a port of the machine is opened
-# on this computer as well, for a first machine that reaches it there.
+# on this computer as well, for a first machine that reaches it there;
+# several are separated by spaces.
 # `scripts/second-server.sh DIR stop` removes the machine again.
 # Needs Docker, on Linux.
 set -euo pipefail
@@ -38,7 +39,9 @@ DOCKERFILE
 docker build -q -t "$name" "$dir" >/dev/null
 docker rm -f "$name" >/dev/null 2>&1 || true
 publish=()
-[ -z "${PUBLISH:-}" ] || publish=(-p "$PUBLISH")
+for port in ${PUBLISH:-}; do
+    publish+=(-p "$port")
+done
 docker run -d --name "$name" --hostname st-second-machine --privileged --cgroupns=host \
     -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:exec \
     -v /var/tmp "${publish[@]}" "$name" >/dev/null

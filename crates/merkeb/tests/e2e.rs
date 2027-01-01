@@ -230,6 +230,7 @@ impl Platform {
             .current_dir(dir)
             .env("MERKEB_HOME", self.root.join(home))
             .env("NO_COLOR", "1")
+            .env("MERKEB_REGISTRY_PASSWORD", "e2e-registry-password")
             .env_remove("MERKEB_SERVER")
             .env_remove("MERKEB_PASSWORD")
             .stdin(Stdio::null())
@@ -494,6 +495,51 @@ fn deploy_lifecycle_through_the_cli() {
             .unwrap()
             .contains("classified")
     );
+    // ── Registry logins are kept for the app and never come back out ──────
+    let none = platform.ok(&app_dir, &["registry", "list"]);
+    assert!(none.contains("logged in at no registry"), "{none}");
+    platform.ok(
+        &app_dir,
+        &["registry", "login", "GHCR.io", "--username", "ada"],
+    );
+    platform.ok(
+        &app_dir,
+        &["registry", "login", "https://index.docker.io/", "-u", "hub"],
+    );
+    // Logging in again changes the login that is there.
+    platform.ok(&app_dir, &["registry", "login", "ghcr.io", "-u", "bot"]);
+    let listed = platform.ok(&app_dir, &["registry", "list"]);
+    let rows: Vec<Vec<&str>> = listed
+        .lines()
+        .map(|line| line.split_whitespace().take(2).collect())
+        .collect();
+    assert!(
+        rows.contains(&vec!["ghcr.io", "bot"])
+            && rows.contains(&vec!["docker.io", "hub"])
+            && !listed.contains("ada")
+            && !listed.contains("e2e-registry-password"),
+        "{listed}"
+    );
+    let refused = platform.merkeb(
+        &app_dir,
+        &["registry", "login", "ghcr.io/team", "--username", "ada"],
+    );
+    let said = String::from_utf8_lossy(&refused.stderr).to_string();
+    assert!(
+        !refused.status.success() && said.contains("is not the name of a registry"),
+        "{said}"
+    );
+    platform.ok(&app_dir, &["registry", "logout", "ghcr.io"]);
+    platform.ok(&app_dir, &["registry", "logout", "docker.io"]);
+    let again = platform.merkeb(&app_dir, &["registry", "logout", "ghcr.io"]);
+    let said = String::from_utf8_lossy(&again.stderr).to_string();
+    assert!(
+        !again.status.success() && said.contains("not logged in at 'ghcr.io'"),
+        "{said}"
+    );
+    let none = platform.ok(&app_dir, &["registry", "list"]);
+    assert!(none.contains("logged in at no registry"), "{none}");
+
     platform.ok(&app_dir, &["secret", "remove", "GREETING"]);
     assert_eq!(
         http_get(app_port, "/").as_deref(),
@@ -1160,6 +1206,7 @@ fn deploy_lifecycle_through_the_cli() {
         &["deploy", "--force"],
         &["rollback"],
         &["secret", "set", "X=1"],
+        &["registry", "login", "ghcr.io", "-u", "bob"],
         &["domain", "add", "bob.example.com"],
         &["jobs", "run", "report"],
         &["team", "unshare"],

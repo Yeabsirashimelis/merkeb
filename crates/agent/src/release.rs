@@ -706,18 +706,58 @@ impl Releases {
         }
         let engine = self.engine(spec.app_id).await?;
         let image = containers::image(spec.app_id, spec.release_id);
-        let nothing = BTreeMap::new();
         self.logs
             .system(spec.app_id, format!("Building the image from {dockerfile}"));
-        self.run_contained(
-            spec,
-            "build of the image",
-            &engine.build_script(spec.app_id, &image, dockerfile),
-            dir,
-            &nothing,
-            STEP_LIMIT,
-        )
-        .await?;
+        // The images it starts from may be private: the build is logged in
+        // where the app is, from a file that is there only while it runs.
+        let logins = match spec.registries.is_empty() {
+            true => None,
+            false => Some(
+                engine
+                    .write_logins(spec.app_id, &spec.registries)
+                    .await
+                    .context("The logins of the app could not be written for its build")?,
+            ),
+        };
+        let said = crate::logs::Kept::default();
+        let built = self
+            .run_contained(
+                spec,
+                "build of the image",
+                &engine.build_script(spec.app_id, &image, dockerfile, logins.as_deref()),
+                dir,
+                STEP_LIMIT,
+                Some(&said),
+            )
+            .await;
+        if let Some(logins) = &logins {
+            let _ = tokio::fs::remove_file(logins).await;
+        }
+        if let Err(failed) = built {
+            let Some(host) = containers::refused_at(&said.lines()) else {
+                return Err(failed);
+            };
+            let known = spec.registries.iter().any(|registry| registry.host == host);
+            let place = match host.is_empty() {
+                true => "The registry".to_string(),
+                false => format!("The registry {host}"),
+            };
+            let at = match host.is_empty() {
+                true => "<registry>".to_string(),
+                false => host,
+            };
+            bail!(
+                "{failed:#}. {place} did not let the server in. {}",
+                match known {
+                    true => format!(
+                        "The login the app has there was not taken: log in again with `merkeb registry login {at}`"
+                    ),
+                    false => format!(
+                        "If the image is private, log the app in with `merkeb registry login {at}`, then deploy again"
+                    ),
+                }
+            );
+        }
         self.logs.system(spec.app_id, "Build finished");
         if let Some(release) = spec
             .config
@@ -761,10 +801,11 @@ impl Releases {
         what: &str,
         script: &str,
         dir: &Path,
-        env: &BTreeMap<String, String>,
         limit: Duration,
+        kept: Option<&crate::logs::Kept>,
     ) -> Result<()> {
         let run_dir = self.run_dir(spec.app_id);
+        let env = &BTreeMap::new();
         let step = self
             .launcher
             .step(&Job {
@@ -781,7 +822,7 @@ impl Releases {
             })
             .await
             .with_context(|| format!("Failed to start the {what}"))?;
-        let ended = tokio::time::timeout(limit, step.finish(&self.logs, spec.app_id))
+        let ended = tokio::time::timeout(limit, step.finish_keeping(&self.logs, spec.app_id, kept))
             .await
             .with_context(|| {
                 format!(

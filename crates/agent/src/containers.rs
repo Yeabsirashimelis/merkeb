@@ -17,6 +17,7 @@
 //! without rights outside it, from a range of ids that is the app's own.
 
 use anyhow::{Context, Result, bail};
+use shared::Registry;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -229,6 +230,91 @@ fn parse(text: &str) -> Option<Engine> {
     })
 }
 
+/// Base64 as registries read it in a login.
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = u32::from(chunk[0]) << 16
+            | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(LETTERS[(n >> shift) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// What the server asked for as it is remembered on the disk: without
+/// the logins at registries, which only a build needs, and a build is
+/// asked for by a server that is there to give them again.
+pub fn without_logins(apps: &[shared::AppSpec]) -> Vec<shared::AppSpec> {
+    apps.iter()
+        .cloned()
+        .map(|mut app| {
+            app.registries.clear();
+            app
+        })
+        .collect()
+}
+
+/// The logins of an app as Podman reads them from a file.
+pub fn logins(registries: &[Registry]) -> String {
+    let auths: serde_json::Map<String, serde_json::Value> = registries
+        .iter()
+        .map(|registry| {
+            let both = format!("{}:{}", registry.username, registry.password);
+            (
+                registry.host.clone(),
+                serde_json::json!({ "auth": base64(both.as_bytes()) }),
+            )
+        })
+        .collect();
+    serde_json::json!({ "auths": auths }).to_string()
+}
+
+/// The registry that did not let a build in, by what Podman said: the
+/// image is private and the app is not logged in there, or its login is
+/// not taken. `None` when the build failed over something else.
+pub fn refused_at(said: &[String]) -> Option<String> {
+    let refused = said.iter().rev().find(|line| {
+        let line = line.to_ascii_lowercase();
+        [
+            "unauthorized",
+            "authentication required",
+            "access to the resource is denied",
+            "invalid username/password",
+            "denied:",
+        ]
+        .iter()
+        .any(|sign| line.contains(sign))
+    })?;
+    // "… initializing source docker://ghcr.io/team/base:1: reading manifest …"
+    let image = said
+        .iter()
+        .rev()
+        .filter(|line| *line == refused || line.contains("docker://"))
+        .find_map(|line| line.split("docker://").nth(1))
+        .unwrap_or_default();
+    let host = image.split(['/', ' ', ':']).next().unwrap_or_default();
+    // With a port, the part after the colon is digits up to the slash.
+    let host = match image.split('/').next() {
+        Some(first) if first.starts_with(host) && first.len() > host.len() => {
+            let port = &first[host.len() + 1..];
+            match !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                true => first,
+                false => host,
+            }
+        }
+        _ => host,
+    };
+    Some(shared::registry_host(host).unwrap_or_default())
+}
+
 fn tail(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let lines: Vec<&str> = text
@@ -332,10 +418,47 @@ impl Engine {
         self.ask(&["image", "exists", image]).await.is_ok()
     }
 
-    /// The script that builds `dockerfile` in the directory it is run in.
-    pub fn build_script(&self, app_id: Uuid, image: &str, dockerfile: &str) -> String {
+    /// Where the logins of an app are written for the time of its build:
+    /// in memory, and for root alone.
+    pub fn logins_path(&self, app_id: Uuid) -> PathBuf {
+        PathBuf::from(format!("{}/logins/{app_id}.json", self.run))
+    }
+
+    /// Write the logins of an app where its build reads them.
+    pub async fn write_logins(&self, app_id: Uuid, registries: &[Registry]) -> Result<PathBuf> {
+        let path = self.logins_path(app_id);
+        let dir = path.parent().context("the logins have no directory")?;
+        tokio::fs::create_dir_all(dir).await?;
+        let _ = tokio::fs::remove_file(&path).await;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, logins(registries).as_bytes()).await?;
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        Ok(path)
+    }
+
+    /// The script that builds `dockerfile` in the directory it is run in,
+    /// logged in from `logins` where the app has any.
+    pub fn build_script(
+        &self,
+        app_id: Uuid,
+        image: &str,
+        dockerfile: &str,
+        logins: Option<&Path>,
+    ) -> String {
+        let authfile = logins
+            .map(|path| format!(" --authfile {}", quoted(&path.to_string_lossy())))
+            .unwrap_or_default();
         format!(
-            "exec {} build --format docker --network host --layers --label merkeb.app={} -t {} -f {} .",
+            "exec {} build{authfile} --format docker --network host --layers --label merkeb.app={} -t {} -f {} .",
             self.line(),
             app_id.simple(),
             quoted(image),
@@ -652,5 +775,114 @@ mod tests {
         // The last id handed out is below 2^31.
         assert!(u64::from(FIRST_ID) + u64::from(RANGES) * u64::from(IDS) <= 1 << 31);
         std::fs::remove_dir_all(&apps).unwrap();
+    }
+    #[test]
+    fn logins_are_written_as_podman_reads_them() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"ada:s3cret?>"), "YWRhOnMzY3JldD8+");
+        let written = logins(&[
+            Registry {
+                host: "ghcr.io".to_string(),
+                username: "ada".to_string(),
+                password: "s3cret?>".to_string(),
+            },
+            Registry {
+                host: "registry.example.com:5000".to_string(),
+                username: "bot".to_string(),
+                password: "a \"quoted\" one".to_string(),
+            },
+        ]);
+        let read: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(read["auths"]["ghcr.io"]["auth"], "YWRhOnMzY3JldD8+");
+        assert_eq!(
+            read["auths"]["registry.example.com:5000"]["auth"],
+            base64(b"bot:a \"quoted\" one")
+        );
+        assert_eq!(read["auths"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_registry_that_refused_is_told_from_a_build_that_failed() {
+        let said = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            refused_at(&said(&[
+                "STEP 1/4: FROM localhost:18500/st/base:latest",
+                "Trying to pull localhost:18500/st/base:latest...",
+                "Error: creating build container: initializing source docker://localhost:18500/st/base:latest: reading manifest latest in localhost:18500/st/base: unauthorized: authentication required",
+            ])),
+            Some("localhost:18500".to_string())
+        );
+        assert_eq!(
+            refused_at(&said(&[
+                "Error: creating build container: initializing source docker://ghcr.io/team/base:1: reading manifest 1 in ghcr.io/team/base: denied: denied",
+            ])),
+            Some("ghcr.io".to_string())
+        );
+        assert_eq!(
+            refused_at(&said(&[
+                "Error: creating build container: initializing source docker://team/private:latest: reading manifest latest in docker.io/team/private: requested access to the resource is denied",
+            ])),
+            Some("team".to_string())
+        );
+        // Said without the image: refused, at a registry not named.
+        assert_eq!(
+            refused_at(&said(&["Error: unauthorized: authentication required"])),
+            Some(String::new())
+        );
+        assert_eq!(
+            refused_at(&said(&[
+                "STEP 3/4: RUN make",
+                "make: *** No targets specified and no makefile found.  Stop.",
+                "Error: building at STEP \"RUN make\": while running runtime: exit status 2",
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_build_is_given_the_logins_of_its_app() {
+        let engine = parse(
+            "root=/var/lib/merkeb/containers/storage\nrun=/run/merkeb/containers\ndriver=overlay\n",
+        )
+        .unwrap();
+        let app = Uuid::nil();
+        let without = engine.build_script(app, "merkeb/x:1", "Dockerfile", None);
+        assert!(!without.contains("authfile"), "{without}");
+        let with = engine.build_script(
+            app,
+            "merkeb/x:1",
+            "Dockerfile",
+            Some(&engine.logins_path(app)),
+        );
+        assert!(
+            with.contains(" build --authfile '/run/merkeb/containers/logins/00000000-0000-0000-0000-000000000000.json' --format docker "),
+            "{with}"
+        );
+    }
+
+    #[test]
+    fn an_app_without_logins_is_told_to_servers_as_before() {
+        let spec: shared::AppSpec = serde_json::from_str(
+            r#"{"app_id":"00000000-0000-0000-0000-000000000000","name":"web","generation":1,"desired":"RUNNING","release_id":"00000000-0000-0000-0000-000000000000","release_version":1,"config":{"command":"x","port":3000},"domains":[],"peers":[]}"#,
+        )
+        .unwrap();
+        assert!(spec.registries.is_empty());
+        // And one with logins is remembered on the disk without them.
+        let mut with = spec.clone();
+        with.registries.push(Registry {
+            host: "ghcr.io".to_string(),
+            username: "ada".to_string(),
+            password: "s3cret".to_string(),
+        });
+        let kept = serde_json::to_string(&without_logins(&[with])).unwrap();
+        assert!(
+            !kept.contains("s3cret") && !kept.contains("ghcr.io"),
+            "{kept}"
+        );
+        assert!(kept.contains("\"name\":\"web\""), "{kept}");
+        assert!(!serde_json::to_string(&spec).unwrap().contains("registries"));
     }
 }

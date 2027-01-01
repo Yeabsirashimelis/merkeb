@@ -2,12 +2,14 @@
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{agents, apps, domains, mounts, secrets};
+use crate::repo::{agents, apps, domains, instances, mounts, registries, secrets};
 use crate::routes::apps::{Need, owned_app};
 use crate::state::AppState;
 use actix_web::{HttpResponse, web};
 use serde::Deserialize;
-use shared::{DomainChange, DomainRequest, MountsRequest, SecretChange, SecretValue};
+use shared::{
+    DomainChange, DomainRequest, MountsRequest, RegistryLogin, SecretChange, SecretValue,
+};
 use uuid::Uuid;
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -118,6 +120,99 @@ pub async fn remove_secret(
     }
     let restarted = apply_secret_change(&state, app_id, &query).await?;
     Ok(HttpResponse::Ok().json(SecretChange { restarted }))
+}
+
+/// `GET /apps/{id}/registries` — where the app is logged in and as whom,
+/// never a password.
+pub async fn list_registries(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<Uuid>,
+) -> ApiResult<HttpResponse> {
+    let app_id = path.into_inner();
+    owned_app(&state, app_id, &user, Need::Look).await?;
+    Ok(HttpResponse::Ok().json(registries::list(&state.db, app_id).await?))
+}
+
+/// `PUT /apps/{id}/registries/{host}` — log the app in at a registry, for
+/// the images its Dockerfile starts from.
+pub async fn set_registry(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(Uuid, String)>,
+    body: web::Json<RegistryLogin>,
+) -> ApiResult<HttpResponse> {
+    let (app_id, host) = path.into_inner();
+    owned_app(&state, app_id, &user, Need::Change).await?;
+    let host = shared::registry_host(&host).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "`{host}` is not the name of a registry. Give its host, as in `ghcr.io` or `registry.example.com:5000`."
+        ))
+    })?;
+    let username = body.username.trim();
+    if username.is_empty()
+        || username.len() > 255
+        || username.contains(':')
+        || username.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(
+            "A username is needed: up to 255 characters, without `:`.",
+        ));
+    }
+    if body.password.is_empty()
+        || body.password.len() > MAX_SECRET_BYTES
+        || body.password.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(
+            "A password or access token is needed, in one line.",
+        ));
+    }
+    // Every server that builds the app has to know what to do with it.
+    let mut servers: Vec<Uuid> = apps::agent_of(&state.db, app_id, user.id)
+        .await?
+        .into_iter()
+        .collect();
+    servers.extend(
+        instances::servers(&state.db, app_id)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id),
+    );
+    for server in servers {
+        if let Some(name) = agents::lacks(&state.db, server, shared::knows::REGISTRIES).await? {
+            return Err(ApiError::conflict(format!(
+                "The server '{name}' runs an older merkeb that cannot log in at a registry. Upgrade it with `merkeb server upgrade user@host`."
+            )));
+        }
+    }
+    registries::set(
+        &state.db,
+        app_id,
+        &host,
+        username,
+        &state.vault.seal(&body.password),
+    )
+    .await?;
+    state.notify_agents();
+    Ok(HttpResponse::Ok().json(registries::list(&state.db, app_id).await?))
+}
+
+/// `DELETE /apps/{id}/registries/{host}`
+pub async fn remove_registry(
+    state: web::Data<AppState>,
+    user: AuthUser,
+    path: web::Path<(Uuid, String)>,
+) -> ApiResult<HttpResponse> {
+    let (app_id, host) = path.into_inner();
+    owned_app(&state, app_id, &user, Need::Change).await?;
+    let host = shared::registry_host(&host).unwrap_or(host);
+    if registries::remove(&state.db, app_id, &host).await? == 0 {
+        return Err(ApiError::not_found(format!(
+            "This app is not logged in at '{host}'"
+        )));
+    }
+    state.notify_agents();
+    Ok(HttpResponse::NoContent().finish())
 }
 
 async fn domain_state(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiResult<DomainChange> {

@@ -1114,6 +1114,7 @@ pub mod test_support {
             instance: false,
             peers: Vec::new(),
             spread: false,
+            registries: Vec::new(),
         }
     }
 }

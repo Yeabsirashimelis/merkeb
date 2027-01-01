@@ -15,6 +15,7 @@ pub mod logs;
 pub mod metrics_cmd;
 pub mod offsite_cmd;
 pub mod preview_cmd;
+pub mod registry_cmd;
 pub mod secret_cmd;
 pub mod server_cmd;
 pub mod team_cmd;

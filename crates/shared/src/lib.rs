@@ -554,7 +554,9 @@ pub mod knows {
     /// Read a job's schedule on the clock of a time zone.
     pub const TIMEZONES: &str = "timezones";
     /// All of them, for an agent of this version to report.
-    pub const ALL: &[&str] = &[TIMEZONES];
+    /// Log in at a registry for the images a build starts from.
+    pub const REGISTRIES: &str = "registries";
+    pub const ALL: &[&str] = &[TIMEZONES, REGISTRIES];
 }
 
 /// Whether a job can be called this: it is written in commands, in the
@@ -674,6 +676,75 @@ pub struct SecretChange {
     pub restarted: bool,
 }
 
+/// A login at a container registry as shown to users: never the password.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RegistryInfo {
+    pub host: String,
+    pub username: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// What logs an app in at a registry.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RegistryLogin {
+    pub username: String,
+    /// A password, or the access token the registry gives in place of one.
+    pub password: String,
+}
+
+/// A login as a server is given it, for the images a build starts from.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct Registry {
+    pub host: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// The host of a registry as logins are kept under: `ghcr.io`,
+/// `registry.example.com:5000`. Docker Hub is `docker.io` whichever of its
+/// names is given. `None` for what is not the host of a registry.
+pub fn registry_host(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(&text)
+        .trim_end_matches('/');
+    let (name, port) = match text.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (text, None),
+    };
+    if let Some(port) = port
+        && !port.parse::<u16>().is_ok_and(|port| port != 0)
+    {
+        return None;
+    }
+    let label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if name.is_empty() || name.len() > 253 || !name.split('.').all(label) {
+        return None;
+    }
+    if port.is_none()
+        && matches!(
+            name,
+            "docker.io"
+                | "index.docker.io"
+                | "registry-1.docker.io"
+                | "registry.hub.docker.com"
+                | "hub.docker.com"
+                | "docker.com"
+        )
+    {
+        return Some("docker.io".to_string());
+    }
+    Some(text.to_string())
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct DomainRequest {
     pub domain: String,
@@ -730,6 +801,9 @@ pub struct AppSpec {
     /// the others is up.
     #[serde(default)]
     pub spread: bool,
+    /// Where to log in for the images the app's Dockerfile starts from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registries: Vec<Registry>,
 }
 
 /// The name an app is asked for under between its servers. It is in no
@@ -1097,6 +1171,42 @@ mod preview_tests {
             &"x".repeat(21),
         ] {
             assert!(!preview_label_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_registry_is_known_by_its_host() {
+        for (given, kept) in [
+            ("ghcr.io", "ghcr.io"),
+            (" GHCR.IO ", "ghcr.io"),
+            (
+                "https://registry.example.com:5000/",
+                "registry.example.com:5000",
+            ),
+            ("localhost:18500", "localhost:18500"),
+            ("10.0.0.7:5000", "10.0.0.7:5000"),
+            ("docker.io", "docker.io"),
+            ("index.docker.io", "docker.io"),
+            ("https://index.docker.io/", "docker.io"),
+            ("registry-1.docker.io", "docker.io"),
+            ("hub.docker.com", "docker.io"),
+            ("quay.io", "quay.io"),
+        ] {
+            assert_eq!(registry_host(given).as_deref(), Some(kept), "{given}");
+        }
+        for bad in [
+            "",
+            "ghcr.io/team",
+            "ghcr.io/team/image:1",
+            "ghcr.io:0",
+            "ghcr.io:port",
+            "ghcr.io:99999",
+            "-bad.io",
+            "a..b",
+            "user@ghcr.io",
+            "two words",
+        ] {
+            assert_eq!(registry_host(bad), None, "{bad}");
         }
     }
 }

@@ -121,6 +121,16 @@ pub async fn create_preview(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    // It is built from the same images.
+    sqlx::query(
+        "INSERT INTO registries (app_id, host, username, password, updated_at)
+         SELECT $1, host, username, password, $3 FROM registries WHERE app_id = $2",
+    )
+    .bind(id)
+    .bind(parent)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -460,6 +470,7 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 instance: row.try_get("instance")?,
                 peers: Vec::new(),
                 spread: false,
+                registries: Vec::new(),
             })
         })
         .collect::<Result<_, Error>>()?;

@@ -25,6 +25,27 @@ const QUEUE: usize = 10_000;
 /// Longest line forwarded. The rest of a longer one is cut off.
 pub const MAX_LINE: usize = 8 * 1024;
 
+/// The last lines a step wrote, for telling why it failed.
+#[derive(Clone, Default)]
+pub struct Kept(Arc<std::sync::Mutex<VecDeque<String>>>);
+
+impl Kept {
+    const LINES: usize = 200;
+
+    fn keep(&self, line: &str) {
+        let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.len() == Self::LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line.to_string());
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        lines.iter().cloned().collect()
+    }
+}
+
 /// Handle for sending app output to the server. Cheap to clone.
 #[derive(Clone)]
 pub struct LogSink {
@@ -90,10 +111,27 @@ impl LogSink {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
+        self.pipe_keeping(app_id, stream, reader, None)
+    }
+
+    /// As `pipe`, and the last lines are kept in `kept` as well.
+    pub fn pipe_keeping<R>(
+        &self,
+        app_id: Uuid,
+        stream: &'static str,
+        reader: R,
+        kept: Option<Kept>,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let sink = self.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(reader);
             while let Some(line) = read_line(&mut reader).await {
+                if let Some(kept) = &kept {
+                    kept.keep(&line);
+                }
                 sink.send(app_id, stream, line);
             }
         })

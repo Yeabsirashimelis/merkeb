@@ -62,6 +62,9 @@ to use the features listed as done.
 ### Configuration
 - [x] Environment variables in `merkeb.toml` (`merkeb env`)
 - [x] Encrypted secrets stored on the server (`merkeb secret`)
+- [x] Logins at container registries, for Dockerfiles that start from
+      private images (`merkeb registry login`): encrypted on the control
+      server, given to a build, never kept on an app's server
 - [x] Misspelt settings in `merkeb.toml` reported; comments in it kept
 
 ### Databases
@@ -92,6 +95,8 @@ to use the features listed as done.
 - [x] Custom domains (`merkeb domain`), checked to lead to the server
 - [x] Automatic HTTPS through Caddy, managed by the agent; the reason a
       certificate was refused is written to the app's log
+- [x] A current Caddy on every server: where the system's own is from
+      before 2.7 or missing, it comes from Caddy's own repository
 - [x] Addresses checked from your computer after a deploy
 - [x] Servers with only an IPv6 address
 - [x] Static sites on servers without Caddy
@@ -134,7 +139,8 @@ to use the features listed as done.
 - [x] Password changes, resets, and a limit on wrong guesses
 - [x] An audit record of every change (`merkeb audit`)
 - [x] Scheduled jobs: commands of an app run on a cron schedule on its
-      server, with a time limit, never two runs of one job at once, run
+      server, in UTC or on the clock of a time zone (`timezone`, with
+      daylight saving handled), with a time limit, never two runs of one job at once, run
       on request (`merkeb jobs run`), with the history of each and an
       alert when one fails; kept running while the control server is away
 - [x] Alerts when an app goes down, a release does not start, an app

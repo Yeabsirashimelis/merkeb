@@ -250,6 +250,29 @@ if (role === "user") {
     assert.ok(!(await page.content()).includes(value), "the value is in the output");
   });
 
+  await step("the app is logged in at a registry and out again, and the password is never shown", async () => {
+    await tab("secrets");
+    const password = "dash-registry-password-5512";
+    await page.locator('input[name="registry"]').fill("ghcr.io/team");
+    await page.locator('input[name="registry-user"]').fill("dash");
+    await page.locator('input[name="registry-password"]').fill(password);
+    await page.locator('[data-test="save-registry"]').click();
+    await said("A registry is named by its host");
+    await page.locator('input[name="registry"]').fill("GHCR.io");
+    await page.locator('[data-test="save-registry"]').click();
+    await said("is logged in at ghcr.io");
+    const row = page.locator('tr[data-registry="ghcr.io"]');
+    await row.waitFor();
+    assert.ok((await row.innerText()).includes("dash"), "the username is not shown");
+    assert.equal(await page.locator('input[name="registry-password"]').inputValue(), "");
+    assert.ok(!(await page.content()).includes(password), "the password is on the page");
+    await page.locator('[data-test="remove-registry-ghcr.io"]').click();
+    await confirm();
+    await said("is logged out at ghcr.io");
+    await row.waitFor({ state: "detached" });
+    assert.equal(await page.locator("#trouble").count(), 0, "the page reports a problem");
+  });
+
   await step("the secret is removed, and the app starts without it", async () => {
     await tab("secrets");
     await page.locator('[data-test="remove-secret-DASH_SECRET"]').click();

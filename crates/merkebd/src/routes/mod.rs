@@ -114,6 +114,18 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             "/apps/{id}/secrets/{name}",
             web::delete().to(settings::remove_secret),
         )
+        .route(
+            "/apps/{id}/registries",
+            web::get().to(settings::list_registries),
+        )
+        .route(
+            "/apps/{id}/registries/{host}",
+            web::put().to(settings::set_registry),
+        )
+        .route(
+            "/apps/{id}/registries/{host}",
+            web::delete().to(settings::remove_registry),
+        )
         .route("/apps/{id}/domains", web::get().to(settings::list_domains))
         .route("/apps/{id}/domains", web::post().to(settings::add_domain))
         .route(

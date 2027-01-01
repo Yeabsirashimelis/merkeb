@@ -512,6 +512,7 @@ mod tests {
             instance: false,
             peers: Vec::new(),
             spread: false,
+            registries: Vec::new(),
         }
     }
 

@@ -87,6 +87,18 @@ pub async fn spec(
                 Err(e) => eprintln!("Secret {name} of app '{}' was skipped: {e}", app.name),
             }
         }
+        for (host, username, sealed) in
+            crate::repo::registries::sealed_for_app(&state.db, app.app_id).await?
+        {
+            match state.vault.unseal(&sealed) {
+                Ok(password) => app.registries.push(shared::Registry {
+                    host,
+                    username,
+                    password,
+                }),
+                Err(e) => eprintln!("The login at {host} of app '{}' was skipped: {e}", app.name),
+            }
+        }
     }
     let databases = crate::routes::databases::specs_for_agent(&state, agent.id).await?;
     let job_requests = crate::repo::jobs::requests_for_agent(&state.db, agent.id).await?;

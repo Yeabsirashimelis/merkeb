@@ -192,7 +192,7 @@ fn allowed(method: &Method, path: &str) -> bool {
                 [
                     "apps",
                     _,
-                    "logs" | "metrics" | "releases" | "domains" | "secrets"
+                    "logs" | "metrics" | "releases" | "domains" | "secrets" | "registries"
                 ]
             )
             | (
@@ -206,7 +206,7 @@ fn allowed(method: &Method, path: &str) -> bool {
             | ("GET", ["apps", _, "jobs"])
             | ("GET", ["apps", _, "jobs", _, "runs"])
             | ("POST", ["apps", _, "jobs", _, "run"])
-            | ("PUT" | "DELETE", ["apps", _, "secrets", _])
+            | ("PUT" | "DELETE", ["apps", _, "secrets" | "registries", _])
             | ("DELETE", ["apps", _, "domains", _])
             | ("GET" | "POST", ["databases", _, "backups"])
             | ("GET", ["databases", _, "backups" | "restores", _])

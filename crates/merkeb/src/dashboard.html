@@ -750,6 +750,7 @@ function domainsTab(section, id, app) {
 }
 
 const SECRET = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const REGISTRY = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$/;
 function secretsTab(section, id, app) {
   const list = table("secrets", ["Name", "Set", ">"], "This app has no secrets.");
   const name = el("input", { name: "name", placeholder: "NAME", "aria-label": "Name", autocomplete: "off", spellcheck: "false" });
@@ -770,7 +771,39 @@ function secretsTab(section, id, app) {
   list.panel.append(form);
   section.append(list.panel, el("p", { class: "note" },
     "Secrets are kept encrypted on the server and given to the app when it starts. Their values are never shown; save one again to change it. A change restarts the app."));
+
+  // Where the app is logged in for the private images its Dockerfile starts from.
+  const logins = table("registries", ["Registry", "Username", "Since", ">"], "This app is logged in at no registry.");
+  const host = el("input", { name: "registry", placeholder: "ghcr.io", "aria-label": "Registry", autocomplete: "off", spellcheck: "false" });
+  const who = el("input", { name: "registry-user", placeholder: "username", "aria-label": "Username", autocomplete: "off", spellcheck: "false" });
+  const pass = el("input", { name: "registry-password", type: "password", placeholder: "password or access token", "aria-label": "Password or access token", autocomplete: "new-password" });
+  const login = el("button", { class: "primary", "data-test": "save-registry" }, "Log in");
+  logins.panel.append(el("form", { class: "row", onsubmit: (event) => {
+    event.preventDefault();
+    act(login, async () => {
+      const at = host.value.trim().toLowerCase();
+      if (!REGISTRY.test(at)) throw new Error("A registry is named by its host, as in ghcr.io or registry.example.com:5000.");
+      if (!who.value.trim() || !pass.value) throw new Error("A username and a password or access token are needed.");
+      await api("PUT", `/apps/${id}/registries/${at}`, { username: who.value.trim(), password: pass.value });
+      host.value = ""; who.value = ""; pass.value = "";
+      say(`${app().name} is logged in at ${at}`);
+      await refresh();
+    });
+  } }, host, who, pass, login));
+  section.append(el("h2", null, "Registry logins"), logins.panel, el("p", { class: "note" },
+    "For an app whose Dockerfile starts from a private image. The password is kept encrypted on the server, given to a build and never shown; log in again to change it."));
   refresh = async () => {
+    const kept = await get(`/apps/${id}/registries`);
+    logins.fill(kept.map((one) => {
+      const drop = el("button", { class: "small danger", "data-test": `remove-registry-${one.host}`, onclick: () => act(drop, async () => {
+        if (!await ask({ title: `Log out at ${one.host}?`, text: `The next build of ${app().name} fetches nothing private from there.`, action: "Log out", danger: true })) return;
+        await api("DELETE", `/apps/${id}/registries/${one.host}`);
+        say(`${app().name} is logged out at ${one.host}`);
+        await refresh();
+      }) }, "Log out");
+      return el("tr", { "data-registry": one.host },
+        el("td", { class: "mono" }, one.host), el("td", null, one.username), el("td", null, time(one.updated_at)), el("td", { class: "right" }, drop));
+    }));
     const secrets = await get(`/apps/${id}/secrets`);
     list.fill(secrets.map((secret) => {
       const drop = el("button", { class: "small danger", "data-test": `remove-secret-${secret.name}`, onclick: () => act(drop, async () => {

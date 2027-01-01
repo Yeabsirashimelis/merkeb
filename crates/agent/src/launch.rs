@@ -600,15 +600,25 @@ impl Step {
 
     /// Send the step's output to the app's log, wait for it to finish and
     /// say how it ended.
-    pub async fn finish(mut self, logs: &LogSink, app_id: Uuid) -> Result<Ended> {
+    pub async fn finish(self, logs: &LogSink, app_id: Uuid) -> Result<Ended> {
+        self.finish_keeping(logs, app_id, None).await
+    }
+
+    /// As `finish`, and the last lines the step wrote are kept in `kept`.
+    pub async fn finish_keeping(
+        mut self,
+        logs: &LogSink,
+        app_id: Uuid,
+        kept: Option<&crate::logs::Kept>,
+    ) -> Result<Ended> {
         let stdout = self
             .tree
             .take_stdout()
-            .map(|out| logs.pipe(app_id, "stdout", out));
+            .map(|out| logs.pipe_keeping(app_id, "stdout", out, kept.cloned()));
         let stderr = self
             .tree
             .take_stderr()
-            .map(|err| logs.pipe(app_id, "stderr", err));
+            .map(|err| logs.pipe_keeping(app_id, "stderr", err, kept.cloned()));
         let status = self.tree.wait().await?;
         // A background process the step left behind may still hold the
         // pipes open; the step itself is over.

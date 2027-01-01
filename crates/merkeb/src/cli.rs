@@ -329,6 +329,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Log this app in at the registries its private images come from
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
+    },
     /// Manage the domains that reach this app over HTTPS
     Domain {
         #[command(subcommand)]
@@ -467,6 +472,28 @@ pub enum SecretAction {
         /// Do not restart the app now
         #[arg(long)]
         no_restart: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RegistryAction {
+    /// Log in: merkeb registry login ghcr.io --username you (the password is asked for)
+    Login {
+        /// The registry's host, as in ghcr.io or registry.example.com:5000
+        host: String,
+        /// Who to log in as. Asked for when left out.
+        #[arg(long, short)]
+        username: Option<String>,
+        /// Read the password or access token from standard input
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List where this app is logged in (passwords are never shown)
+    List,
+    /// Forget the login at a registry
+    Logout {
+        /// The registry's host
+        host: String,
     },
 }
 

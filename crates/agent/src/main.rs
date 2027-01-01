@@ -301,7 +301,7 @@ async fn run(config: AgentConfig) -> Result<()> {
                 failures = 0;
                 revision = Some(spec.revision);
                 if specs != spec.apps
-                    && let Ok(bytes) = serde_json::to_vec(&spec.apps)
+                    && let Ok(bytes) = serde_json::to_vec(&containers::without_logins(&spec.apps))
                     && let Err(e) = sandbox::write_private(&last_spec, &bytes)
                 {
                     eprintln!("Could not remember what the server asked for: {e}");

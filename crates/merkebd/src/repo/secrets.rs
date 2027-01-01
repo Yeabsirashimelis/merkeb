@@ -56,9 +56,9 @@ pub async fn sealed_for_app(db: &Db, app_id: Uuid) -> Result<Vec<(String, Vec<u8
 }
 
 /// How many values the database holds that the master key has sealed:
-/// app secrets and database passwords.
+/// app secrets, database passwords and registry logins.
 pub async fn count_sealed(db: &Db) -> Result<i64, Error> {
-    sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM secrets) + (SELECT COUNT(*) FROM databases)")
+    sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM secrets) + (SELECT COUNT(*) FROM databases) + (SELECT COUNT(*) FROM registries)")
         .fetch_one(db)
         .await
 }

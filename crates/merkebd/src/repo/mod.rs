@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod mounts;
+pub mod registries;
 pub mod releases;
 pub mod secrets;
 pub mod settings;

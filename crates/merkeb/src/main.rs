@@ -16,12 +16,13 @@ mod ssh;
 use crate::api::ApiFailure;
 use crate::cli::{
     AlertAction, Commands, DbAction, DomainAction, EnvAction, JobAction, OffsiteAction,
-    PreviewAction, SecretAction, ServerAction, TeamAction, TokenAction, UserAction, parse_cli,
+    PreviewAction, RegistryAction, SecretAction, ServerAction, TeamAction, TokenAction, UserAction,
+    parse_cli,
 };
 use crate::commands::{
     alerts_cmd, app_cmd, auth_cmd, dashboard_cmd, db_cmd, deploy, domain_cmd, env_cmd, forge_cmd,
     github_cmd, init, install_cmd, jobs_cmd, logs, metrics_cmd, offsite_cmd, preview_cmd,
-    secret_cmd, server_cmd, team_cmd, token_cmd, upgrade_cmd, user_cmd,
+    registry_cmd, secret_cmd, server_cmd, team_cmd, token_cmd, upgrade_cmd, user_cmd,
 };
 use reqwest::StatusCode;
 
@@ -163,6 +164,15 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             } => secret_cmd::set(assignment, no_restart).await,
             SecretAction::List => secret_cmd::list().await,
             SecretAction::Remove { name, no_restart } => secret_cmd::remove(name, no_restart).await,
+        },
+        Commands::Registry { action } => match action {
+            RegistryAction::Login {
+                host,
+                username,
+                password_stdin,
+            } => registry_cmd::login(host, username, password_stdin).await,
+            RegistryAction::List => registry_cmd::list().await,
+            RegistryAction::Logout { host } => registry_cmd::logout(host).await,
         },
         Commands::Db { action } => match action {
             DbAction::Create {

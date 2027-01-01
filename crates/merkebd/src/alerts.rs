@@ -621,14 +621,26 @@ async fn mail(
         .await
         .map(|_| ())
         .map_err(|e| {
-            // Nothing answered there, as far as can be told: it said
-            // nothing, and nothing was wrong with what either side showed.
-            let unanswered = !(e.is_response()
-                || e.is_permanent()
-                || e.is_transient()
-                || e.is_client()
-                || e.is_tls()
-                || e.is_timeout());
+            // Nothing answered at that address: it refused the connection
+            // or could not be reached. Anything else is an answer, also
+            // a certificate that is not believed.
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            let mut unanswered = false;
+            while let Some(error) = cause {
+                if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                    use std::io::ErrorKind::*;
+                    unanswered = matches!(
+                        io.kind(),
+                        ConnectionRefused
+                            | HostUnreachable
+                            | NetworkUnreachable
+                            | AddrNotAvailable
+                            | TimedOut
+                    );
+                    break;
+                }
+                cause = error.source();
+            }
             (format!("{host} did not take the mail: {e}"), unanswered)
         })
 }
@@ -733,19 +745,20 @@ async fn send_trusting(
         })?;
     if matches!(url.scheme(), "smtp" | "smtps") {
         // A name with several addresses: the next is tried where one
-        // does not answer at all, as mail programs do.
-        let mut last = Ok(());
+        // does not answer at all, as mail programs do. What is told is
+        // what an address that answered said, before one that did not.
+        let mut unanswered = None;
         for target in found
             .iter()
             .filter(|address| anywhere || public(address.ip()))
         {
-            last = mail(url, host, *target, event, anywhere, trusted).await;
-            match &last {
-                Err((_, true)) => continue,
-                _ => break,
+            match mail(url, host, *target, event, anywhere, trusted).await {
+                Ok(()) => return Ok(()),
+                Err((why, true)) => unanswered = Some(why),
+                Err((why, false)) => return Err(why),
             }
         }
-        return last.map_err(|(why, _)| why);
+        return Err(unanswered.unwrap_or_else(|| format!("{host} could not be found.")));
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))

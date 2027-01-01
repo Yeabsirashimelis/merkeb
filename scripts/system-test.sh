@@ -1882,10 +1882,48 @@ HOOK="$WORK/st-hook"
 FRAIL="$WORK/st-frail"
 mkdir -p "$HOOK" "$FRAIL"
 cat > "$HOOK/server.py" <<'EOF'
-import http.server, os
+import http.server, os, socketserver, threading
 
 got = []
+mail = []
 state = {"broken": "no"}
+
+class Smtp(socketserver.StreamRequestHandler):
+    """A mail server that takes every mail and keeps it."""
+    def handle(self):
+        self.wfile.write(b"220 sink ESMTP\r\n")
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                return
+            word = line.split(b" ")[0].strip().upper()
+            if word == b"EHLO":
+                self.wfile.write(b"250-sink\r\n250 AUTH PLAIN LOGIN\r\n")
+            elif word == b"AUTH":
+                mail.append(line.decode().strip())
+                self.wfile.write(b"235 welcome\r\n")
+            elif word == b"DATA":
+                self.wfile.write(b"354 go on\r\n")
+                text = b""
+                while True:
+                    part = self.rfile.readline()
+                    if not part or part == b".\r\n":
+                        break
+                    text += part
+                mail.append(text.decode(errors="replace"))
+                self.wfile.write(b"250 queued\r\n")
+            elif word == b"QUIT":
+                self.wfile.write(b"221 bye\r\n")
+                return
+            else:
+                if word in (b"MAIL", b"RCPT"):
+                    mail.append(line.decode().strip())
+                self.wfile.write(b"250 ok\r\n")
+
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+threading.Thread(
+    target=socketserver.ThreadingTCPServer(("127.0.0.1", 18025), Smtp).serve_forever,
+    daemon=True).start()
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -1901,7 +1939,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"ok")
 
     def do_GET(self):
-        body = state["broken"] if self.path == "/broken" else "\n".join(got)
+        body = state["broken"] if self.path == "/broken" else "\n".join(mail if self.path == "/mail" else got)
         self.send_response(200)
         self.end_headers()
         self.wfile.write(body.encode())
@@ -1973,6 +2011,39 @@ m alerts || die "\`merkeb alerts\` failed"
 expect "127.0.0.1"
 case "$said" in *"/hook"*) die "the address of the alert is shown" ;; esac
 
+# By email too: handed to a mail server, logged in as the one named.
+# Wait until the mail server was handed something that holds $1.
+mailed() {
+    local got=""
+    for _ in $(seq 1 "${2:-30}"); do
+        got="$(answer 18086 /mail)"
+        case "$got" in *"$1"*) return 0 ;; esac
+        sleep 5
+    done
+    printf '%s\n' "$got" | sed 's/^/    /'
+    die "no mail was handed over that holds: $1"
+}
+refused alerts add --email ops@example.com
+expect "--smtp smtp.example.com"
+refused alerts add --email ops@example.com --smtp 127.0.0.1:18099
+expect "so the alert was not added"
+MERKEB_SMTP_PASSWORD='p@ss:w/rd' m alerts add --name mail --email ops@example.com --email second@example.com \
+    --smtp 127.0.0.1:18025 --smtp-user alerts@example.com || die "could not add an alert by email"
+expect "Alert 'mail' added"
+expect "(email)"
+mailed 'RCPT TO:<ops@example.com>' 6
+mailed 'RCPT TO:<second@example.com>' 1
+mailed 'MAIL FROM:<alerts@example.com>' 1
+mailed 'this is where st-admin is told' 1
+# What it logged in with is what was given, whatever signs are in it.
+mailed "AUTH PLAIN $(printf '\0alerts@example.com\0p@ss:w/rd' | base64)" 1
+m alerts || die "\`merkeb alerts\` failed"
+case "$said" in *'p@ss'*|*'p%40ss'*) die "the password of the mail account is shown" ;; esac
+# A channel of Microsoft Teams is sent a card.
+MERKEB_ALERT_URL=http://127.0.0.1:18086/hook m alerts add --name teams --format teams || die "could not add an alert for Teams"
+expect "(teams)"
+told '"contentType":"application/vnd.microsoft.card.adaptive"' 6
+
 # It stops by itself once: it is started again, and that is told.
 answer 18087 /crash >/dev/null
 told '"event":"app_restarted"'
@@ -1983,6 +2054,8 @@ remote "curl -s --max-time 10 -X POST http://127.0.0.1:18086/break" >/dev/null
 answer 18087 /crash >/dev/null
 told '"event":"app_down"' 90
 told 'st-frail is down on'
+mailed 'st-frail is down on' 12
+told '"type":"TextBlock","text":"st-frail is down on' 12
 inside "$FRAIL" m status || die "\`merkeb status\` failed"
 expect "CRASHED"
 # What broke it is mended: it comes back by itself, and that is told.
@@ -1991,6 +2064,8 @@ told '"event":"app_recovered"' 60
 [ "$(answer 18087 /)" = "frail" ] || die "the app did not come back"
 [ "$(times_told '"event":"app_down"')" = "1" ] || die "the app going down was told more than once"
 [ "$(times_told '"event":"app_recovered"')" = "1" ] || die "the app coming back was told more than once"
+m alerts remove mail || die "could not remove the alert by email"
+m alerts remove teams || die "could not remove the alert for Teams"
 
 step "Scheduled jobs run when their time comes and when asked, and say when they fail"
 JOBS="$WORK/st-jobs"

@@ -1810,13 +1810,17 @@ PY
     again="$(said_by "$got" "$second_name" connects)"
     caddy="$(remote 'caddy version' | sed 's/^v//' | cut -d' ' -f1)"
     minor="$(printf '%s' "$caddy" | cut -d. -f2)"
+    # merkeb installs a Caddy that leaves such connections open.
     if [ "$(printf '%s' "$caddy" | cut -d. -f1)" -gt 2 ] || [ "${minor:-0}" -ge 7 ]; then
         [ "$again" = 1 ] || die "Caddy $caddy closed the connection to the database when its configuration changed: $got"
         remote "grep -q 'stream_close_delay' /etc/merkeb/caddy/apps.caddy" || die "Caddy $caddy was not told to leave connections open"
     else
-        [ "$again" -le 2 ] || die "the connection to the database was made $again times: $got"
-        echo "    Caddy $caddy ends open connections when its configuration changes: the app connected again"
+        die "the first server was given Caddy $caddy, which ends open connections when its configuration changes"
     fi
+    caddy="$(remote2 'caddy version' | sed 's/^v//' | cut -d' ' -f1)"
+    minor="$(printf '%s' "$caddy" | cut -d. -f2)"
+    [ "$(printf '%s' "$caddy" | cut -d. -f1)" -gt 2 ] || [ "${minor:-0}" -ge 7 ] \
+        || die "the second server was given Caddy $caddy, which is from before 2.7"
 
     # The agent of the second server starts again, with nothing changed:
     # the way to the databases is there at once.
@@ -1846,7 +1850,7 @@ PY
     m db delete st_spread_redis --yes || die "could not delete the Redis database of the app that was on two servers"
     m server remove st-second || die "could not remove the second server"
     m server uninstall "$SECOND" "${second_connection[@]}" --yes || die "the second server could not be uninstalled"
-    remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ]' \
+    remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ] && [ ! -e /etc/apt/sources.list.d/merkeb-caddy.list ] && [ ! -e /usr/share/keyrings/merkeb-caddy.asc ]' \
         || die "merkeb left something on the second server"
 else
     step "An app on two servers: skipped, SECOND names no second machine"
@@ -2428,7 +2432,8 @@ remote '
     left=""
     for path in /var/lib/merkeb /etc/merkeb /usr/local/lib/merkeb /usr/local/bin/merkebd \
         /usr/local/bin/merkeb-agent /etc/systemd/system/merkebd.service \
-        /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf; do
+        /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf \
+        /etc/apt/sources.list.d/merkeb-caddy.list /usr/share/keyrings/merkeb-caddy.asc; do
         [ ! -e "$path" ] || left="$left $path"
     done
     [ -z "$(getent passwd | grep -E "^(mkb-|merkeb[:-])")" ] || left="$left users"

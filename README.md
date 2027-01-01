@@ -736,10 +736,10 @@ out stops it there.
   say the right port on each server, so the app needs no change. What
   is said there travels to the first server and back, so a query from
   another server takes that much longer.
-- When the first server's proxy takes a new configuration, at a deploy
-  of any app there, Caddy 2.7 and newer leave the open connections to
-  the database alone. An older Caddy ends them, and the app connects
-  again, as it does after any restart of a database.
+- The open connections to the database stay open when the first
+  server's proxy takes a new configuration, at a deploy of any app
+  there. Only a Caddy of your own from before 2.7, which merkeb leaves
+  as it is, ends them; the app then connects again.
 - Previews run on the first server.
 
 ### Projects with several services
@@ -1218,8 +1218,10 @@ in `journalctl -u <service>`. Users: `merkeb`, `merkeb-mongodb`, and one `mkb-â€
 
 Besides its own files, the setup:
 
-- installs Caddy (on RHEL-type systems from the repository Caddy's makers
-  keep for them, which it adds), and adds a few lines at the top of `/etc/caddy/Caddyfile`
+- installs Caddy. Where the system carries none (RHEL-type systems) or
+  one from before 2.7 (Debian and Ubuntu), it comes from the repository
+  Caddy's makers keep, which the setup adds, and `merkeb server upgrade`
+  brings an old one that merkeb installed up to date. It adds a few lines at the top of `/etc/caddy/Caddyfile`
   (marked as merkeb's) that make Caddy take commands on a socket only root
   can open and load the sites of your apps. What the file held is kept;
 - installs a compiler, make and git, which many packages need to build;

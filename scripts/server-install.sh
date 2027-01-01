@@ -442,6 +442,64 @@ set_caddy_email() {
     say "Certificate authorities are given $ACME_EMAIL"
 }
 
+# The first two numbers of the Caddy here, as in "2 6".
+caddy_numbers() {
+    caddy version 2>/dev/null | sed -n 's/^v\{0,1\}\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1
+}
+
+# Whether the Caddy here is from before 2.7. Such a one ends every open
+# connection when its configuration changes, which is at each deploy:
+# an app on several servers then loses its connections to its database.
+caddy_is_old() {
+    local major="" minor=""
+    read -r major minor <<NUMBERS || true
+$(caddy_numbers)
+NUMBERS
+    if [ -z "$major" ] || [ -z "$minor" ]; then
+        return 1
+    fi
+    [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 7 ]; }
+}
+
+# Take Caddy from the repository its makers keep, where the system's own
+# package is old or missing.
+newer_caddy() {
+    local log status=0
+    if command -v apt-get >/dev/null; then
+        local key=/usr/share/keyrings/merkeb-caddy.asc list=/etc/apt/sources.list.d/merkeb-caddy.list
+        command -v curl >/dev/null || packages "curl ca-certificates" curl curl || return 1
+        if ! curl -fsSL --retry 3 --retry-delay 2 https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$key.new" \
+            || ! grep -q 'BEGIN PGP PUBLIC KEY BLOCK' "$key.new"; then
+            rm -f "$key.new"
+            return 1
+        fi
+        mv "$key.new" "$key"
+        chmod 644 "$key"
+        echo "deb [signed-by=$key] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" > "$list"
+        note_installed caddy-repository
+        log="$(mktemp)"
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update >"$log" 2>&1 || true
+        # The Caddyfile here is merkeb's to change: it is kept as it is.
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 \
+            -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
+            install -y caddy >>"$log" 2>&1 || status=$?
+        if [ "$status" != "0" ]; then
+            echo "The package manager said:" >&2
+            tail -n 15 "$log" | sed 's/^/    /' >&2
+        fi
+        rm -f "$log"
+        return "$status"
+    elif command -v dnf >/dev/null; then
+        dnf install -y 'dnf-command(copr)' >/dev/null 2>&1 || return 1
+        dnf copr enable -y @caddy/caddy >/dev/null 2>&1 || return 1
+        note_installed copr-caddy
+        dnf install -y caddy >/dev/null 2>&1 || true
+        dnf upgrade -y caddy >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+}
+
 # Install Caddy and make it load the site files the agent writes. Prints
 
 # the lines for the agent's configuration.
@@ -470,7 +528,26 @@ setup_proxy() {
                 packages caddy caddy caddy || true
             fi
         fi
+        # A system that carries no Caddy at all.
+        if ! command -v caddy >/dev/null && command -v apt-get >/dev/null; then
+            say "Adding Caddy's own package repository, which this system needs for it"
+            newer_caddy || true
+        fi
         ! command -v caddy >/dev/null || note_installed caddy
+    fi
+    # The Caddy some systems carry is years old. One that merkeb
+    # installed is brought up to date, now and when the server is upgraded.
+    if command -v caddy >/dev/null && was_installed caddy && caddy_is_old; then
+        local had
+        had="$(caddy_numbers | tr ' ' '.')"
+        say "Caddy $had is old: taking a current one from Caddy's own package repository"
+        if newer_caddy && ! caddy_is_old; then
+            systemctl daemon-reload
+            systemctl try-restart caddy >/dev/null 2>&1 || true
+            say "Caddy is now $(caddy_numbers | tr ' ' '.')"
+        else
+            warn "A current Caddy could not be installed, so Caddy $had stays. Everything works with it; only an app on several servers makes its connections to its database again after each deploy on this server."
+        fi
     fi
     if ! command -v caddy >/dev/null; then
         warn "Caddy could not be installed. Apps will run, but their domains will not be served."
@@ -1848,6 +1925,9 @@ remove_proxy() {
         elif command -v pacman >/dev/null; then
             pacman -Rns --noconfirm caddy >/dev/null 2>&1 \
                 || LEFT+=("the Caddy package, which could not be removed: pacman -Rns caddy")
+        fi
+        if was_installed caddy-repository; then
+            rm -f /etc/apt/sources.list.d/merkeb-caddy.list /usr/share/keyrings/merkeb-caddy.asc
         fi
         rm -rf /etc/caddy /var/lib/caddy
     else

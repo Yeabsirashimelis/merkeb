@@ -93,7 +93,7 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
         "UPDATE agents SET last_heartbeat = $2, status = 'ONLINE',
                 hostname = COALESCE($3, hostname), os = COALESCE($4, os),
                 arch = COALESCE($5, arch), version = COALESCE($6, version), proxy = $7,
-                containers = $8, shares = $9
+                containers = $8, shares = $9, knows = $10
          WHERE id = $1",
     )
     .bind(id)
@@ -105,6 +105,7 @@ pub async fn update_info(db: &Db, id: Uuid, report: &AgentReport) -> Result<(), 
     .bind(report.proxy)
     .bind(report.containers)
     .bind(report.shares)
+    .bind(report.knows.join(","))
     .execute(db)
     .await?;
     Ok(())
@@ -141,6 +142,21 @@ pub async fn reach(db: &Db, id: Uuid) -> Result<(bool, Option<String>), Error> {
         Some(row) => (row.try_get("proxy")?, row.try_get("address")?),
         None => (false, None),
     })
+}
+
+/// The name of the server, when its agent does not say it can do `what`
+/// (one of [`shared::knows`]): it is from before that.
+pub async fn lacks(db: &Db, id: Uuid, what: &str) -> Result<Option<String>, Error> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT name, knows FROM agents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(
+        row.and_then(|(name, knows)| {
+            (!knows.split(',').any(|known| known == what)).then_some(name)
+        }),
+    )
 }
 
 /// Whether the agent on this server can build a Dockerfile, and what the

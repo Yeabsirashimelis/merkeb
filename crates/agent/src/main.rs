@@ -68,6 +68,10 @@ async fn report_loop(client: ServerClient, reports: Arc<Reports>, proxy: bool, c
             containers,
             // The proxy is what requests pass between servers through.
             shares: proxy,
+            knows: shared::knows::ALL
+                .iter()
+                .map(|what| what.to_string())
+                .collect(),
             apps,
             usage,
         };

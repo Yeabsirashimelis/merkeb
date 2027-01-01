@@ -52,6 +52,12 @@ pub fn validate(config: &ReleaseConfig) -> ApiResult<()> {
                 job.name
             )));
         }
+        if let Err(reason) = shared::schedule::zone(job.timezone.as_deref()) {
+            return Err(ApiError::bad_request(format!(
+                "The `timezone` of the job `{}`: {reason}",
+                job.name
+            )));
+        }
         if let Some(timeout) = job.timeout
             && !(1..=86_400).contains(&timeout)
         {
@@ -109,9 +115,11 @@ pub async fn list(
         .map(|job| JobInfo {
             name: job.name.clone(),
             schedule: job.schedule.clone(),
+            timezone: job.timezone.clone(),
             command: job.command.clone(),
             timeout: job.timeout_secs(),
-            next_run: Schedule::parse(&job.schedule)
+            next_run: job
+                .when()
                 .ok()
                 .filter(|_| app.running)
                 .and_then(|schedule| schedule.next_after(now)),
@@ -178,6 +186,7 @@ mod tests {
             schedule: schedule.to_string(),
             command: command.to_string(),
             timeout: None,
+            timezone: None,
         }
     }
 

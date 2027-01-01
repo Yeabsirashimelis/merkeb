@@ -27,10 +27,20 @@ fn table(jobs: &[JobInfo]) -> Vec<String> {
         jobs.iter().map(of).max().unwrap_or(0).max(least)
     };
     let name = width(&|job| job.name.len(), 4);
-    let schedule = width(&|job| job.schedule.len(), 14);
+    // A schedule says its time zone when it has one; the rest are UTC.
+    let zoned = jobs.iter().any(|job| job.timezone.is_some());
+    let written = |job: &JobInfo| match &job.timezone {
+        Some(zone) => format!("{} ({zone})", job.schedule),
+        None if zoned => format!("{} (UTC)", job.schedule),
+        None => job.schedule.clone(),
+    };
+    let schedule = width(&|job| written(job).len(), 14);
     let mut lines = vec![format!(
         "  {:<name$}  {:<schedule$}  {:<16}  {:<16}  RESULT",
-        "NAME", "SCHEDULE (UTC)", "NEXT RUN (UTC)", "LAST RUN (UTC)"
+        "NAME",
+        if zoned { "SCHEDULE" } else { "SCHEDULE (UTC)" },
+        "NEXT RUN (UTC)",
+        "LAST RUN (UTC)"
     )];
     for job in jobs {
         let next = match job.next_run {
@@ -51,7 +61,11 @@ fn table(jobs: &[JobInfo]) -> Vec<String> {
         lines.push(
             format!(
                 "  {:<name$}  {:<schedule$}  {:<16}  {:<16}  {}",
-                job.name, job.schedule, next, last, ended
+                job.name,
+                written(job),
+                next,
+                last,
+                ended
             )
             .trim_end()
             .to_string(),
@@ -217,6 +231,7 @@ mod tests {
         let job = |name: &str, schedule: &str| JobInfo {
             name: name.to_string(),
             schedule: schedule.to_string(),
+            timezone: None,
             command: "x".to_string(),
             timeout: 3600,
             next_run: Some(at("2030-01-03T03:00")),
@@ -232,6 +247,17 @@ mod tests {
         stopped.next_run = None;
         let mut asked = job("new", "@daily");
         asked.waiting = true;
+        // With a time zone among them, each schedule says its own.
+        let mut zoned = job("report", "0 9 * * *");
+        zoned.timezone = Some("Africa/Addis_Ababa".to_string());
+        assert_eq!(
+            table(&[zoned, job("cleanup", "0 3 * * *")]),
+            [
+                "  NAME     SCHEDULE                        NEXT RUN (UTC)    LAST RUN (UTC)    RESULT",
+                "  report   0 9 * * * (Africa/Addis_Ababa)  2030-01-03 03:00  never",
+                "  cleanup  0 3 * * * (UTC)                 2030-01-03 03:00  never",
+            ]
+        );
         assert_eq!(
             table(&[fine, failed, stopped, asked]),
             [

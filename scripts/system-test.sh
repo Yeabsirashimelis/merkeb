@@ -1810,13 +1810,17 @@ PY
     again="$(said_by "$got" "$second_name" connects)"
     caddy="$(remote 'caddy version' | sed 's/^v//' | cut -d' ' -f1)"
     minor="$(printf '%s' "$caddy" | cut -d. -f2)"
+    # merkeb installs a Caddy that leaves such connections open.
     if [ "$(printf '%s' "$caddy" | cut -d. -f1)" -gt 2 ] || [ "${minor:-0}" -ge 7 ]; then
         [ "$again" = 1 ] || die "Caddy $caddy closed the connection to the database when its configuration changed: $got"
         remote "grep -q 'stream_close_delay' /etc/merkeb/caddy/apps.caddy" || die "Caddy $caddy was not told to leave connections open"
     else
-        [ "$again" -le 2 ] || die "the connection to the database was made $again times: $got"
-        echo "    Caddy $caddy ends open connections when its configuration changes: the app connected again"
+        die "the first server was given Caddy $caddy, which ends open connections when its configuration changes"
     fi
+    caddy="$(remote2 'caddy version' | sed 's/^v//' | cut -d' ' -f1)"
+    minor="$(printf '%s' "$caddy" | cut -d. -f2)"
+    [ "$(printf '%s' "$caddy" | cut -d. -f1)" -gt 2 ] || [ "${minor:-0}" -ge 7 ] \
+        || die "the second server was given Caddy $caddy, which is from before 2.7"
 
     # The agent of the second server starts again, with nothing changed:
     # the way to the databases is there at once.
@@ -1846,7 +1850,7 @@ PY
     m db delete st_spread_redis --yes || die "could not delete the Redis database of the app that was on two servers"
     m server remove st-second || die "could not remove the second server"
     m server uninstall "$SECOND" "${second_connection[@]}" --yes || die "the second server could not be uninstalled"
-    remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ]' \
+    remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ] && [ ! -e /etc/apt/sources.list.d/merkeb-caddy.list ] && [ ! -e /usr/share/keyrings/merkeb-caddy.asc ]' \
         || die "merkeb left something on the second server"
 else
     step "An app on two servers: skipped, SECOND names no second machine"
@@ -2136,10 +2140,29 @@ timeout = 2
 schedule = "@yearly"
 command = "python3 job.py long"
 EOF
+# A job on the clock of a time zone: once a day, at the minute that
+# comes there in a little while. Kathmandu is five hours and three
+# quarters ahead of UTC, so neither the hour nor the minute is UTC's.
+zoned_at="$(TZ=Asia/Kathmandu date -d '+3 minutes' '+%-M %-H')"
+zoned_utc="$(date -u -d '+3 minutes' '+%H:%M')"
+cat >> "$JOBS/merkeb.toml" <<EOF
+
+[jobs.zoned]
+schedule = "$zoned_at * * *"
+timezone = "Nowhere/City"
+command = "python3 job.py zoned"
+EOF
+if inside "$JOBS" m deploy; then die "a job in a time zone that does not exist was deployed"; fi
+expect "\`Nowhere/City\` is not a time zone"
+sed -i.bak 's|^timezone = .*|timezone = "Asia/Kathmandu"|' "$JOBS/merkeb.toml" && rm -f "$JOBS/merkeb.toml.bak"
 inside "$JOBS" m deploy || die "deploying the app with jobs failed"
 inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
 expect "tick"
-expect "* * * * *"
+expect "* * * * * (UTC)"
+expect "$zoned_at * * * (Asia/Kathmandu)"
+# Its next run is said in UTC, and is that very minute.
+printf '%s\n' "$said" | grep '^ *zoned ' | grep -q " $zoned_utc " \
+    || die "the job in a time zone is not due at $zoned_utc UTC"
 expect "0 0 1 1 *"
 expect "never"
 
@@ -2191,6 +2214,17 @@ for _ in $(seq 1 45); do
 done
 printf '%s\n' "$said" | sed 's/^/    /'
 [ "$ran" = "yes" ] || die "the job that runs every minute did not run"
+# The one on Kathmandu's clock runs when its minute comes there.
+ran=no
+for _ in $(seq 1 120); do
+    inside "$JOBS" m jobs runs zoned >/dev/null || die "\`merkeb jobs runs\` failed"
+    case "$said" in *"on time"*"finished in"*) ran=yes; break ;; esac
+    sleep 2
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ "$ran" = "yes" ] || die "the job in a time zone did not run at its minute"
+printf '%s\n' "$said" | grep "on time" | grep -q " $zoned_utc:0[0-5]  " \
+    || die "the job in a time zone did not run at $zoned_utc UTC"
 # At the start of its minute, not some time into it.
 printf '%s\n' "$said" | grep "on time" | grep -Eq ':0[0-5]  ' || die "the job did not start as its minute began"
 inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
@@ -2398,7 +2432,8 @@ remote '
     left=""
     for path in /var/lib/merkeb /etc/merkeb /usr/local/lib/merkeb /usr/local/bin/merkebd \
         /usr/local/bin/merkeb-agent /etc/systemd/system/merkebd.service \
-        /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf; do
+        /etc/systemd/system/merkeb-agent.service /etc/systemd/system/caddy.service.d/merkeb.conf \
+        /etc/apt/sources.list.d/merkeb-caddy.list /usr/share/keyrings/merkeb-caddy.asc; do
         [ ! -e "$path" ] || left="$left $path"
     done
     [ -z "$(getent passwd | grep -E "^(mkb-|merkeb[:-])")" ] || left="$left users"

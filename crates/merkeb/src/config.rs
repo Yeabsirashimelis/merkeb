@@ -51,6 +51,11 @@ pub struct MerkebConfig {
     /// first server, which shares them out between itself and these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_on: Vec<String>,
+    /// The time zone the schedules of the jobs are read in, by its name
+    /// in the tz database: `Africa/Addis_Ababa`. UTC without one. A job
+    /// may name another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// HTTP path that answers 2xx when the app is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_path: Option<String>,
@@ -102,8 +107,12 @@ pub struct MerkebConfig {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JobConfig {
-    /// When it runs: `0 3 * * *` is every day at 03:00 UTC.
+    /// When it runs: `0 3 * * *` is every day at 03:00, in UTC unless
+    /// a `timezone` is named here or for the app.
     pub schedule: String,
+    /// The time zone this job's schedule is read in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     pub command: String,
     /// Seconds after which a run is stopped. An hour when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +256,12 @@ impl MerkebConfig {
                 schedule: job.schedule.trim().to_string(),
                 command: job.command.clone(),
                 timeout: job.timeout,
+                timezone: job
+                    .timezone
+                    .clone()
+                    .or_else(|| self.timezone.clone())
+                    .map(|zone| zone.trim().to_string())
+                    .filter(|zone| !zone.is_empty()),
             })
             .collect()
     }
@@ -299,6 +314,7 @@ const SETTINGS: &[&str] = &[
     "port",
     "server",
     "also_on",
+    "timezone",
     "health_path",
     "stop_timeout",
     "start_timeout",
@@ -366,6 +382,9 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
     if config.name.trim().is_empty() {
         bail!("`name` in {CONFIG_FILE} cannot be empty");
     }
+    if let Err(reason) = shared::schedule::zone(config.timezone.as_deref()) {
+        bail!("{CONFIG_FILE}: `timezone`: {reason}");
+    }
     for (name, job) in config.jobs.iter().flatten() {
         if !shared::job_name_ok(name) {
             bail!(
@@ -377,6 +396,9 @@ pub fn parse_config(content: &str) -> Result<MerkebConfig> {
         }
         if let Err(reason) = shared::schedule::Schedule::parse(&job.schedule) {
             bail!("{CONFIG_FILE}: the `schedule` of the job `{name}` is not one: {reason}");
+        }
+        if let Err(reason) = shared::schedule::zone(job.timezone.as_deref()) {
+            bail!("{CONFIG_FILE}: the `timezone` of the job `{name}`: {reason}");
         }
         if let Some(timeout) = job.timeout
             && !(1..=86_400).contains(&timeout)
@@ -693,6 +715,49 @@ A_KEY = "one"
     }
 
     #[test]
+    fn jobs_run_in_the_time_zone_of_the_app_unless_they_name_their_own() {
+        let config = parse_config(
+            "name = \"web\"\ncommand = \"node server.js\"\ntimezone = \"Africa/Addis_Ababa\"\n\n[jobs.report]\nschedule = \"0 9 * * *\"\ncommand = \"x\"\n\n[jobs.berlin]\nschedule = \"0 9 * * *\"\ntimezone = \"Europe/Berlin\"\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        let jobs = config.release_config().jobs;
+        let zone = |name: &str| {
+            jobs.iter()
+                .find(|job| job.name == name)
+                .unwrap()
+                .timezone
+                .clone()
+        };
+        assert_eq!(zone("report").as_deref(), Some("Africa/Addis_Ababa"));
+        assert_eq!(zone("berlin").as_deref(), Some("Europe/Berlin"));
+        // Without either, none is sent: UTC.
+        let config = parse_config(
+            "name = \"web\"\ncommand = \"x\"\n\n[jobs.a]\nschedule = \"0 9 * * *\"\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.release_config().jobs[0].timezone, None);
+
+        let refused = |more: &str| {
+            format!(
+                "{:#}",
+                parse_config(&format!("name = \"web\"\ncommand = \"x\"\n\n{more}\n")).unwrap_err()
+            )
+        };
+        let said = refused("timezone = \"Addis\"");
+        assert!(
+            said.contains("`timezone`: `Addis` is not a time zone"),
+            "{said}"
+        );
+        let said = refused(
+            "[jobs.a]\nschedule = \"0 3 * * *\"\ntimezone = \"Mars/Base\"\ncommand = \"x\"",
+        );
+        assert!(
+            said.contains("the `timezone` of the job `a`: `Mars/Base` is not a time zone"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn jobs_are_read_and_checked() {
         let config = parse_config(
             "name = \"web\"\ncommand = \"node server.js\"\n\n[jobs.cleanup]\nschedule = \" 0 3 * * * \"\ncommand = \"node cleanup.js\"\n\n[jobs.mail]\nschedule = \"@hourly\"\ncommand = \"node mail.js\"\ntimeout = 120\n",
@@ -809,6 +874,7 @@ A_KEY = "one"
             port: Some(3000),
             server: Some("main".to_string()),
             also_on: vec!["second".to_string()],
+            timezone: Some("Africa/Addis_Ababa".to_string()),
             health_path: Some("/".to_string()),
             stop_timeout: Some(10),
             start_timeout: Some(60),
@@ -829,6 +895,7 @@ A_KEY = "one"
                     schedule: "0 3 * * *".to_string(),
                     command: "node cleanup.js".to_string(),
                     timeout: Some(60),
+                    timezone: None,
                 },
             )])),
         };

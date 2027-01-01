@@ -640,7 +640,7 @@ function metricsTab(section, id) {
 }
 
 function jobsTab(section, id, app) {
-  const list = table("jobs", ["Job", "Schedule (UTC)", "Next run", "Last run", ">"],
+  const list = table("jobs", ["Job", "Schedule", "Next run", "Last run", ">"],
     "This app has no scheduled jobs. Describe one under [jobs.<name>] in merkeb.toml, with a schedule and a command, and deploy.");
   const heading = el("h2", { "data-test": "runs-title", hidden: true });
   const runs = table("runs", ["Started", "Release", "How", "Result"], "It has not run yet.");
@@ -670,7 +670,7 @@ function jobsTab(section, id, app) {
         : el("span", { class: "dim" }, "never");
       return el("tr", { "data-job": job.name },
         el("td", null, el("b", null, job.name), el("div", { class: "mono dim" }, job.command)),
-        el("td", { class: "mono" }, job.schedule),
+        el("td", { class: "mono" }, job.timezone ? `${job.schedule} (${job.timezone})` : job.schedule),
         el("td", null, job.next_run ? el("span", { title: exact(job.next_run), "data-test": `job-next-${job.name}` }, ahead(job.next_run)) : el("span", { class: "dim" }, "the app is stopped")),
         el("td", null, last, job.waiting && el("div", { class: "dim", "data-test": `job-waiting-${job.name}` }, "a run was asked for")),
         el("td", { class: "right" }, el("div", { class: "actions", style: "margin:0;justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap" }, show, run)));

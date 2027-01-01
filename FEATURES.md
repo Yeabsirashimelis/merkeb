@@ -139,7 +139,7 @@ to use the features listed as done.
       alert when one fails; kept running while the control server is away
 - [x] Alerts when an app goes down, a release does not start, an app
       keeps being restarted or a server goes offline, and when it is
-      back: to Slack, Discord, Telegram, ntfy or any webhook, with
+      back: to Slack, Discord, Microsoft Teams, Telegram, ntfy, email or any webhook, with
       retries (`merkeb alerts`, and in the dashboard)
 - [x] The stored login encrypted on Windows
 - [x] Per-server agent keys, stored as digests, rotatable

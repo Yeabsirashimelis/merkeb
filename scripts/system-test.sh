@@ -1222,6 +1222,226 @@ for _ in $(seq 1 40); do
 done
 [ "$(box starts)" = "$((before + 1))" ] || die "a container that was killed did not come back: $(answer 18092 /)"
 
+# ── An image that is not for everybody ─────────────────────────────────────
+step "A Dockerfile that starts from a private image is built once the app is logged in at its registry"
+# A registry on the machine that lets nobody in without its one login. It
+# holds one image, of one file.
+REGISTRY="$WORK/st-registry"
+mkdir -p "$REGISTRY"
+registry_pass='st pass?>&word'
+cat > "$REGISTRY/server.py" <<'EOF'
+import base64, hashlib, io, json, os, tarfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+WORD = b"kept-in-a-private-image\n"
+layer = io.BytesIO()
+with tarfile.open(fileobj=layer, mode="w") as tar:
+    info = tarfile.TarInfo("word.txt")
+    info.size = len(WORD)
+    info.mode = 0o644
+    tar.addfile(info, io.BytesIO(WORD))
+layer = layer.getvalue()
+
+
+def digest(content):
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, "amd64")
+config = json.dumps(
+    {
+        "architecture": arch,
+        "os": "linux",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [digest(layer)]},
+    }
+).encode()
+manifest = json.dumps(
+    {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": digest(config),
+            "size": len(config),
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": digest(layer),
+                "size": len(layer),
+            }
+        ],
+    }
+).encode()
+BLOBS = {digest(config): config, digest(layer): layer}
+WANTED = "Basic " + base64.b64encode(("st-puller:" + os.environ["PASS"]).encode()).decode()
+seen = []
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, body=b"", kind="application/json", more=()):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
+        for name, value in more:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/":
+            return self.reply(200, b"registry\n", "text/plain")
+        if self.path == "/seen":
+            return self.reply(200, ("\n".join(seen) + "\n").encode(), "text/plain")
+        given = self.headers.get("Authorization")
+        if given != WANTED:
+            seen.append("refused " + ("nobody" if given is None else "a wrong login"))
+            return self.reply(
+                401,
+                json.dumps({"errors": [{"code": "UNAUTHORIZED", "message": "authentication required"}]}).encode(),
+                more=[("WWW-Authenticate", 'Basic realm="st"')],
+            )
+        seen.append("let in st-puller")
+        if self.path == "/v2/":
+            return self.reply(200, b"{}")
+        if self.path.startswith("/v2/st/base/manifests/"):
+            return self.reply(
+                200,
+                manifest,
+                "application/vnd.oci.image.manifest.v1+json",
+                [("Docker-Content-Digest", digest(manifest))],
+            )
+        if self.path.startswith("/v2/st/base/blobs/"):
+            blob = BLOBS.get(self.path.rsplit("/", 1)[1])
+            if blob is not None:
+                return self.reply(200, blob, "application/octet-stream", [("Docker-Content-Digest", digest(blob))])
+        self.reply(404, json.dumps({"errors": [{"code": "NAME_UNKNOWN", "message": "not here"}]}).encode())
+
+    do_HEAD = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+cat > "$REGISTRY/merkeb.toml" <<EOF
+name = "st-registry"
+command = "python3 server.py"
+port = 18500
+
+[env]
+PASS = "$registry_pass"
+EOF
+inside "$REGISTRY" m deploy || die "the registry of the test did not deploy"
+[ "$(answer 18500 /)" = "registry" ] || die "the registry of the test does not answer"
+# It speaks plain HTTP, which a registry is trusted with only when the
+# machine says so.
+remote "cp /etc/merkeb/registries.conf /etc/merkeb/registries.conf.st && printf '\n[[registry]]\nlocation = \"localhost:18500\"\ninsecure = true\n' >> /etc/merkeb/registries.conf"
+
+PRIVATE="$WORK/st-private"
+mkdir -p "$PRIVATE"
+cat > "$PRIVATE/Dockerfile" <<'EOF'
+FROM localhost:18500/st/base:latest AS private
+
+FROM python:3.12-alpine
+COPY --from=private /word.txt /srv/word.txt
+COPY server.py /srv/server.py
+WORKDIR /srv
+EXPOSE 18093
+CMD ["python3", "server.py"]
+EOF
+cat > "$PRIVATE/server.py" <<'EOF'
+import http.server
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(open("word.txt", "rb").read())
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("0.0.0.0", 18093), Handler).serve_forever()
+EOF
+cat > "$PRIVATE/merkeb.toml" <<'EOF'
+name = "st-private"
+dockerfile = "Dockerfile"
+port = 18093
+EOF
+# Not logged in: the registry refuses, and it is said what to do about it.
+if inside "$PRIVATE" m deploy; then die "a private image was fetched without a login"; fi
+expect "build of the image failed"
+expect "The registry localhost:18500 did not let the server in"
+expect 'log the app in with `merkeb registry login localhost:18500`'
+inside "$PRIVATE" m registry list || die "\`merkeb registry list\` failed"
+expect "logged in at no registry"
+# A registry is named by its host.
+if inside "$PRIVATE" m registry login localhost:18500/st/base --username st-puller; then
+    die "a login was kept for something that is no registry"
+fi
+expect "is not the name of a registry"
+# A login that is wrong is kept, and is said to be the trouble.
+MERKEB_REGISTRY_PASSWORD='not it' inside "$PRIVATE" m registry login localhost:18500 --username st-puller \
+    || die "\`merkeb registry login\` failed"
+if inside "$PRIVATE" m deploy; then die "a private image was fetched with a wrong login"; fi
+expect "The login the app has there was not taken"
+# The right one, handed over on standard input.
+said="$(cd "$PRIVATE" && printf '%s\n' "$registry_pass" | "$MERKEB" registry login LOCALHOST:18500 -u st-puller --password-stdin 2>&1)" \
+    || die "\`merkeb registry login --password-stdin\` failed: $said"
+printf '%s\n' "$said" | sed 's/^/    /'
+expect "Logged in at localhost:18500"
+inside "$PRIVATE" m deploy || die "the app did not deploy once it was logged in at the registry"
+[ "$(answer 18093 /)" = "kept-in-a-private-image" ] \
+    || die "the app does not have what is in the private image: $(answer 18093 /)"
+seen="$(answer 18500 /seen)"
+case "$seen" in
+    *"refused nobody"*"refused a wrong login"*"let in st-puller"*) ;;
+    *) die "the registry was not asked as expected: $seen" ;;
+esac
+# The login is shown without its password, which is nowhere to be read.
+inside "$PRIVATE" m registry list || die "\`merkeb registry list\` failed"
+printf '%s\n' "$said" | grep -Eq '^ +localhost:18500 +st-puller +[0-9]{4}-' || die "the login is not listed"
+case "$said" in *"$registry_pass"*) die "\`merkeb registry list\` shows the password" ;; esac
+inside "$PRIVATE" m logs -n 200 || die "the logs of the app with a private image cannot be read"
+case "$said" in *"$registry_pass"*) die "the password of the registry is in the app's log" ;; esac
+[ -z "$(remote 'ls /run/merkeb/containers/logins 2>/dev/null')" ] \
+    || die "the logins of a build were left on the server: $(remote 'ls -la /run/merkeb/containers/logins')"
+[ "$(remote 'stat -c %a /run/merkeb/containers/logins')" = "700" ] \
+    || die "the directory of the logins is open to others"
+private_id="$(sed -n 's/^id = "\(.*\)"$/\1/p' "$PRIVATE/merkeb.toml")"
+[ -n "$private_id" ] || die "merkeb.toml of the app with a private image has no id"
+remote "[ -d /var/lib/merkeb/agent/apps/$private_id ]" || die "the app with a private image is not where apps are kept"
+if remote "grep -rIlF -- '$registry_pass' /var/lib/merkeb/agent/apps/$private_id"; then
+    die "the password of the registry is written among the files of the app"
+fi
+# What the agent remembers for a restart is without it.
+remote "[ -s /var/lib/merkeb/agent/last-spec.json ]" || die "the agent remembers nothing of what it was asked"
+if remote "grep -q -e st-puller -e '\"registries\"' /var/lib/merkeb/agent/last-spec.json"; then
+    die "the agent keeps the login at the registry on its disk"
+fi
+# Logged out, the next build is refused again.
+inside "$PRIVATE" m registry logout localhost:18500 || die "\`merkeb registry logout\` failed"
+inside "$PRIVATE" m registry list || die "\`merkeb registry list\` failed"
+expect "logged in at no registry"
+if inside "$PRIVATE" m registry logout localhost:18500; then die "logged out twice"; fi
+expect "not logged in at 'localhost:18500'"
+box_podman "rmi -f localhost:18500/st/base:latest" >/dev/null
+echo "# changed" >> "$PRIVATE/Dockerfile"
+sed -i.bak 's/^FROM localhost:18500\/st\/base:latest AS private$/FROM localhost:18500\/st\/base:again AS private/' "$PRIVATE/Dockerfile" \
+    && rm -f "$PRIVATE/Dockerfile.bak"
+if inside "$PRIVATE" m deploy; then die "a private image was fetched after logging out"; fi
+expect 'log the app in with `merkeb registry login localhost:18500`'
+# What ran goes on running.
+[ "$(answer 18093 /)" = "kept-in-a-private-image" ] || die "a build that was refused took the app down"
+inside "$PRIVATE" m delete --yes || die "could not delete the app with a private image"
+inside "$REGISTRY" m delete --yes || die "could not delete the registry of the test"
+remote "mv -f /etc/merkeb/registries.conf.st /etc/merkeb/registries.conf"
+
 step "A second release, and back to the first"
 sed -i.bak 's/version=1/version=2/' "$PROJECT/api/server.py" && rm -f "$PROJECT/api/server.py.bak"
 inside "$PROJECT/api" m deploy || die "the second deploy failed"

@@ -2136,10 +2136,29 @@ timeout = 2
 schedule = "@yearly"
 command = "python3 job.py long"
 EOF
+# A job on the clock of a time zone: once a day, at the minute that
+# comes there in a little while. Kathmandu is five hours and three
+# quarters ahead of UTC, so neither the hour nor the minute is UTC's.
+zoned_at="$(TZ=Asia/Kathmandu date -d '+3 minutes' '+%-M %-H')"
+zoned_utc="$(date -u -d '+3 minutes' '+%H:%M')"
+cat >> "$JOBS/merkeb.toml" <<EOF
+
+[jobs.zoned]
+schedule = "$zoned_at * * *"
+timezone = "Nowhere/City"
+command = "python3 job.py zoned"
+EOF
+if inside "$JOBS" m deploy; then die "a job in a time zone that does not exist was deployed"; fi
+expect "\`Nowhere/City\` is not a time zone"
+sed -i.bak 's|^timezone = .*|timezone = "Asia/Kathmandu"|' "$JOBS/merkeb.toml" && rm -f "$JOBS/merkeb.toml.bak"
 inside "$JOBS" m deploy || die "deploying the app with jobs failed"
 inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"
 expect "tick"
-expect "* * * * *"
+expect "* * * * * (UTC)"
+expect "$zoned_at * * * (Asia/Kathmandu)"
+# Its next run is said in UTC, and is that very minute.
+printf '%s\n' "$said" | grep '^ *zoned ' | grep -q " $zoned_utc " \
+    || die "the job in a time zone is not due at $zoned_utc UTC"
 expect "0 0 1 1 *"
 expect "never"
 
@@ -2191,6 +2210,17 @@ for _ in $(seq 1 45); do
 done
 printf '%s\n' "$said" | sed 's/^/    /'
 [ "$ran" = "yes" ] || die "the job that runs every minute did not run"
+# The one on Kathmandu's clock runs when its minute comes there.
+ran=no
+for _ in $(seq 1 120); do
+    inside "$JOBS" m jobs runs zoned >/dev/null || die "\`merkeb jobs runs\` failed"
+    case "$said" in *"on time"*"finished in"*) ran=yes; break ;; esac
+    sleep 2
+done
+printf '%s\n' "$said" | sed 's/^/    /'
+[ "$ran" = "yes" ] || die "the job in a time zone did not run at its minute"
+printf '%s\n' "$said" | grep "on time" | grep -q " $zoned_utc:0[0-5]  " \
+    || die "the job in a time zone did not run at $zoned_utc UTC"
 # At the start of its minute, not some time into it.
 printf '%s\n' "$said" | grep "on time" | grep -Eq ':0[0-5]  ' || die "the job did not start as its minute began"
 inside "$JOBS" m jobs || die "\`merkeb jobs\` failed"

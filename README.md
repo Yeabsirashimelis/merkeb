@@ -81,7 +81,7 @@ $ merkeb deploy
 - **Logs** streamed to your terminal with `merkeb logs -f`.
 - **Memory and processor use** of each app, kept for a week:
   `merkeb metrics`, and drawn in the dashboard.
-- **Alerts** in Slack, Discord, Telegram, ntfy or at any webhook
+- **Alerts** in Slack, Discord, Microsoft Teams, Telegram, ntfy, by email or at any webhook
   when an app goes down, a release does not start, or a server goes
   offline, and again when it is back: `merkeb alerts add`.
 - **Scheduled jobs**: commands of the app run on a cron schedule, on its
@@ -448,15 +448,32 @@ The kind of address is told from the address itself:
 |---|---|
 | Slack incoming webhook (`hooks.slack.com/…`) | `{"text": …}` |
 | Discord webhook (`discord.com/api/webhooks/…`) | `{"content": …}` |
+| Microsoft Teams webhook (`….webhook.office.com/…`, or a workflow's at `….logic.azure.com/…` or `….api.powerplatform.com/…`) | a card with the text |
 | Telegram: `https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>` | the text, to that chat |
 | An ntfy topic (`https://ntfy.sh/<topic>`) | the text |
 | Anything else | JSON: `event`, `app`, `server`, `text`, `at` |
 
-`--format slack` (or `discord`, `telegram`, `ntfy`, `json`) says
+`--format slack` (or `discord`, `teams`, `telegram`, `ntfy`, `json`) says
 it for an address that does not tell, such as your own ntfy or Mattermost.
 The `event` is one of `app_down`, `release_failed`, `app_restarted`,
 `app_recovered`, `job_failed`, `server_offline`, `server_online` and
 `test`.
+
+By email, name who it is for and the mail server that sends it, as your
+mail provider gives them:
+
+```sh
+merkeb alerts add --email you@example.com --smtp smtp.example.com --smtp-user you@example.com
+```
+
+The password of the mail account is asked for without being shown (or
+read from `MERKEB_SMTP_PASSWORD`), and kept sealed with the rest.
+`--email` may be given several times, and `--from` names the sender when
+it is not the one that logs in. The mail server is spoken to on port 465,
+encrypted from the first byte; name another port (`smtp.example.com:587`)
+and the conversation turns encrypted before anything is said. A mail
+server that offers no encryption is used only when it is on the server
+itself or its network, which an administrator alone may name.
 
 A test message is sent first, and the alert is added only when it arrived.
 Whoever has the address can post there, so it is asked for without being

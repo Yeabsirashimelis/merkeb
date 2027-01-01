@@ -59,9 +59,13 @@ pub async fn list() -> Result<()> {
     if alerts.is_empty() {
         output::info("You are not told when an app or a server goes down.");
         output::hint(
-            "Add a webhook of Slack, Discord or Telegram, an ntfy topic, or any address that takes a POST:",
+            "Add a webhook of Slack, Discord, Microsoft Teams or Telegram, an ntfy topic, or any address that takes a POST:",
         );
         output::hint("  merkeb alerts add <address>");
+        output::hint("Or be told by email:");
+        output::hint(
+            "  merkeb alerts add --email you@example.com --smtp smtp.example.com --smtp-user you@example.com",
+        );
         return Ok(());
     }
     for line in table(&alerts) {
@@ -70,13 +74,98 @@ pub async fn list() -> Result<()> {
     Ok(())
 }
 
+/// Where to send email to, and through which mail server.
+#[derive(Default)]
+pub struct Mail {
+    pub to: Vec<String>,
+    /// `host` or `host:port`.
+    pub server: Option<String>,
+    pub user: Option<String>,
+    pub from: Option<String>,
+}
+
+/// The address of a mail server as the control server takes it:
+/// `smtps://user:password@host?to=…`. Port 465 is spoken to encrypted
+/// from the first byte; any other port begins plain and turns encrypted
+/// before anything is said.
+pub fn mail_address(mail: &Mail, password: Option<&str>) -> Result<String> {
+    let Some(server) = mail
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        bail!(
+            "Say which mail server sends the email: --smtp smtp.example.com. Your mail provider names it, with the user and password to log in with."
+        );
+    };
+    if mail.to.is_empty() {
+        bail!("Say who the email is for: --email you@example.com");
+    }
+    // An IPv6 address is written in brackets, and has colons of its own.
+    let split = match server.starts_with('[') {
+        true => server
+            .rsplit_once("]:")
+            .map(|(host, port)| (&server[..host.len() + 1], port)),
+        false => server.rsplit_once(':'),
+    };
+    let (host, port) = match split {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => bail!("'{port}' is not a port: --smtp smtp.example.com:587"),
+        },
+        None => (server, None),
+    };
+    let scheme = match port {
+        None | Some(465) => "smtps",
+        Some(_) => "smtp",
+    };
+    let mut url = reqwest::Url::parse(&format!("{scheme}://{host}"))
+        .map_err(|_| anyhow::anyhow!("'{host}' is not the name of a mail server."))?;
+    if let Some(port) = port {
+        let _ = url.set_port(Some(port));
+    }
+    if let Some(user) = mail.user.as_deref().filter(|user| !user.is_empty()) {
+        let _ = url.set_username(user);
+        let _ = url.set_password(password);
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("to", &mail.to.join(","));
+        if let Some(from) = mail.from.as_deref().filter(|from| !from.is_empty()) {
+            query.append_pair("from", from);
+        }
+    }
+    Ok(url.to_string())
+}
+
 pub async fn add(
     url: Option<String>,
     name: Option<String>,
     format: Option<String>,
+    mail: Mail,
     everything: bool,
 ) -> Result<()> {
     let client = ApiClient::from_login()?;
+    let by_mail = !mail.to.is_empty() || mail.server.is_some();
+    if by_mail && url.is_some() {
+        bail!("Give an address, or --email with --smtp, not both: they are two alerts.");
+    }
+    let url = if by_mail {
+        let password = match mail.user.as_deref().filter(|user| !user.is_empty()) {
+            Some(_) => Some(match std::env::var("MERKEB_SMTP_PASSWORD") {
+                Ok(password) => password,
+                Err(_) => {
+                    auth::read_password(None, "Password of the mail account (not shown): ")
+                        .context("Put the password of the mail account in MERKEB_SMTP_PASSWORD.")?
+                }
+            }),
+            None => None,
+        };
+        Some(mail_address(&mail, password.as_deref())?)
+    } else {
+        url
+    };
     // Whoever has the address can post there, so it need not be typed
     // where the shell keeps it.
     let url = match url.or_else(|| std::env::var("MERKEB_ALERT_URL").ok()) {
@@ -158,6 +247,66 @@ pub async fn remove(name: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_options_become_the_address_of_a_mail_server() {
+        let mail = |server: &str, user: Option<&str>, from: Option<&str>| Mail {
+            to: vec!["a@example.com".to_string(), "b@example.com".to_string()],
+            server: Some(server.to_string()),
+            user: user.map(str::to_string),
+            from: from.map(str::to_string),
+        };
+        // Port 465 unless another is named; what would break an address
+        // is written so that it does not.
+        assert_eq!(
+            mail_address(
+                &mail("smtp.example.com", Some("me@example.com"), None),
+                Some("p@ss:w/rd")
+            )
+            .unwrap(),
+            "smtps://me%40example.com:p%40ss%3Aw%2Frd@smtp.example.com?to=a%40example.com%2Cb%40example.com"
+        );
+        assert_eq!(
+            mail_address(
+                &mail("smtp.example.com:587", None, Some("alerts@example.com")),
+                None
+            )
+            .unwrap(),
+            "smtp://smtp.example.com:587?to=a%40example.com%2Cb%40example.com&from=alerts%40example.com"
+        );
+        assert!(
+            mail_address(&mail("smtp.example.com:465", None, None), None)
+                .unwrap()
+                .starts_with("smtps://smtp.example.com:465?")
+        );
+        assert!(
+            mail_address(&mail("[2001:db8::1]:2525", None, None), None)
+                .unwrap()
+                .starts_with("smtp://[2001:db8::1]:2525?")
+        );
+        let wrong = mail_address(&mail("smtp.example.com:mail", None, None), None).unwrap_err();
+        assert!(wrong.to_string().contains("is not a port"), "{wrong}");
+        let none = Mail {
+            to: vec!["a@example.com".to_string()],
+            ..Mail::default()
+        };
+        assert!(
+            mail_address(&none, None)
+                .unwrap_err()
+                .to_string()
+                .contains("--smtp")
+        );
+        let nobody = Mail {
+            server: Some("smtp.example.com".to_string()),
+            ..Mail::default()
+        };
+        assert!(
+            mail_address(&nobody, None)
+                .unwrap_err()
+                .to_string()
+                .contains("--email")
+        );
+    }
 
     fn alert(name: &str, kind: &str, host: &str) -> AlertInfo {
         AlertInfo {

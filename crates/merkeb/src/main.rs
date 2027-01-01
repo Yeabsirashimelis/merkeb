@@ -64,8 +64,20 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 url,
                 name,
                 format,
+                email,
+                smtp,
+                smtp_user,
+                from,
                 all,
-            }) => alerts_cmd::add(url, name, format, all).await,
+            }) => {
+                let mail = alerts_cmd::Mail {
+                    to: email,
+                    server: smtp,
+                    user: smtp_user,
+                    from,
+                };
+                alerts_cmd::add(url, name, format, mail, all).await
+            }
             Some(AlertAction::Test { name }) => alerts_cmd::test(name).await,
             Some(AlertAction::Remove { name }) => alerts_cmd::remove(name).await,
         },

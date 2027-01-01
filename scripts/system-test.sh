@@ -2055,7 +2055,7 @@ answer 18087 /crash >/dev/null
 told '"event":"app_down"' 90
 told 'st-frail is down on'
 mailed 'st-frail is down on' 12
-told '"type":"TextBlock","text":"st-frail is down on' 12
+told '"body":[{"text":"st-frail is down on' 12
 inside "$FRAIL" m status || die "\`merkeb status\` failed"
 expect "CRASHED"
 # What broke it is mended: it comes back by itself, and that is told.

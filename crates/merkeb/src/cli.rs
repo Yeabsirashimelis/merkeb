@@ -234,6 +234,10 @@ pub enum Commands {
         /// Stop deploying on push: remove the job, its token and its variable
         #[arg(long, conflicts_with = "branch")]
         remove: bool,
+        /// Also deploy a preview of every merge request, and delete it when
+        /// the merge request is merged or closed
+        #[arg(long, conflicts_with = "remove")]
+        previews: bool,
     },
     /// Deploy on every push to Bitbucket: writes a step for its pipelines
     /// and gives it an access token

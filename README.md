@@ -211,6 +211,7 @@ have 100 domains.
 | `merkeb rollback [version]` | Go back to the previous (or a given) release |
 | `merkeb env set KEY=VALUE` / `list` / `remove` | Plain settings, stored in `merkeb.toml` |
 | `merkeb secret set NAME[=VALUE]` / `list` / `remove` | Encrypted settings, stored on the server |
+| `merkeb registry login HOST` / `list` / `logout HOST` | Logins at the registries an app's private images come from |
 | `merkeb domain add name` / `list` / `remove` | Domains served over HTTPS |
 | `merkeb db create` / `list` / `backup` / `restore` / … | [Databases](#databases) on the server |
 | `merkeb delete` | Stop the app and delete it |
@@ -1054,6 +1055,22 @@ one still answers. What to know:
   rollback does not build again, and removed with it. Layers that did not
   change are not built again. An image named without a registry
   (`FROM node:22`) comes from Docker Hub.
+- **Private images.** A Dockerfile that starts from an image not open to
+  everybody needs the app logged in at its registry:
+
+  ```
+  merkeb registry login ghcr.io --username you
+  ```
+
+  asks for the password or access token (or reads it with
+  `--password-stdin`, or from `MERKEB_REGISTRY_PASSWORD`), and the next
+  `merkeb deploy` fetches from there. It is kept encrypted on the
+  control server, per app, handed to the app's servers for a build, and
+  never written to their disks or shown again. `merkeb registry list`
+  shows where the app is logged in, `merkeb registry logout ghcr.io`
+  forgets it. Docker Hub is `docker.io`. A build that a registry turns
+  away says which registry it was. A preview starts with the logins its
+  app has.
 - **What runs it.** [Podman](https://podman.io), from the system's
   packages, installed by the first deploy that needs it. There is no
   Docker service: the container is a process in the app's own systemd
@@ -1308,8 +1325,7 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   transactions, and needs a processor with AVX or ARMv8.2.
 - An app from a Dockerfile needs a Linux server set up by merkeb, not
   the agent run by hand. Its container shares the server's network, so
-  it listens on `$PORT` or on the `port` in `merkeb.toml`; images from a
-  registry that asks for a login cannot be fetched yet.
+  it listens on `$PORT` or on the `port` in `merkeb.toml`.
 - One process of an app on each server it runs on. An app on
   [several servers](#one-app-on-several-servers) is reached through its
   first one.

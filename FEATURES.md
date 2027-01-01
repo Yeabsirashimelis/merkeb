@@ -62,6 +62,9 @@ to use the features listed as done.
 ### Configuration
 - [x] Environment variables in `merkeb.toml` (`merkeb env`)
 - [x] Encrypted secrets stored on the server (`merkeb secret`)
+- [x] Logins at container registries, for Dockerfiles that start from
+      private images (`merkeb registry login`): encrypted on the control
+      server, given to a build, never kept on an app's server
 - [x] Misspelt settings in `merkeb.toml` reported; comments in it kept
 
 ### Databases

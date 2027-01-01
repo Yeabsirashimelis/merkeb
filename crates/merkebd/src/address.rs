@@ -111,6 +111,12 @@ pub async fn points_at(domain: &str, ip: &str) -> bool {
     }
 }
 
+/// Whether a domain is one of the automatic addresses, which name the
+/// server they lead to.
+pub fn is_automatic(domain: &str) -> bool {
+    domain.to_ascii_lowercase().ends_with(&format!(".{ZONE}"))
+}
+
 /// How an address is written inside a name of the zone.
 pub fn label(ip: &str) -> String {
     ip.replace(':', "-")

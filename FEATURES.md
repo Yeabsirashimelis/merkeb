@@ -23,9 +23,13 @@ to use the features listed as done.
       and personal keys kept back, and the deploy says what it kept back
 - [x] Releases kept on the server; `merkeb releases`, `merkeb rollback [version]`
 - [x] Ports chosen by the server, so apps on one server never collide
-- [x] One app on several servers (`also_on`): the first shares the
+- [x] One app on several servers (`also_on`): each shares the
       requests out, over port 443 with certificates of merkeb's own;
       a release reaches the others once it runs on the first
+- [x] Every server of an app answers for its domains with a certificate
+      of its own: a domain with a DNS record for each goes on working
+      when any of them is down, the first included; `merkeb domain
+      list` says which servers a domain leads to
 - [x] Its databases stay on the first server and are used from every
       one: the others reach them through a port of their own, over
       port 443 with the same certificates

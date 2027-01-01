@@ -28,6 +28,12 @@
 #   DASHBOARD_TEST  `yes` to click through the dashboard in a browser as
 #              well; needs Node.js with the `playwright` package and its
 #              Chromium
+#   ACME_TEST  `yes` to have both machines get certificates from a test
+#              certificate authority run on this computer, which asks
+#              each of them what the other was to prove. Needs SECOND,
+#              `pebble`, `pebble-challtestsrv` and `openssl` here, this
+#              computer reaching port 80 of both machines and they its
+#              port 14000, and each machine the other's port 80
 #
 # shellcheck disable=SC2016  # what runs on the machine is quoted to expand there
 set -euo pipefail
@@ -1803,6 +1809,29 @@ m user remove st-mate --yes || die "could not remove the second account"
     || die "after the team was deleted the API answers: $(answer 18081 /)"
 
 # ── An app on two servers ──────────────────────────────────────────────────
+# Start the dashboard of the login in $1 on port $2: its address is then
+# in $dashboard_url and its process in $dashboard_pid.
+dashboard_url=""
+dashboard_pid=""
+open_dashboard() {
+    MERKEB_HOME="$1" "$MERKEB" dashboard --no-open --port "$2" > "$WORK/dashboard-$2.out" 2>&1 &
+    dashboard_pid=$!
+    for _ in $(seq 1 30); do
+        dashboard_url="$(grep -o "http://127.0.0.1:$2/#key=[0-9a-f]*" "$WORK/dashboard-$2.out" | head -n 1 || true)"
+        [ -z "$dashboard_url" ] || return 0
+        sleep 1
+    done
+    sed 's/^/    /' "$WORK/dashboard-$2.out"
+    die "the dashboard did not start"
+}
+close_dashboard() {
+    kill "$dashboard_pid" 2>/dev/null || true
+    wait "$dashboard_pid" 2>/dev/null || true
+    if curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$1/"; then
+        die "the dashboard still answers after it was stopped"
+    fi
+}
+
 if [ -n "${SECOND:-}" ]; then
     step "A second server is added, and an app runs on both: the first shares its requests out"
     second_ssh=(-o BatchMode=yes -o ConnectTimeout=30 -o ConnectionAttempts=3)
@@ -2136,6 +2165,340 @@ PY
     inside "$SPREAD" m delete --yes || die "could not delete the app that was on two servers"
     m db delete st_spread --yes || die "could not delete the database of the app that was on two servers"
     m db delete st_spread_redis --yes || die "could not delete the Redis database of the app that was on two servers"
+    step "Each server of an app answers for its domains, also while the first one is down"
+    WIDE="$WORK/stwide"
+    mkdir -p "$WIDE/web" "$WIDE/api" "$WIDE/side"
+    cat > "$WIDE/merkeb.toml" <<'EOF'
+name = "stwide"
+services = ["api", "side", "web"]
+EOF
+    for service in web api side; do
+        cat > "$WIDE/$service/server.py" <<'EOF'
+import http.server, os, socket
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = "service=%s machine=%s asked=%s path=%s" % (
+            os.environ["SERVICE"], socket.gethostname(), self.headers.get("Host", ""), self.path)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+EOF
+    done
+    # The front is on both servers, and so is one of the two services
+    # under its address; the other is on the first server alone.
+    cat > "$WIDE/web/merkeb.toml" <<'EOF'
+name = "stwide-web"
+runtime = "system"
+command = "python3 server.py"
+also_on = ["st-second"]
+
+[env]
+SERVICE = "web"
+
+[mounts]
+"/api" = { service = "api", strip = true }
+"/side" = "side"
+EOF
+    cat > "$WIDE/api/merkeb.toml" <<'EOF'
+name = "stwide-api"
+runtime = "system"
+command = "python3 server.py"
+also_on = ["st-second"]
+
+[env]
+SERVICE = "api"
+EOF
+    cat > "$WIDE/side/merkeb.toml" <<'EOF'
+name = "stwide-side"
+runtime = "system"
+command = "python3 server.py"
+
+[env]
+SERVICE = "side"
+EOF
+    inside "$WIDE" m deploy --server main || die "the project on two servers could not be deployed"
+    inside "$WIDE/web" m domain add st-wide.localhost || die "could not give the app on two servers a domain"
+    expect "This app runs on 2 servers, and each of them answers for st-wide.localhost"
+    printf '%s\n' "$said" | grep -q 'st-second  *[0-9a-f]' || die "the address of the second server is not shown with the domain"
+    inside "$WIDE/web" m domain list || die "could not list the domains of the app on two servers"
+    case "$said" in
+        *"leads to none of the app's servers"* | *"has no DNS record that can be read from here"*) ;;
+        *) die "it is not said where the domain of the app on two servers leads" ;;
+    esac
+
+    first_name="$(remote 'uname -n')"
+    second_name="$(remote2 'uname -n')"
+    # Twelve requests at the app's domain, made on one of its servers:
+    # what each was answered, a line each.
+    wide_asked() {
+        "$1" "for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -sk --max-time 15 --resolve st-wide.localhost:443:127.0.0.1 https://st-wide.localhost$2 || true; echo; done" || true
+    }
+    # Wait until all twelve are answered by a service, from this many
+    # machines: wide_out remote2 /path service 2
+    wide_out() {
+        local got=""
+        for _ in $(seq 1 45); do
+            got="$(wide_asked "$1" "$2")"
+            if [ "$(printf '%s\n' "$got" | grep -c "^service=$3 ")" = 12 ] && [ "$(machines "$got")" = "$4" ]; then
+                printf '%s\n' "$got"
+                return 0
+            fi
+            sleep 2
+        done
+        printf '%s\n' "$got"
+        return 1
+    }
+    # The second server answers for the domain as the first does, and
+    # both share the requests out between the two.
+    got="$(wide_out remote2 / web 2)" || die "asked at the second server, the domain is not answered by both servers: $got"
+    [ "$(printf '%s\n' "$got" | grep -c ' asked=st-wide.localhost path=/$')" = 12 ] \
+        || die "asked at the second server, the app was not told the address it was asked under: $got"
+    got="$(wide_out remote / web 2)" || die "asked at the first server, the domain is not answered by both servers: $got"
+    # A service under the app's address that runs on the second server
+    # too is answered there, without its path.
+    got="$(wide_out remote /api/x api 2)" || die "the first server does not share a mounted service out: $got"
+    answered_there=no
+    for _ in $(seq 1 30); do
+        got="$(wide_out remote2 /api/x api 1)" || die "a mounted service that runs on the second server is not answered there: $got"
+        if [ "$(printf '%s\n' "$got" | grep -c "machine=$second_name asked=st-wide.localhost path=/x\$")" = 12 ]; then
+            answered_there=yes
+            break
+        fi
+        sleep 2
+    done
+    [ "$answered_there" = yes ] || die "a mounted service on the second server was not asked there, or asked the wrong thing: $got"
+    # One that runs on the first server alone is asked for there.
+    got="$(wide_out remote2 /side/y side 1)" || die "a mounted service of the first server is not reached from the second: $got"
+    [ "$(printf '%s\n' "$got" | grep -c "machine=$first_name asked=st-wide.localhost path=/side/y\$")" = 12 ] \
+        || die "a mounted service of the first server was asked the wrong thing from the second: $got"
+    got="$(wide_out remote /side/y side 1)" || die "a mounted service is not answered at the first server: $got"
+
+    # The dashboard says the same of the servers.
+    if [ "${DASHBOARD_TEST:-}" = "yes" ]; then
+        open_dashboard "$MERKEB_HOME" 4792
+        if ! DASHBOARD_URL="$dashboard_url" APP=stwide-web SERVERS="main st-second" node "$HERE/dashboard-servers-test.mjs"; then
+            close_dashboard 4792
+            die "the dashboard does not say that each server answers for the app's domains"
+        fi
+        close_dashboard 4792
+    fi
+
+    # With a certificate authority that checks a name at the address its
+    # DNS gives: each server gets a certificate of its own, also for a
+    # name that leads to the other server alone.
+    wide_certified=no
+    if [ "${ACME_TEST:-}" = "yes" ]; then
+        step "Each server gets its own certificate, though the authority asks the other one"
+        for tool in pebble pebble-challtestsrv openssl; do
+            command -v "$tool" >/dev/null || die "ACME_TEST needs $tool on this computer"
+        done
+        ACME="$WORK/acme"
+        mkdir -p "$ACME"
+        # Where this computer reaches each machine, and each machine it.
+        at1="$ADDRESS"
+        at2="${SECOND#*@}"
+        # shellcheck disable=SC2029
+        here1="$(ssh "${ssh_options[@]}" "$TARGET" 'echo "${SSH_CLIENT%% *}"')"
+        # shellcheck disable=SC2029
+        here2="$(ssh "${second_ssh[@]}" "$SECOND" 'echo "${SSH_CLIENT%% *}"')"
+        [ -n "$here1" ] && [ -n "$here2" ] || die "the machines do not say where they are reached from"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+            -keyout "$ACME/key.pem" -out "$ACME/cert.pem" -subj "/CN=merkeb test authority" \
+            -addext "subjectAltName=IP:$here1,IP:$here2,IP:127.0.0.1" 2>/dev/null \
+            || die "could not make a certificate for the test authority"
+        cat > "$ACME/pebble.json" <<EOF
+{
+  "pebble": {
+    "listenAddress": "0.0.0.0:14000",
+    "managementListenAddress": "127.0.0.1:15000",
+    "certificate": "$ACME/cert.pem",
+    "privateKey": "$ACME/key.pem",
+    "httpPort": 80,
+    "tlsPort": 443,
+    "ocspResponderURL": "",
+    "externalAccountBindingRequired": false,
+    "retryAfter": { "authz": 3, "order": 5 },
+    "profiles": { "default": { "description": "for the test", "validityPeriod": 7776000 } }
+  }
+}
+EOF
+        pebble-challtestsrv -defaultIPv4 "" -defaultIPv6 "" -http01 "" -https01 "" -tlsalpn01 "" -doh "" \
+            -dnsserver 127.0.0.1:8053 -management 127.0.0.1:8055 > "$ACME/dns.log" 2>&1 &
+        dns_pid=$!
+        PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 pebble -config "$ACME/pebble.json" -dnsserver 127.0.0.1:8053 \
+            > "$ACME/pebble.log" 2>&1 &
+        acme_pid=$!
+        trap 'kill "$acme_pid" "$dns_pid" 2>/dev/null || true' EXIT
+        up=no
+        for _ in $(seq 1 30); do
+            if curl -sk --max-time 5 -o "$ACME/root.pem" https://127.0.0.1:15000/roots/0 \
+                && grep -q 'BEGIN CERTIFICATE' "$ACME/root.pem" \
+                && curl -s --max-time 5 -o /dev/null http://127.0.0.1:8055/; then
+                up=yes
+                break
+            fi
+            sleep 1
+        done
+        if [ "$up" != yes ]; then
+            sed 's/^/    /' "$ACME/pebble.log" "$ACME/dns.log"
+            die "the test authority did not start"
+        fi
+        # One name leads to the second server alone, one to the first
+        # alone, one to both.
+        record() {
+            local host
+            for host in "$1" "$1."; do
+                curl -s --max-time 5 -o /dev/null -d "{\"host\":\"$host\", \"addresses\":[$2]}" http://127.0.0.1:8055/add-a \
+                    || die "could not give $1 a DNS record"
+            done
+        }
+        record one.stwide.example "\"$at2\""
+        record two.stwide.example "\"$at1\""
+        record both.stwide.example "\"$at1\", \"$at2\""
+        # Both proxies ask this authority, not one of the internet.
+        ask_authority() {
+            "$1" 'cat > /etc/merkeb/caddy/st-authority.pem' < "$ACME/cert.pem" || die "could not give a server the test authority's certificate"
+            "$1" "chmod 644 /etc/merkeb/caddy/st-authority.pem && cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.st-before \
+                && sed -i '0,/^[[:space:]]*{[[:space:]]*\$/s##{\n\tacme_ca https://$2:14000/dir\n\tacme_ca_root /etc/merkeb/caddy/st-authority.pem#' /etc/caddy/Caddyfile \
+                && grep -q acme_ca_root /etc/caddy/Caddyfile && systemctl restart caddy" \
+                || die "could not point a server's proxy at the test authority"
+        }
+        ask_authority remote "$here1"
+        ask_authority remote2 "$here2"
+        got="$(wide_out remote2 / web 2)" || die "the app does not answer after its proxies were restarted: $got"
+
+        for name in one two both; do
+            inside "$WIDE/web" m domain add "$name.stwide.example" || die "could not add $name.stwide.example"
+        done
+        expect "each of them answers for both.stwide.example"
+        added="$said"
+        # What a name answers at an address, with a certificate of the
+        # test authority for that name and nothing less.
+        certified() {
+            curl -s --max-time 15 --cacert "$ACME/root.pem" --resolve "$1:443:$2" "https://$1/" || true
+        }
+        for name in one two both; do
+            for at in "$at1" "$at2"; do
+                got=""
+                for _ in $(seq 1 150); do
+                    got="$(certified "$name.stwide.example" "$at")"
+                    case "$got" in "service=web "*) break ;; esac
+                    sleep 2
+                done
+                case "$got" in
+                    "service=web "*) ;;
+                    *)
+                        { grep -E "stwide|rror" "$ACME/pebble.log" || true; } | tail -n 40 | sed 's/^/    /'
+                        remote 'journalctl -u caddy --no-pager -n 40 2>/dev/null | cut -c1-400' | sed 's/^/    first: /' || true
+                        remote2 'journalctl -u caddy --no-pager -n 40 2>/dev/null | cut -c1-400' | sed 's/^/    second: /' || true
+                        die "the server at $at has no certificate of the authority for $name.stwide.example: $got"
+                        ;;
+                esac
+            done
+        done
+        # Over plain HTTP each sends people on to HTTPS, and a question
+        # of the authority that no server of the app knows is not found.
+        for at in "$at1" "$at2"; do
+            got="$(curl -s -o /dev/null --max-time 15 -w '%{http_code} %{redirect_url}' --resolve "both.stwide.example:80:$at" http://both.stwide.example/some/page?x=1 || true)"
+            [ "$got" = "308 https://both.stwide.example/some/page?x=1" ] || die "plain HTTP at $at is not sent on to HTTPS: $got"
+            got="$(curl -s -o /dev/null --max-time 15 -w '%{http_code}' --resolve "both.stwide.example:80:$at" http://both.stwide.example/.well-known/acme-challenge/nobody-asked || true)"
+            [ "$got" = 404 ] || die "a question no server knows the answer to was answered $got at $at"
+        done
+        wide_certified=yes
+
+        # `merkeb domain list` reads the DNS as this computer sees it.
+        if sudo -n true 2>/dev/null; then
+            shown="$(printf '%s\n' "$added" | sed -n 's/.*st-second  *\([0-9a-f][0-9a-f.:]*\).*/\1/p' | head -n 1)"
+            [ -n "$shown" ] || die "the address of the second server is not shown"
+            printf '%s one.stwide.example\n' "$shown" | sudo -n tee -a /etc/hosts >/dev/null
+            status=0
+            inside "$WIDE/web" m domain list || status=$?
+            sudo -n sed -i '/ one\.stwide\.example$/d' /etc/hosts
+            [ "$status" = 0 ] || die "could not list the domains"
+            expect "leads to st-second only: a DNS record with "
+            expect "main keeps it working when st-second is down"
+        fi
+    fi
+
+    # The first server goes away: its proxy, its agent, the control
+    # server and the apps. The second goes on answering for the domain.
+    wide_units=""
+    wide_sites=""
+    for service in web api side; do
+        id="$(sed -n 's/^id = "\(.*\)"/\1/p' "$WIDE/$service/merkeb.toml" | tr -d '-')"
+        [ -n "$id" ] || die "the service $service has no id in merkeb.toml"
+        wide_units="$wide_units 'merkeb-app-$id-*'"
+        wide_sites="$wide_sites $id"
+    done
+    first_back() { remote "systemctl start caddy merkebd merkeb-agent" || true; }
+    remote "systemctl stop merkebd merkeb-agent caddy && systemctl stop $wide_units" || { first_back; die "could not stop the first server"; }
+    got="$(wide_out remote2 / web 1)" || { first_back; die "with the first server down, the second does not answer for the domain: $got"; }
+    case "$got" in *"machine=$first_name "*) first_back; die "a server that is down answered: $got" ;; esac
+    got="$(wide_out remote2 /api/x api 1)" || { first_back; die "with the first server down, a mounted service on the second does not answer: $got"; }
+    # What runs on the first server alone is down with it, and says so
+    # at once.
+    code="$(remote2 "curl -sk -o /dev/null --max-time 30 -w '%{http_code}' --resolve st-wide.localhost:443:127.0.0.1 https://st-wide.localhost/side/y || true")"
+    [ "$code" = 502 ] || { first_back; die "a service of the first server alone was answered $code while that server was down"; }
+    if [ "$wide_certified" = yes ]; then
+        got="$(certified both.stwide.example "$at2")"
+        case "$got" in "service=web machine=$second_name "*) ;; *) first_back; die "with the first server down, the second does not answer for its certified domain: $got" ;; esac
+    fi
+    # The second server's agent starts again with nobody to ask: it
+    # goes on as it was.
+    remote2 'systemctl restart merkeb-agent' || { first_back; die "could not restart the agent of the second server"; }
+    sleep 10
+    got="$(wide_out remote2 / web 1)" || { first_back; die "the second server stopped answering when its agent started again without the control server: $got"; }
+    remote2 "grep -q '^st-wide.localhost {' /etc/merkeb/caddy/apps.caddy" \
+        || { first_back; die "the second server's agent dropped the domain when it could not ask the control server"; }
+
+    # The first server comes back and takes its share again.
+    remote "systemctl start caddy merkebd merkeb-agent" || die "could not start the first server again"
+    for _ in $(seq 1 30); do
+        if m whoami >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    got="$(wide_out remote2 / web 2)" || die "the first server is not used again after it came back: $got"
+    got="$(wide_out remote2 /side/y side 1)" || die "a service of the first server is not reached again after it came back: $got"
+    got="$(wide_out remote / web 2)" || die "the first server does not share requests out after it came back: $got"
+
+    if [ "$wide_certified" = yes ]; then
+        for on in remote remote2; do
+            $on "cat /etc/caddy/Caddyfile.st-before > /etc/caddy/Caddyfile && rm -f /etc/caddy/Caddyfile.st-before /etc/merkeb/caddy/st-authority.pem" \
+                || die "could not give a server's proxy its own settings back"
+        done
+        kill "$acme_pid" "$dns_pid" 2>/dev/null || true
+        trap - EXIT
+    fi
+    # Deleted, the app is gone from both servers.
+    for service in web api side; do
+        inside "$WIDE/$service" m delete --yes || die "could not delete the service $service of the project on two servers"
+    done
+    if [ "$wide_certified" = yes ]; then
+        remote 'systemctl restart caddy' || die "the first server's proxy did not start with its own settings"
+        remote2 'systemctl restart caddy' || die "the second server's proxy did not start with its own settings"
+    fi
+    gone=no
+    for _ in $(seq 1 30); do
+        left=""
+        for id in $wide_sites; do
+            if remote2 "grep -q '$id' /etc/merkeb/caddy/apps.caddy || systemctl list-units --all --no-legend 'merkeb-app-$id-*' | grep -q ."; then
+                left="$left $id"
+            fi
+        done
+        if [ -z "$left" ] && ! remote2 "grep -q 'stwide' /etc/merkeb/caddy/apps.caddy" && ! remote "grep -q 'stwide' /etc/merkeb/caddy/apps.caddy"; then
+            gone=yes
+            break
+        fi
+        sleep 2
+    done
+    [ "$gone" = yes ] || die "a deleted app is still run or answered for on one of its servers:$left"
+
     m server remove st-second || die "could not remove the second server"
     m server uninstall "$SECOND" "${second_connection[@]}" --yes || die "the second server could not be uninstalled"
     remote2 '[ ! -e /etc/merkeb ] && [ ! -e /etc/systemd/system/merkeb-agent.service ] && [ ! -e /etc/apt/sources.list.d/merkeb-caddy.list ] && [ ! -e /usr/share/keyrings/merkeb-caddy.asc ]' \
@@ -2613,29 +2976,6 @@ EOF
     inside "$DASH" m deploy || die "deploying the dashboard's app failed"
     sed -i.bak 's/dash 1/dash 2/' "$DASH/server.py" && rm -f "$DASH/server.py.bak"
     inside "$DASH" m deploy || die "the second deploy of the dashboard's app failed"
-
-    # Start the dashboard of the login in $1 on port $2: its address is then
-    # in $dashboard_url and its process in $dashboard_pid.
-    dashboard_url=""
-    dashboard_pid=""
-    open_dashboard() {
-        MERKEB_HOME="$1" "$MERKEB" dashboard --no-open --port "$2" > "$WORK/dashboard-$2.out" 2>&1 &
-        dashboard_pid=$!
-        for _ in $(seq 1 30); do
-            dashboard_url="$(grep -o "http://127.0.0.1:$2/#key=[0-9a-f]*" "$WORK/dashboard-$2.out" | head -n 1 || true)"
-            [ -z "$dashboard_url" ] || return 0
-            sleep 1
-        done
-        sed 's/^/    /' "$WORK/dashboard-$2.out"
-        die "the dashboard did not start"
-    }
-    close_dashboard() {
-        kill "$dashboard_pid" 2>/dev/null || true
-        wait "$dashboard_pid" 2>/dev/null || true
-        if curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$1/"; then
-            die "the dashboard still answers after it was stopped"
-        fi
-    }
 
     step "The dashboard, clicked through in a browser"
     open_dashboard "$MERKEB_HOME" 4790

@@ -18,9 +18,10 @@ work="$(mktemp -d)"
 # second machine reaches too, when the test is given one (API_ADDRESS).
 api="${API_ADDRESS:-127.0.0.1}"
 # A second machine also reaches the databases of this one, on the port
-# servers ask each other on.
+# servers ask each other on, and asks it over plain HTTP what a
+# certificate authority asked.
 more=""
-[ -z "${API_ADDRESS:-}" ] || more=",hostfwd=tcp:$api:443-:443"
+[ -z "${API_ADDRESS:-}" ] || more=",hostfwd=tcp:$api:443-:443,hostfwd=tcp:$api:80-:80"
 
 finish() {
     [ ! -f "$work/pid" ] || kill "$(cat "$work/pid")" 2>/dev/null || true

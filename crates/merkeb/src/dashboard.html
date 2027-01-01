@@ -733,9 +733,13 @@ function domainsTab(section, id, app) {
   section.append(list.panel, note);
   refresh = async () => {
     const state = await get(`/apps/${id}/domains`);
-    note.textContent = state.proxy
-      ? "Point the domain's DNS at the server. Its certificate is fetched when the first request comes in."
-      : "This server has no proxy, so domains are kept but not served.";
+    const servers = state.servers || [];
+    note.dataset.test = "domain-note";
+    note.textContent = !state.proxy
+      ? "This server has no proxy, so domains are kept but not served."
+      : servers.length > 1
+        ? `This app runs on ${servers.length} servers, and each of them answers for its domains. Give a domain a DNS record for each (${servers.map((server) => `${server.name}: ${server.address || "address not known"}`).join(", ")}) and it goes on working while any of them is up.`
+        : "Point the domain's DNS at the server. Its certificate is fetched when the first request comes in.";
     list.fill(state.domains.map((domain) => {
       const drop = el("button", { class: "small danger", "data-test": `remove-domain-${domain}`, onclick: () => act(drop, async () => {
         if (!await ask({ title: `Remove ${domain}?`, text: `${app().name} stops answering at this address.`, action: "Remove", danger: true })) return;

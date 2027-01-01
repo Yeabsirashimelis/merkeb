@@ -69,12 +69,19 @@ jobs:
         run: |
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
+      # Both machines get certificates from it, each asked what the other
+      # was to prove.
+      - name: Get a certificate authority for the test
+        run: |
+          bash scripts/test-authority.sh "$RUNNER_TEMP/authority"
+          echo "$RUNNER_TEMP/authority" >> "$GITHUB_PATH"
       - name: Start a second machine
         run: bash scripts/second-server.sh "$RUNNER_TEMP/second"
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
           DASHBOARD_TEST: "yes"
+          ACME_TEST: "yes"
         run: |
           BIN=target/${{ matrix.target }}/release \
             SECOND="root@$(cat "$RUNNER_TEMP/second/address")" SECOND_IDENTITY="$RUNNER_TEMP/second/key" \
@@ -106,11 +113,18 @@ jobs:
         run: |
           sudo apt-get update >/dev/null && sudo apt-get install -y musl-tools >/dev/null
           cargo build --release --locked --target x86_64-unknown-linux-musl -p merkeb -p merkebd -p merkeb-agent
+      # Both machines get certificates from it, each asked what the other
+      # was to prove.
+      - name: Get a certificate authority for the test
+        run: |
+          bash scripts/test-authority.sh "$RUNNER_TEMP/authority"
+          echo "$RUNNER_TEMP/authority" >> "$GITHUB_PATH"
       - name: Start a second machine
         run: bash scripts/second-server.sh "$RUNNER_TEMP/second"
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
+          ACME_TEST: "yes"
         run: |
           BIN=target/x86_64-unknown-linux-musl/release \
             SECOND="root@$(cat "$RUNNER_TEMP/second/address")" SECOND_IDENTITY="$RUNNER_TEMP/second/key" \
@@ -145,21 +159,30 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # Both machines get certificates from it, each asked what the other
+      # was to prove.
+      - name: Get a certificate authority for the test
+        run: |
+          bash scripts/test-authority.sh "$RUNNER_TEMP/authority"
+          echo "$RUNNER_TEMP/authority" >> "$GITHUB_PATH"
       # The virtual machine reaches this computer, and through it the
-      # second machine's port 443; the second machine reaches the virtual
-      # machine's API at this computer's address on Docker's network.
+      # second machine's ports 443 and 80; the second machine reaches the
+      # virtual machine's API at this computer's address on Docker's
+      # network.
       - name: Start a second machine
-        run: PUBLISH=127.0.0.1:443:443 bash scripts/second-server.sh "$RUNNER_TEMP/second"
+        run: PUBLISH="127.0.0.1:443:443 127.0.0.1:80:80" bash scripts/second-server.sh "$RUNNER_TEMP/second"
       - name: Set up, deploy, back up, roll back, uninstall
         env:
           MERKEB_SYSTEM_TEST: "yes"
           EXPECT_SELINUX: Enforcing
+          ACME_TEST: "yes"
         run: |
           here="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
           [ -n "$here" ] || { echo "this machine has no address on Docker's network" >&2; exit 1; }
-          # The virtual machine's port 443 is opened at that address, for
-          # the second machine to reach its databases.
-          sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
+          # The virtual machine's ports 443 and 80 are opened at that
+          # address, for the second machine to reach its databases and
+          # to ask it what a certificate authority asked.
+          sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=80
           BIN=target/x86_64-unknown-linux-musl/release API_ADDRESS="$here" \
             SECOND="root@$(cat "$RUNNER_TEMP/second/address")" SECOND_IDENTITY="$RUNNER_TEMP/second/key" \
             MERKEB="$PWD/target/x86_64-unknown-linux-musl/release/merkeb" \
@@ -180,7 +203,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The scripts that install merkeb on people's machines and servers.
       - name: Shell scripts
-        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh scripts/system-test-container.sh scripts/system-test-vm.sh scripts/second-server.sh
+        run: shellcheck -S warning install.sh scripts/server-install.sh scripts/system-test.sh scripts/system-test-container.sh scripts/system-test-vm.sh scripts/second-server.sh scripts/test-authority.sh
       - name: PowerShell script
         shell: pwsh
         run: |

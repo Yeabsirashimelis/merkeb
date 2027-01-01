@@ -923,7 +923,7 @@ function alertsView(main) {
   main.append(el("h1", null, "Alerts"),
     el("p", { class: "dim" }, "Where you are told when an app goes down, does not start after a deploy, keeps being restarted, or is back, when a scheduled job fails, and when a server goes offline."),
     list.panel,
-    el("p", { class: "note" }, "A webhook of Slack, Discord or Telegram, an ntfy topic, or any address that takes a POST, which is sent JSON. A test message is sent first, and the alert is added only when that arrived. The address is kept sealed and never shown again."));
+    el("p", { class: "note" }, "A webhook of Slack, Discord, Microsoft Teams or Telegram, an ntfy topic, or any address that takes a POST, which is sent JSON. For email, the address of your mail server: smtps://user:password@smtp.example.com?to=you@example.com (write an @ in the user as %40). A test message is sent first, and the alert is added only when that arrived. The address is kept sealed and never shown again."));
   refresh = async () => {
     const alerts = await get("/alerts");
     list.fill(alerts.map((alert) => {

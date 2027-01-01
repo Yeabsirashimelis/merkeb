@@ -672,9 +672,26 @@ pub enum AlertAction {
         #[arg(long)]
         name: Option<String>,
         /// What the address takes, when it cannot be told from it: slack,
-        /// discord, telegram, ntfy or json
+        /// discord, teams, telegram, ntfy or json
         #[arg(long)]
         format: Option<String>,
+        /// Be told by email, at this address (may be given more than
+        /// once). Needs --smtp
+        #[arg(long, value_name = "ADDRESS")]
+        email: Vec<String>,
+        /// The mail server that sends the email, as your mail provider
+        /// names it: smtp.example.com, or smtp.example.com:587 for a
+        /// port other than 465
+        #[arg(long, value_name = "HOST[:PORT]")]
+        smtp: Option<String>,
+        /// Who to log in to the mail server as. The password is asked
+        /// for, or read from MERKEB_SMTP_PASSWORD
+        #[arg(long, value_name = "USER")]
+        smtp_user: Option<String>,
+        /// The address the email is sent from, when it is not the one
+        /// that logs in
+        #[arg(long, value_name = "ADDRESS")]
+        from: Option<String>,
         /// For an administrator: be told about everybody's apps
         #[arg(long)]
         all: bool,

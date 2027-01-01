@@ -1,8 +1,8 @@
 //! Telling people when an app or a server goes down, and when it is back.
 //!
 //! A destination is an address that takes a POST: a webhook of Slack,
-//! Discord or Telegram, an ntfy topic, or anything else,
-//! which is sent JSON. Every ten seconds the watcher compares what is
+//! Discord, Microsoft Teams or Telegram, an ntfy topic, or anything else,
+//! which is sent JSON. Or it is a mail server, which is handed a mail. Every ten seconds the watcher compares what is
 //! known of each app and server with what was last said about it, and
 //! puts a message in line when that changed. Messages a destination
 //! refuses are tried again for about an hour.
@@ -35,16 +35,30 @@ const LONGEST: usize = 1500;
 pub enum Kind {
     Slack,
     Discord,
+    Teams,
     Telegram,
     Ntfy,
+    Email,
     Json,
 }
 
 impl Kind {
+    pub const ALL: [Kind; 7] = [
+        Kind::Slack,
+        Kind::Discord,
+        Kind::Teams,
+        Kind::Telegram,
+        Kind::Ntfy,
+        Kind::Email,
+        Kind::Json,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Slack => "slack",
             Kind::Discord => "discord",
+            Kind::Teams => "teams",
+            Kind::Email => "email",
             Kind::Telegram => "telegram",
             Kind::Ntfy => "ntfy",
             Kind::Json => "json",
@@ -52,23 +66,24 @@ impl Kind {
     }
 
     pub fn named(name: &str) -> Option<Self> {
-        [
-            Kind::Slack,
-            Kind::Discord,
-            Kind::Telegram,
-            Kind::Ntfy,
-            Kind::Json,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == name)
+        Kind::ALL.into_iter().find(|kind| kind.as_str() == name)
     }
 
     /// The kind an address is of, by where it points.
     pub fn of(url: &Url) -> Self {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let path = url.path();
-        if host == "hooks.slack.com" {
+        if matches!(url.scheme(), "smtp" | "smtps") {
+            Kind::Email
+        } else if host == "hooks.slack.com" {
             Kind::Slack
+        // A webhook of a Teams channel, as Teams made them and as its
+        // workflows make them now.
+        } else if host.ends_with(".webhook.office.com")
+            || host.ends_with(".logic.azure.com")
+            || host.ends_with(".api.powerplatform.com")
+        {
+            Kind::Teams
         } else if (host == "discord.com"
             || host == "discordapp.com"
             || host.ends_with(".discord.com"))
@@ -411,6 +426,15 @@ pub fn parse(address: &str, admin: bool) -> Result<Url, String> {
         .map_err(|_| "That is not an address. It starts with https://".to_string())?;
     match url.scheme() {
         "https" => {}
+        // A mail server: what is said stays between the server and it
+        // either way, as the mail is handed over encrypted.
+        "smtp" | "smtps" => {
+            if url.host_str().is_none_or(str::is_empty) {
+                return Err("The address names no mail server.".to_string());
+            }
+            mail_parties(&url)?;
+            return Ok(url);
+        }
         // An administrator can reach whatever the server can anyway, such
         // as a receiver on the machine itself.
         "http" if admin => {}
@@ -473,6 +497,142 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
+/// The port mail is handed in at when the address names none.
+fn mail_port(url: &Url) -> Option<u16> {
+    url.port().or(match url.scheme() {
+        "smtps" => Some(465),
+        "smtp" => Some(587),
+        _ => None,
+    })
+}
+
+/// Part of an address as it was meant, with what had to be written
+/// as `%40` and the like turned back.
+fn plain(part: &str) -> String {
+    percent_encoding::percent_decode_str(part)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// Who a mail server's address sends to, and in whose name.
+fn mail_parties(
+    url: &Url,
+) -> Result<(Vec<lettre::message::Mailbox>, lettre::message::Mailbox), String> {
+    let mut to = Vec::new();
+    let mut from = None;
+    for (name, value) in url.query_pairs() {
+        match name.as_ref() {
+            "to" => {
+                for address in value.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+                    to.push(
+                        address
+                            .parse::<lettre::Address>()
+                            .map_err(|_| format!("'{address}' is not an email address."))?,
+                    );
+                }
+            }
+            "from" => from = Some(value.trim().to_string()),
+            _ => {}
+        }
+    }
+    if to.is_empty() {
+        return Err(
+            "The address of a mail server says who the mail is for: smtps://user:password@smtp.example.com?to=you@example.com"
+                .to_string(),
+        );
+    }
+    // Most mail servers take mail only in the name of who logged in.
+    let user = plain(url.username());
+    let from = match from {
+        Some(from) => from,
+        None if user.contains('@') => user,
+        None => format!("merkeb@{}", url.host_str().unwrap_or("localhost")),
+    };
+    let from = from.parse::<lettre::Address>().map_err(|_| {
+        format!("'{from}' is not an email address to send from. Name one with &from=…")
+    })?;
+    Ok((
+        to.into_iter()
+            .map(|address| lettre::message::Mailbox::new(None, address))
+            .collect(),
+        lettre::message::Mailbox::new(Some("merkeb".to_string()), from),
+    ))
+}
+
+/// Hand an event to a mail server as a mail. `trusted` is a certificate
+/// to believe besides the usual ones.
+async fn mail(
+    url: &Url,
+    host: &str,
+    target: SocketAddr,
+    event: &Event,
+    anywhere: bool,
+    trusted: Option<&[u8]>,
+) -> Result<(), (String, bool)> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+
+    let told = |why: String| (why, false);
+    let (to, from) = mail_parties(url).map_err(told)?;
+    // The subject is what a phone shows: the start of it, on one line.
+    let line = event.text.lines().next().unwrap_or_default();
+    let subject: String = match line.chars().count() > 120 {
+        true => line.chars().take(117).chain("...".chars()).collect(),
+        false => line.to_string(),
+    };
+    let mut message = Message::builder().from(from).subject(subject);
+    for address in to {
+        message = message.to(address);
+    }
+    let message = message
+        .header(lettre::message::header::ContentType::TEXT_PLAIN)
+        .body(format!("{}\r\n", event.text))
+        .map_err(|e| told(format!("The mail could not be written: {e}")))?;
+
+    let mut parameters = TlsParameters::builder(host.trim_matches(['[', ']']).to_string());
+    if let Some(pem) = trusted {
+        parameters = parameters
+            .add_root_certificate(Certificate::from_pem(pem).map_err(|e| told(e.to_string()))?);
+    }
+    let parameters = parameters.build().map_err(|e| told(e.to_string()))?;
+    let tls = match url.scheme() {
+        "smtps" => Tls::Wrapper(parameters),
+        // A mail server on the machine itself or its network, which only
+        // an administrator may name, often speaks without encryption.
+        _ if anywhere && !public(target.ip()) => Tls::Opportunistic(parameters),
+        _ => Tls::Required(parameters),
+    };
+    // Asked at the very address the name was found at.
+    let mut transport =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(target.ip().to_string())
+            .port(target.port())
+            .tls(tls)
+            .timeout(Some(std::time::Duration::from_secs(15)));
+    if !url.username().is_empty() {
+        transport = transport.credentials(Credentials::new(
+            plain(url.username()),
+            plain(url.password().unwrap_or_default()),
+        ));
+    }
+    transport
+        .build()
+        .send(message)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            // Nothing answered there, as far as can be told: it said
+            // nothing, and nothing was wrong with what either side showed.
+            let unanswered = !(e.is_response()
+                || e.is_permanent()
+                || e.is_transient()
+                || e.is_client()
+                || e.is_tls()
+                || e.is_timeout());
+            (format!("{host} did not take the mail: {e}"), unanswered)
+        })
+}
+
 /// What is sent to a destination for an event: the address, the body and
 /// its kind, and a title for where there is one.
 fn message(kind: Kind, url: &Url, event: &Event) -> (Url, Vec<u8>, &'static str) {
@@ -507,7 +667,26 @@ fn message(kind: Kind, url: &Url, event: &Event) -> (Url, Vec<u8>, &'static str)
             event.text.clone().into_bytes(),
             "text/plain; charset=utf-8",
         ),
-        Kind::Json => (
+        // A card with the text on it: what a Teams channel shows.
+        Kind::Teams => (
+            url.clone(),
+            json(serde_json::json!({
+                "type": "message",
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "contentUrl": null,
+                    "content": {
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "type": "AdaptiveCard",
+                        "version": "1.2",
+                        "body": [{ "type": "TextBlock", "text": event.text, "wrap": true }],
+                    },
+                }],
+            })),
+            "application/json",
+        ),
+        // A mail is not posted anywhere: `mail` hands it over.
+        Kind::Json | Kind::Email => (
             url.clone(),
             serde_json::to_vec(event).unwrap_or_default(),
             "application/json",
@@ -518,9 +697,20 @@ fn message(kind: Kind, url: &Url, event: &Event) -> (Url, Vec<u8>, &'static str)
 /// Send an event to an address. `anywhere` lets it go to this machine and
 /// its network too, which only an administrator's destination may.
 pub async fn send(url: &Url, kind: Kind, event: &Event, anywhere: bool) -> Result<(), String> {
+    send_trusting(url, kind, event, anywhere, None).await
+}
+
+async fn send_trusting(
+    url: &Url,
+    kind: Kind,
+    event: &Event,
+    anywhere: bool,
+    trusted: Option<&[u8]>,
+) -> Result<(), String> {
     let host = url.host_str().ok_or("The address names no host.")?;
     let port = url
         .port_or_known_default()
+        .or_else(|| mail_port(url))
         .ok_or("The address names no port.")?;
     // The name is looked up once, and what is asked is that very address:
     // a name that answers differently a moment later leads nowhere else.
@@ -541,6 +731,22 @@ pub async fn send(url: &Url, kind: Kind, event: &Event, anywhere: bool) -> Resul
                 )
             }
         })?;
+    if matches!(url.scheme(), "smtp" | "smtps") {
+        // A name with several addresses: the next is tried where one
+        // does not answer at all, as mail programs do.
+        let mut last = Ok(());
+        for target in found
+            .iter()
+            .filter(|address| anywhere || public(address.ip()))
+        {
+            last = mail(url, host, *target, event, anywhere, trusted).await;
+            match &last {
+                Err((_, true)) => continue,
+                _ => break,
+            }
+        }
+        return last.map_err(|(why, _)| why);
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -689,16 +895,35 @@ mod tests {
         assert_eq!(kind("https://example.com/hook"), Kind::Json);
         // Not what merely looks like it.
         assert_eq!(kind("https://hooks.slack.com.example.com/x"), Kind::Json);
-        for kind in [
-            Kind::Slack,
-            Kind::Discord,
-            Kind::Telegram,
-            Kind::Ntfy,
-            Kind::Json,
-        ] {
+        assert_eq!(
+            kind("https://contoso.webhook.office.com/webhookb2/a@b/IncomingWebhook/c/d"),
+            Kind::Teams
+        );
+        assert_eq!(
+            kind(
+                "https://prod-12.westeurope.logic.azure.com:443/workflows/abc/triggers/manual/paths/invoke?sig=x"
+            ),
+            Kind::Teams
+        );
+        assert_eq!(
+            kind(
+                "https://default1234.ab.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke?sig=x"
+            ),
+            Kind::Teams
+        );
+        assert_eq!(kind("https://webhook.office.com.example.com/x"), Kind::Json);
+        assert_eq!(
+            kind("smtps://me%40example.com:secret@smtp.example.com?to=me@example.com"),
+            Kind::Email
+        );
+        assert_eq!(
+            kind("smtp://mail.example.com:587?to=me@example.com"),
+            Kind::Email
+        );
+        for kind in Kind::ALL {
             assert_eq!(Kind::named(kind.as_str()), Some(kind));
         }
-        assert_eq!(Kind::named("email"), None);
+        assert_eq!(Kind::named("pager"), None);
     }
 
     #[test]
@@ -1469,5 +1694,286 @@ mod flow {
         let bodies = receiver.bodies();
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert!(bodies[1].contains("The server main is online again."));
+    }
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+    fn event() -> Event {
+        Event {
+            event: "app_down".to_string(),
+            app: Some("shop".to_string()),
+            server: Some("main".to_string()),
+            text: "shop on main is down: it stopped by itself. Größe: 3 MB.".to_string(),
+            at: "2030-01-02T03:04:05Z".parse().unwrap(),
+        }
+    }
+
+    /// One conversation of a mail server that takes everything, and
+    /// keeps what it was told.
+    async fn converse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, kept: Arc<Mutex<Vec<String>>>) {
+        let mut stream = BufReader::new(stream);
+        let _ = stream.get_mut().write_all(b"220 test ESMTP\r\n").await;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let said = line.trim_end().to_string();
+            let word = said
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let answer: &[u8] = match word.as_str() {
+                "EHLO" => b"250-test\r\n250 AUTH PLAIN LOGIN\r\n",
+                "AUTH" => b"235 welcome\r\n",
+                "DATA" => {
+                    let _ = stream.get_mut().write_all(b"354 go on\r\n").await;
+                    let mut mail = String::new();
+                    loop {
+                        line.clear();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == ".\r\n" {
+                            break;
+                        }
+                        mail.push_str(&line);
+                    }
+                    kept.lock().unwrap().push(format!("DATA {mail}"));
+                    b"250 queued\r\n"
+                }
+                "QUIT" => {
+                    let _ = stream.get_mut().write_all(b"221 bye\r\n").await;
+                    return;
+                }
+                _ => b"250 ok\r\n",
+            };
+            if word != "DATA" {
+                kept.lock().unwrap().push(said);
+            }
+            if stream.get_mut().write_all(answer).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A mail server on this machine that speaks without encryption.
+    async fn plain_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keeps = kept.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(converse(stream, keeps.clone()));
+            }
+        });
+        (port, kept)
+    }
+
+    /// One that speaks only encrypted, as `localhost`, with a certificate
+    /// of an authority of its own. Returns that authority's certificate.
+    async fn encrypted_server() -> (u16, Arc<Mutex<Vec<String>>>, String) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let issuer = Issuer::new(ca, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        // On 127.0.0.1 alone: where `localhost` is also ::1, nothing
+        // answers there, and the next address is tried.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keeps = kept.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, keeps) = (acceptor.clone(), keeps.clone());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(stream).await {
+                        converse(stream, keeps).await;
+                    }
+                });
+            }
+        });
+        (port, kept, ca_pem)
+    }
+
+    #[tokio::test]
+    async fn an_event_is_handed_to_a_mail_server_as_a_mail() {
+        let (port, kept) = plain_server().await;
+        let url = parse(
+            &format!(
+                "smtp://ops%40example.com:pa%3Ass@127.0.0.1:{port}?to=a@example.com,b@example.com"
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(Kind::of(&url), Kind::Email);
+        send(&url, Kind::Email, &event(), true).await.unwrap();
+
+        let kept = kept.lock().unwrap().clone();
+        let said = |start: &str| {
+            kept.iter()
+                .find(|line| line.to_ascii_uppercase().starts_with(start))
+                .cloned()
+                .unwrap_or_else(|| panic!("nothing began with {start}: {kept:?}"))
+        };
+        // It logged in as who the address names, with what was written
+        // as %40 and %3A turned back.
+        assert_eq!(said("AUTH"), "AUTH PLAIN AG9wc0BleGFtcGxlLmNvbQBwYTpzcw==");
+        assert!(said("MAIL FROM").contains("<ops@example.com>"), "{kept:?}");
+        let to: Vec<&String> = kept
+            .iter()
+            .filter(|line| line.to_ascii_uppercase().starts_with("RCPT TO"))
+            .collect();
+        assert_eq!(to.len(), 2, "{kept:?}");
+        assert!(to[0].contains("<a@example.com>") && to[1].contains("<b@example.com>"));
+        let mail = said("DATA");
+        assert!(mail.contains("From: merkeb <ops@example.com>"), "{mail}");
+        assert!(mail.contains("To: a@example.com, b@example.com"), "{mail}");
+        assert!(mail.contains("Subject: "), "{mail}");
+        assert!(mail.contains("shop on main is down"), "{mail}");
+        assert!(
+            mail.contains("Content-Type: text/plain; charset=utf-8"),
+            "{mail}"
+        );
+
+        // One who is no administrator cannot name a mail server on this
+        // machine or its network.
+        let refused = send(&url, Kind::Email, &event(), false).await.unwrap_err();
+        assert!(refused.contains("only an administrator"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn mail_is_handed_over_encrypted_to_a_server_that_proves_its_name() {
+        let (port, kept, authority) = encrypted_server().await;
+        let url = parse(
+            &format!("smtps://localhost:{port}?to=a@example.com&from=alerts@example.com"),
+            true,
+        )
+        .unwrap();
+        // A certificate nobody vouches for is not believed.
+        let refused = send(&url, Kind::Email, &event(), true).await.unwrap_err();
+        assert!(refused.contains("did not take the mail"), "{refused}");
+        assert!(
+            !refused.contains("refused"),
+            "it was not asked at all: {refused}"
+        );
+        assert!(kept.lock().unwrap().is_empty());
+
+        send_trusting(
+            &url,
+            Kind::Email,
+            &event(),
+            true,
+            Some(authority.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let kept = kept.lock().unwrap().clone();
+        assert!(
+            kept.iter()
+                .any(|line| line.contains("<alerts@example.com>")),
+            "{kept:?}"
+        );
+        // Nobody logged in: the address named nobody.
+        assert!(
+            !kept.iter().any(|line| line.starts_with("AUTH")),
+            "{kept:?}"
+        );
+
+        // The same server under another name is not the one that was meant.
+        let other = parse(
+            &format!("smtps://127.0.0.1:{port}?to=a@example.com&from=alerts@example.com"),
+            true,
+        )
+        .unwrap();
+        let refused = send_trusting(
+            &other,
+            Kind::Email,
+            &event(),
+            true,
+            Some(authority.as_bytes()),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("did not take the mail"), "{refused}");
+    }
+
+    #[test]
+    fn the_address_of_a_mail_server_says_who_the_mail_is_for() {
+        // Anybody may name a mail server: the mail is handed over encrypted.
+        let url = parse("smtp://mail.example.com?to=me@example.com", false).unwrap();
+        assert_eq!(mail_port(&url), Some(587));
+        let url = parse(
+            "smtps://me%40example.com:x@mail.example.com?to=me@example.com",
+            false,
+        )
+        .unwrap();
+        assert_eq!(mail_port(&url), Some(465));
+        let (to, from) = mail_parties(&url).unwrap();
+        assert_eq!(to.len(), 1);
+        // Sent in the name of who logs in, unless the address says otherwise.
+        assert_eq!(from.email.to_string(), "me@example.com");
+        let url = parse(
+            "smtps://apikey:x@mail.example.com:2465?to=me@example.com",
+            false,
+        )
+        .unwrap();
+        assert_eq!(mail_port(&url), Some(2465));
+        assert_eq!(
+            mail_parties(&url).unwrap().1.email.to_string(),
+            "merkeb@mail.example.com"
+        );
+
+        let nobody = parse("smtps://mail.example.com", false).unwrap_err();
+        assert!(nobody.contains("?to=you@example.com"), "{nobody}");
+        let wrong = parse("smtps://mail.example.com?to=not-an-address", false).unwrap_err();
+        assert!(wrong.contains("is not an email address"), "{wrong}");
+        let wrong = parse(
+            "smtps://mail.example.com?to=a@example.com&from=nobody",
+            false,
+        )
+        .unwrap_err();
+        assert!(wrong.contains("to send from"), "{wrong}");
+    }
+
+    #[test]
+    fn a_teams_channel_is_sent_a_card_with_the_text() {
+        let url = Url::parse("https://contoso.webhook.office.com/webhookb2/x").unwrap();
+        let (to, body, kind) = message(Kind::Teams, &url, &event());
+        assert_eq!(to, url);
+        assert_eq!(kind, "application/json");
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["type"], "message");
+        let card = &sent["attachments"][0];
+        assert_eq!(
+            card["contentType"],
+            "application/vnd.microsoft.card.adaptive"
+        );
+        assert_eq!(card["content"]["type"], "AdaptiveCard");
+        assert_eq!(card["content"]["body"][0]["type"], "TextBlock");
+        assert_eq!(card["content"]["body"][0]["text"], event().text);
+        assert_eq!(card["content"]["body"][0]["wrap"], true);
     }
 }

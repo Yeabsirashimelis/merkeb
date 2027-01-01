@@ -31,7 +31,9 @@ pub async fn add(
     let kind = match body.format.as_deref().map(str::trim) {
         None | Some("") => Kind::of(&url),
         Some(format) => Kind::named(&format.to_ascii_lowercase()).ok_or_else(|| {
-            ApiError::bad_request("The format is one of slack, discord, telegram, ntfy and json.")
+            ApiError::bad_request(
+                "The format is one of slack, discord, teams, telegram, ntfy, email and json.",
+            )
         })?,
     };
     let name = match body.name.as_deref().map(str::trim) {

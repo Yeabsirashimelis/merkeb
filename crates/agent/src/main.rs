@@ -208,10 +208,9 @@ async fn run(config: AgentConfig) -> Result<()> {
         logs.follow_journal(config.data_dir.join("journal.cursor"));
     }
     let reports = Arc::new(Reports::default());
-    let proxy = config
-        .caddy_dir
-        .clone()
-        .map(|dir| proxy::Proxy::new(dir, config.caddy_reload.clone()));
+    let proxy = config.caddy_dir.clone().map(|dir| {
+        proxy::Proxy::new(dir, config.caddy_reload.clone()).asking(tunnel::host_of(&config.server))
+    });
     // The ways between servers to the databases of apps on several.
     let mut passages = match &config.caddy_dir {
         Some(dir) => Some(

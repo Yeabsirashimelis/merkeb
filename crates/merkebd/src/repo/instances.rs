@@ -185,6 +185,80 @@ pub async fn peers(db: &Db, app_id: Uuid) -> Result<Vec<String>, Error> {
         .collect())
 }
 
+/// One server of an app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub agent_id: Uuid,
+    pub name: String,
+    /// Where the other servers reach it.
+    pub between: Option<String>,
+    /// Where the internet reaches it.
+    pub public: Option<String>,
+    /// Whether it answers for the app now, with the release the app's
+    /// servers agree on.
+    pub serving: bool,
+}
+
+impl Place {
+    /// Where another server of the app asks for this one. One on the
+    /// machine of the control server has no address it is seen at: the
+    /// others find it where they find the control server.
+    pub fn reached(&self) -> String {
+        self.between
+            .clone()
+            .unwrap_or_else(|| shared::CONTROL_MACHINE.to_string())
+    }
+}
+
+/// Every server of an app, the first one first.
+///
+/// Each of them answers for the app's domains, so a domain that leads to
+/// all of them goes on working when one is down, the first included. A
+/// server counts as serving while it runs the release the first one
+/// serves; while the first serves nothing, the others do with what they
+/// have.
+pub async fn places(db: &Db, app_id: Uuid) -> Result<Vec<Place>, Error> {
+    type Row = (Uuid, String, Option<String>, Option<String>, bool);
+    let first: Option<Row> = sqlx::query_as(
+        "SELECT ag.id, ag.name, ag.seen_from, ag.address,
+                (a.serving IS NOT NULL AND a.desired = $2 AND ag.status = $3)
+         FROM apps a JOIN agents ag ON ag.id = a.agent_id
+         WHERE a.id = $1",
+    )
+    .bind(app_id)
+    .bind(DesiredState::Running.as_str())
+    .bind(AgentStatus::ONLINE.as_str())
+    .fetch_optional(db)
+    .await?;
+    let others: Vec<Row> = sqlx::query_as(
+        "SELECT ag.id, ag.name, ag.seen_from, ag.address,
+                (i.status = $2 AND i.desired = $3 AND ag.status = $4
+                 AND (a.serving IS NULL OR i.serving = a.serving))
+         FROM app_instances i
+         JOIN agents ag ON ag.id = i.agent_id
+         JOIN apps a ON a.id = i.app_id
+         WHERE i.app_id = $1
+         ORDER BY i.added_at ASC, ag.name ASC",
+    )
+    .bind(app_id)
+    .bind(AppStatus::RUNNING.as_str())
+    .bind(DesiredState::Running.as_str())
+    .bind(AgentStatus::ONLINE.as_str())
+    .fetch_all(db)
+    .await?;
+    Ok(first
+        .into_iter()
+        .chain(others)
+        .map(|(agent_id, name, seen, address, serving)| Place {
+            agent_id,
+            name,
+            between: seen.or_else(|| address.clone()),
+            public: address,
+            serving,
+        })
+        .collect())
+}
+
 /// Whether this agent runs anything that other servers have a part in,
 /// as the first server or as another: it then needs to prove who it is.
 pub async fn takes_part(db: &Db, agent_id: Uuid) -> Result<bool, Error> {
@@ -276,6 +350,12 @@ mod tests {
             agents::touch(&db, agent).await.unwrap();
             agents::set_seen_from(&db, agent, from).await.unwrap();
         }
+        // Both run the agent of this release.
+        sqlx::query("UPDATE agents SET knows = $1")
+            .bind(shared::knows::ALL.join(","))
+            .execute(&db)
+            .await
+            .unwrap();
         let app = apps::create(&db, user, "web", first).await.unwrap();
         World {
             db,
@@ -365,6 +445,106 @@ mod tests {
         let pruned = releases::prune(&w.db, w.app, 1).await.unwrap();
         assert_eq!(pruned.len(), 1, "only the first release goes");
         assert_eq!(told(&w, w.second).await.unwrap().config.command, "v2");
+    }
+
+    #[tokio::test]
+    async fn every_server_of_an_app_answers_for_its_domains_and_knows_the_others() {
+        let w = world().await;
+        deploy(&w, "v1").await;
+        add(&w.db, w.app, w.second).await.unwrap();
+        for domain in ["shop.example.com", "web.10.0.0.1.sslip.io"] {
+            assert!(
+                crate::repo::domains::add(&w.db, w.app, domain)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(runs(&w, w.first).await, 1);
+
+        // The other server has the app's own domains, not the automatic
+        // address, which is the first server's by its name. Until it runs
+        // the release itself, the first answers what arrives there.
+        // The first server is on the control server's machine, which
+        // has no address of it: the other finds it where it asks for
+        // its work.
+        let other = told(&w, w.second).await.unwrap();
+        assert_eq!(other.domains, ["shop.example.com"]);
+        assert_eq!(other.peers, ["control"]);
+        assert_eq!(other.others, ["control"]);
+        assert_eq!(other.first.as_deref(), Some("control"));
+        assert!(other.behind);
+        assert_eq!(runs(&w, w.second).await, 1);
+        let other = told(&w, w.second).await.unwrap();
+        assert!(!other.behind);
+        assert_eq!(other.peers, ["control"]);
+        // Seen from somewhere, it is named by that.
+        agents::set_seen_from(&w.db, w.first, Some("10.0.0.1".to_string()))
+            .await
+            .unwrap();
+        let other = told(&w, w.second).await.unwrap();
+        assert_eq!(other.peers, ["10.0.0.1"]);
+        assert_eq!(other.first.as_deref(), Some("10.0.0.1"));
+
+        let first = told(&w, w.first).await.unwrap();
+        assert_eq!(first.domains, ["shop.example.com", "web.10.0.0.1.sslip.io"]);
+        assert_eq!(first.peers, ["10.0.0.7"]);
+        assert_eq!(first.others, ["10.0.0.7"]);
+        assert_eq!((first.first.as_deref(), first.behind), (None, false));
+        let all = places(&w.db, w.app).await.unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|place| (place.name.as_str(), place.between.as_deref(), place.serving))
+                .collect::<Vec<_>>(),
+            [
+                ("main", Some("10.0.0.1"), true),
+                ("second", Some("10.0.0.7"), true)
+            ]
+        );
+
+        // A new release: the other server is behind until it follows.
+        deploy(&w, "v2").await;
+        told(&w, w.first).await.unwrap();
+        assert_eq!(runs(&w, w.first).await, 1);
+        let moving = told(&w, w.second).await.unwrap();
+        assert!(moving.behind);
+        assert_eq!(moving.peers, ["10.0.0.1"]);
+        assert_eq!(runs(&w, w.second).await, 1);
+        assert!(!told(&w, w.second).await.unwrap().behind);
+
+        // The first server is gone: the other answers alone, and still
+        // knows where a certificate authority's question may belong.
+        sqlx::query("UPDATE agents SET status = 'OFFLINE' WHERE id = $1")
+            .bind(w.first)
+            .execute(&w.db)
+            .await
+            .unwrap();
+        let alone = told(&w, w.second).await.unwrap();
+        assert!(alone.peers.is_empty());
+        assert_eq!(alone.others, ["10.0.0.1"]);
+        assert_eq!(alone.domains, ["shop.example.com"]);
+        assert!(!alone.behind);
+
+        // A server whose agent is from before all this is told what it
+        // was told then.
+        sqlx::query("UPDATE agents SET knows = '' WHERE id = $1")
+            .bind(w.second)
+            .execute(&w.db)
+            .await
+            .unwrap();
+        let old = told(&w, w.second).await.unwrap();
+        assert!(old.instance && old.spread);
+        assert!(old.domains.is_empty() && old.peers.is_empty() && old.others.is_empty());
+        assert_eq!((old.first.as_deref(), old.behind), (None, false));
+
+        // An app on one server is told of nobody.
+        remove(&w.db, w.app, w.second).await.unwrap();
+        sqlx::query("UPDATE agents SET status = 'ONLINE' WHERE id = $1")
+            .bind(w.first)
+            .execute(&w.db)
+            .await
+            .unwrap();
+        let single = told(&w, w.first).await.unwrap();
+        assert!(!single.spread && single.others.is_empty() && single.peers.is_empty());
     }
 
     #[tokio::test]

@@ -556,7 +556,9 @@ pub mod knows {
     /// All of them, for an agent of this version to report.
     /// Log in at a registry for the images a build starts from.
     pub const REGISTRIES: &str = "registries";
-    pub const ALL: &[&str] = &[TIMEZONES, REGISTRIES];
+    /// Answer for the domains of an app whose first server is another.
+    pub const FAILOVER: &str = "failover";
+    pub const ALL: &[&str] = &[TIMEZONES, REGISTRIES, FAILOVER];
 }
 
 /// Whether a job can be called this: it is written in commands, in the
@@ -755,6 +757,21 @@ pub struct DomainChange {
     pub domains: Vec<String>,
     /// False when the app's server has no reverse proxy to serve them.
     pub proxy: bool,
+    /// The servers of an app that runs on several, the first one first.
+    /// A domain that leads to all of them works while any of them is up.
+    #[serde(default)]
+    pub servers: Vec<DomainServer>,
+}
+
+/// One server of an app, as far as the app's domains go.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct DomainServer {
+    pub name: String,
+    /// The address a DNS record of the domain has to hold for it.
+    pub address: Option<String>,
+    /// False for a server that does not answer for the app's domains:
+    /// its merkeb is from before that, or it has no reverse proxy.
+    pub answers: bool,
 }
 
 // ── Agent protocol ──────────────────────────────────────────────────────────
@@ -804,7 +821,26 @@ pub struct AppSpec {
     /// Where to log in for the images the app's Dockerfile starts from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registries: Vec<Registry>,
+    /// Every other server of the app, whether it answers now or not.
+    /// Each of them answers for the app's domains, so what a certificate
+    /// authority asks one of them may be for another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
+    /// On a server that is not the app's first: where the first one is,
+    /// for the apps mounted under this one's address, which run there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// This server runs another release than the app's servers agree on:
+    /// while any of them answers, requests that arrive here go to them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
+
+/// In place of a server's address among those of an app's servers: the
+/// machine of the control server, which the one that is told reaches
+/// where it asks for its work. An agent on that machine connects from
+/// within it, so the control server has no address of it to give.
+pub const CONTROL_MACHINE: &str = "control";
 
 /// The name an app is asked for under between its servers. It is in no
 /// DNS: a server asks another for it by address, and each proves to the

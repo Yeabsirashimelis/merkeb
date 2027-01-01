@@ -471,18 +471,69 @@ pub async fn specs_for_agent(db: &Db, agent_id: Uuid) -> Result<Vec<AppSpec>, Er
                 peers: Vec::new(),
                 spread: false,
                 registries: Vec::new(),
+                others: Vec::new(),
+                first: None,
+                behind: false,
             })
         })
         .collect::<Result<_, Error>>()?;
+    // An agent from before every server answered for an app's domains
+    // is told what it was told then: it would not know what to do with
+    // the rest.
+    let answers = super::agents::lacks(db, agent_id, shared::knows::FAILOVER)
+        .await?
+        .is_none();
     for spec in &mut specs {
-        if spec.instance {
-            // Its address and its jobs are on the app's first server.
+        if spec.instance && !answers {
             spec.config.jobs.clear();
             spec.spread = true;
             continue;
         }
-        spec.peers = super::instances::peers(db, spec.app_id).await?;
-        spec.spread = !super::instances::servers(db, spec.app_id).await?.is_empty();
+        if spec.instance {
+            // Its jobs are on the app's first server. Its domains are
+            // answered for here as well, so that they go on working when
+            // another of its servers is down: all but the automatic
+            // address, which is the first server's by its name.
+            spec.config.jobs.clear();
+            spec.spread = true;
+            let places = super::instances::places(db, spec.app_id).await?;
+            spec.peers = places
+                .iter()
+                .filter(|place| place.agent_id != agent_id && place.serving)
+                .map(super::instances::Place::reached)
+                .collect();
+            spec.others = places
+                .iter()
+                .filter(|place| place.agent_id != agent_id)
+                .map(super::instances::Place::reached)
+                .collect();
+            spec.first = places.first().map(super::instances::Place::reached);
+            spec.behind = places
+                .iter()
+                .any(|place| place.agent_id == agent_id && !place.serving);
+            spec.domains = domains::list(db, spec.app_id)
+                .await?
+                .into_iter()
+                .filter(|domain| !crate::address::is_automatic(domain))
+                .collect();
+            spec.mounts = mounts::for_host(db, spec.app_id).await?;
+            continue;
+        }
+        let places = super::instances::places(db, spec.app_id).await?;
+        spec.spread = places.len() > 1;
+        spec.peers = places
+            .iter()
+            .filter(|place| place.agent_id != agent_id && place.serving)
+            .filter(|place| answers || place.between.is_some())
+            .map(super::instances::Place::reached)
+            .collect();
+        if answers {
+            spec.others = places
+                .iter()
+                .filter(|place| place.agent_id != agent_id)
+                .map(super::instances::Place::reached)
+                .collect();
+        }
         if !spec.released {
             spec.more_backups_first =
                 crate::repo::releases::more_backups(db, spec.release_id).await?;

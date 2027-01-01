@@ -167,7 +167,7 @@ impl Drop for Passages {
 }
 
 /// The machine a URL names.
-fn host_of(url: &str) -> Option<String> {
+pub fn host_of(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
     Some(url.host_str()?.trim_matches(['[', ']']).to_string())
 }

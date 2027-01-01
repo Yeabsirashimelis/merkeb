@@ -220,9 +220,29 @@ async fn domain_state(state: &AppState, app_id: Uuid, user: &AuthUser) -> ApiRes
         Some(agent_id) => agents::has_proxy(&state.db, agent_id).await?,
         None => false,
     };
+    // An app on several servers is answered for by each of them.
+    let places = instances::places(&state.db, app_id).await?;
+    let mut servers = Vec::new();
+    if places.len() > 1 {
+        for (number, place) in places.iter().enumerate() {
+            let answers = agents::has_proxy(&state.db, place.agent_id).await?
+                && (number == 0
+                    || agents::lacks(&state.db, place.agent_id, shared::knows::FAILOVER)
+                        .await?
+                        .is_none());
+            servers.push(shared::DomainServer {
+                name: place.name.clone(),
+                // Its public address, or on a private network the one
+                // the servers know it by.
+                address: place.public.clone().or_else(|| place.between.clone()),
+                answers,
+            });
+        }
+    }
     Ok(DomainChange {
         domains: domains::list(&state.db, app_id).await?,
         proxy,
+        servers,
     })
 }
 
@@ -303,19 +323,40 @@ pub async fn add_domain(
     // show the name is theirs, which only its owner can do: by pointing
     // it at the server first.
     if !user.is_admin {
-        let address = match apps::agent_of(&state.db, app_id, user.id).await? {
-            Some(agent_id) => agents::reach(&state.db, agent_id).await?.1,
-            None => None,
+        // Any of the app's servers will do: each answers for its domains.
+        let addresses: Vec<String> = match instances::places(&state.db, app_id).await? {
+            places if !places.is_empty() => places
+                .into_iter()
+                .filter_map(|place| place.public)
+                .collect(),
+            _ => match apps::agent_of(&state.db, app_id, user.id).await? {
+                Some(agent_id) => agents::reach(&state.db, agent_id)
+                    .await?
+                    .1
+                    .into_iter()
+                    .collect(),
+                None => Vec::new(),
+            },
         };
-        let Some(address) = address else {
+        if addresses.is_empty() {
             return Err(ApiError::bad_request(
                 "The address of this app's server is not known, so it cannot be checked that the domain leads to it. Ask an administrator to add the domain.",
             ));
-        };
-        if !crate::address::points_at(&domain, &address).await {
-            return Err(ApiError::bad_request(format!(
-                "{domain} does not lead to this app's server yet. Create its DNS record first (an A or AAAA record with {address}), wait until it is known, and add the domain again. That is how the server can tell the domain is yours."
-            )));
+        }
+        let mut leads = false;
+        for address in &addresses {
+            leads = leads || crate::address::points_at(&domain, address).await;
+        }
+        if !leads {
+            return Err(ApiError::bad_request(match addresses.as_slice() {
+                [address] => format!(
+                    "{domain} does not lead to this app's server yet. Create its DNS record first (an A or AAAA record with {address}), wait until it is known, and add the domain again. That is how the server can tell the domain is yours."
+                ),
+                several => format!(
+                    "{domain} does not lead to any of this app's servers yet. Create its DNS records first (an A or AAAA record for each of {}), wait until they are known, and add the domain again. That is how the server can tell the domain is yours.",
+                    several.join(", ")
+                ),
+            }));
         }
     }
 

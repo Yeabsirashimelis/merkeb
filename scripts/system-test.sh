@@ -1593,9 +1593,13 @@ if pushed; then die "the token still deploys after it was removed"; fi
 
 # The same from GitLab and from Bitbucket. What their pipelines would run
 # is read out of the files that were written, and run as written, but for
-# the two commands that install merkeb.
+# the two commands that install merkeb. Of a file with several jobs, the
+# one that is named.
 piped() {
-    awk -v q="'" '
+    awk -v q="'" -v job="${2:-}" '
+        job != "" && $0 == job ":" { mine = 1; next }
+        job != "" && mine && /^[^ #]/ { exit }
+        job != "" && !mine { next }
         /^ *script:$/ { on = 1; next }
         !on { next }
         /merkeb:end/ { exit }
@@ -1613,7 +1617,7 @@ piped() {
 }
 pipeline() {
     local status=0
-    piped "$1" > "$runner/pipeline.sh"
+    piped "$1" "${2:-}" > "$runner/pipeline.sh"
     sed -n '1p' "$runner/pipeline.sh" | grep -q '^apt-get update' || die "the pipeline does not begin by getting curl: $(sed -n '1p' "$runner/pipeline.sh")"
     sed -n '2p' "$runner/pipeline.sh" | grep -q 'install.sh | MERKEB_INSTALL_DIR=/usr/local/bin sh$' || die "the pipeline does not install merkeb: $(sed -n '2p' "$runner/pipeline.sh")"
     sed -i.bak '1,2d' "$runner/pipeline.sh" && rm -f "$runner/pipeline.sh.bak"
@@ -1636,15 +1640,79 @@ grep -q "local: '.gitlab/merkeb.yml'" "$PROJECT/.gitlab-ci.yml" || die ".gitlab-
 grep -q '^check:$' "$PROJECT/.gitlab-ci.yml" || die ".gitlab-ci.yml lost what it held"
 sed -i.bak 's/version=5/version=6/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
 cp "$PROJECT/.gitlab/merkeb.yml" "$runner/gitlab.yml"
-pipeline "$runner/gitlab.yml" || die "what GitLab's pipeline runs did not deploy"
+pipeline "$runner/gitlab.yml" merkeb-deploy || die "what GitLab's pipeline runs did not deploy"
 [ "$(answer 18081 /)" = "version=6 notes=4 greeting=hello" ] \
     || die "after GitLab's pipeline the API answers: $(answer 18081 /)"
+if grep -q '^merkeb-preview' "$PROJECT/.gitlab/merkeb.yml"; then die "jobs for merge requests were written without being asked for"; fi
+# A merge request: the job for it deploys a preview of its own, and the one
+# GitLab runs when it is merged or closed deletes it.
+inside "$PROJECT/api" m gitlab --previews || die "\`merkeb gitlab --previews\` failed"
+expect "Wrote .gitlab/merkeb.yml"
+expect "every merge request from a branch of this project is deployed as a preview of its own"
+expect "not protected, since merge requests are not"
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token for GitLab was not shown again"
+for job in merkeb-deploy merkeb-preview merkeb-preview-stop; do
+    grep -q "^$job:\$" "$PROJECT/.gitlab/merkeb.yml" || die "the job $job was not written"
+done
+cp "$PROJECT/.gitlab/merkeb.yml" "$runner/gitlab.yml"
+sed -i.bak 's/version=6/version=7/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+merge_request() {
+    CI_MERGE_REQUEST_IID=7 CI_PROJECT_DIR="$runner/checkout" \
+        CI_MERGE_REQUEST_PROJECT_URL=https://gitlab.com/st-nobody/team/stshop pipeline "$runner/gitlab.yml" "$1"
+}
+merge_request merkeb-preview || die "what GitLab runs for a merge request did not deploy a preview"
+expect "Created the preview 'stshop-api-mr-7'"
+expect "Preview 'mr-7':"
+# The address GitLab shows on the merge request: the preview's own, or
+# the merge request where it has none.
+grep -Eq '^MERKEB_PREVIEW_URL=https?://[^ ]+$' "$runner/checkout/merkeb-preview.env" \
+    || die "GitLab was not told where the preview is: $(cat "$runner/checkout/merkeb-preview.env" 2>&1)"
+[ "$(wc -l < "$runner/checkout/merkeb-preview.env")" = "1" ] || die "GitLab was told more than an address"
+previewed="$(preview_port stshop-api-mr-7)"
+[ -n "$previewed" ] && [ "$previewed" != "18081" ] || die "the preview of the merge request has no port of its own: '$previewed'"
+[ "$(answer "$previewed" /)" = "version=7 notes=1 greeting=hello" ] \
+    || die "the preview of the merge request answers: $(answer "$previewed" /)"
+[ "$(answer 18081 /)" = "version=6 notes=4 greeting=hello" ] \
+    || die "with the preview of a merge request beside it the API answers: $(answer 18081 /)"
+# A second push to the merge request is a release of the same preview.
+sed -i.bak 's/version=7/version=8/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+merge_request merkeb-preview || die "the second pipeline of the merge request failed"
+case "$said" in *"Created the preview"*) die "the second push made a second preview" ;; esac
+[ "$(answer "$(preview_port stshop-api-mr-7)" /)" = "version=8 notes=2 greeting=hello" ] \
+    || die "after the second push the preview of the merge request answers: $(answer "$(preview_port stshop-api-mr-7)" /)"
+# Written anew without saying so, the jobs for merge requests stay.
+inside "$PROJECT/api" m gitlab || die "\`merkeb gitlab\` failed the second time"
+token="$(printf '%s\n' "$said" | grep -o 'merkeb_token_[A-Za-z0-9_-]*' | head -n 1)"
+[ -n "$token" ] || die "the access token for GitLab was not shown the third time"
+cmp -s "$PROJECT/.gitlab/merkeb.yml" "$runner/gitlab.yml" || die "writing the job again changed it"
+# The merge request is merged or closed.
+previewed="$(preview_port stshop-api-mr-7)"
+merge_request merkeb-preview-stop || die "what GitLab runs when a merge request is closed failed"
+expect "The preview 'mr-7' is deleted (stshop-api-mr-7)"
+for _ in $(seq 1 60); do
+    [ -n "$(answer "$previewed" /)" ] || break
+    sleep 1
+done
+[ -z "$(answer "$previewed" /)" ] || die "the preview of the closed merge request still answers"
+for _ in $(seq 1 60); do
+    m db list >/dev/null || die "could not list databases"
+    case "$said" in *stshop_api_mr_7*) sleep 1 ;; *) break ;; esac
+done
+case "$said" in *stshop_api_mr_7*) die "the database of the closed merge request's preview is still listed" ;; esac
+merge_request merkeb-preview-stop || die "closing a merge request whose preview is gone failed"
+expect "nothing to delete"
+rm -f "$runner/checkout/merkeb-preview.env"
+# The branch of the merge request is left: the checkout is the main one again.
+sed -i.bak 's/version=8/version=6/' "$runner/checkout/api/server.py" && rm -f "$runner/checkout/api/server.py.bak"
+[ "$(answer 18081 /)" = "version=6 notes=4 greeting=hello" ] \
+    || die "after the preview of the merge request the API answers: $(answer 18081 /)"
 inside "$PROJECT/api" m gitlab --remove || die "\`merkeb gitlab --remove\` failed"
 expect "Removed the access token"
 [ ! -e "$PROJECT/.gitlab/merkeb.yml" ] && [ ! -d "$PROJECT/.gitlab" ] || die "the job for GitLab is still there"
 [ "$(cat "$PROJECT/.gitlab-ci.yml")" = "$(printf 'check:\n  script:\n    - "true"\n')" ] \
     || die ".gitlab-ci.yml is not what it was: $(cat "$PROJECT/.gitlab-ci.yml")"
-if pipeline "$runner/gitlab.yml"; then die "GitLab's token still deploys after it was removed"; fi
+if pipeline "$runner/gitlab.yml" merkeb-deploy; then die "GitLab's token still deploys after it was removed"; fi
 rm -f "$PROJECT/.gitlab-ci.yml"
 
 git -C "$PROJECT" remote set-url origin git@bitbucket.org:st-nobody/stshop.git

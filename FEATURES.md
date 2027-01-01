@@ -132,7 +132,9 @@ to use the features listed as done.
       databases and the app's secrets, its address in a comment under
       the pull request, deleted when the pull request is closed
       (`merkeb github --previews`, `merkeb deploy --preview`)
-      (`merkeb github`)
+- [x] The same for every merge request on GitLab
+      (`merkeb gitlab --previews`): its address on the merge request,
+      deleted when the merge request is merged or closed
 - [x] A dashboard in the browser, served from your own computer with the
       CLI's login, so the server gets no web page to guard
       (`merkeb dashboard`)

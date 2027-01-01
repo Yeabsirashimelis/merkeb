@@ -198,7 +198,7 @@ have 100 domains.
 | `merkeb init` | Create `merkeb.toml` for the project in this directory |
 | `merkeb deploy` | Upload this project, build it and run it. At the root of a project with several services: all of them. `--force`, `--no-domain`, `--no-database`, `--import-env`, `--no-import-env`, `--new`, `--no-wait`, `--preview name` |
 | `merkeb github [--branch name] [--previews]` / `--remove` | [Deploy on every push](#deploying-on-every-push) to GitHub, and [a preview of every pull request](#previews-of-pull-requests) |
-| `merkeb gitlab [--branch name]` / `--remove`, `merkeb bitbucket …` | The same [from GitLab or Bitbucket](#from-gitlab-or-bitbucket) |
+| `merkeb gitlab [--branch name] [--previews]` / `--remove`, `merkeb bitbucket …` | The same [from GitLab or Bitbucket](#from-gitlab-or-bitbucket) |
 | `merkeb preview list` / `delete name` | [Previews](#previews-of-pull-requests) of this project |
 | `merkeb dashboard [--port n] [--no-open]` | [The dashboard](#the-dashboard): everything in your browser |
 | `merkeb status` | Status, health, release and URLs of this app |
@@ -605,8 +605,9 @@ merkeb bitbucket   # bitbucket.org
   Bitbucket that is the case when a `default` pipeline or a pattern such
   as `'**'` runs for the branch now, since an entry for the branch would
   take it away from them.
-- `--branch name` and `--remove` work as with `merkeb github`. Previews
-  of pull requests are made by GitHub's workflow only; from a GitLab or
+- `--branch name` and `--remove` work as with `merkeb github`, and
+  `merkeb gitlab --previews` makes
+  [a preview of every merge request](#previews-of-pull-requests). From a
   Bitbucket pipeline of your own, `merkeb deploy --preview <name>` and
   `merkeb preview delete <name> --yes` do the same.
 
@@ -642,6 +643,24 @@ A preview of `shop` for pull request 12 is an app called `shop-pr-12`:
 
 A pull request from a fork is not deployed: it is somebody else's code,
 and GitHub gives its runs no secrets.
+
+**On GitLab**, `merkeb gitlab --previews` adds two jobs to
+`.gitlab/merkeb.yml`. One runs in the pipeline of every merge request
+from a branch of the project and deploys its preview, `shop-mr-12` for
+merge request 12; GitLab shows its address on the merge request, as the
+environment `merkeb-preview/mr-12`. The other deletes the preview: GitLab
+runs it when the merge request is merged or closed, and it can be run by
+hand. A merge request from a fork is not deployed. Two things are
+GitLab's own way and worth knowing:
+
+- the variable `MERKEB_TOKEN` must not be *protected*, since the
+  pipelines of merge requests are not;
+- once a project has a job for merge requests, GitLab shows the merge
+  request's own pipeline on it. Jobs of yours without `rules` are not in
+  that pipeline; give the ones that should be a rule for
+  `$CI_PIPELINE_SOURCE == "merge_request_event"`. A `workflow` of yours
+  that lets no merge request through keeps previews from being made, and
+  `merkeb gitlab --previews` says so.
 
 Without GitHub the same is done by hand, from the project's directory:
 

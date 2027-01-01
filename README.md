@@ -723,17 +723,42 @@ also_on = ["second", "third"]   # servers added with `merkeb server add`
 The next `merkeb deploy` starts the app on them too, and taking a name
 out stops it there.
 
-- The server the app was first deployed to stays its **first**: the
-  app's addresses point at it and its certificate is there. It shares
-  the requests out in turn between itself and the others. A server that
+- The server the app was first deployed to stays its **first**. Every
+  server of the app answers for the app's domains, and shares the
+  requests out in turn between itself and the others. A server that
   does not answer is passed over at once and tried again a little later,
-  so a server that goes away costs no requests as long as the first one
-  is up. When the first one is down, the app cannot be reached.
-- The servers ask each other on port 443, which they have open anyway:
-  nothing else is opened. Each proves itself to the other with a
-  certificate signed by your control server, so an instance answers the
-  app's first server and nobody else. The app is asked under its own
-  address, and `X-Forwarded-For` begins with whoever asked first.
+  so a server that goes away costs no requests.
+- **Give a domain a DNS record for each server** and the app goes on
+  answering while any of them is up, the first one included:
+
+  ```
+  $ merkeb domain add shop.example.com
+  This app runs on 2 servers, and each of them answers for shop.example.com. With a DNS record for each, it goes on working while any of them is up:
+    main    203.0.113.10
+    second  203.0.113.20
+  $ merkeb domain list
+    https://shop.example.com  leads to main only: a DNS record with 203.0.113.20 for second keeps it working when main is down
+  ```
+
+  A browser that gets no answer at one address of a name tries the
+  next. A domain with one record, and the automatic address, which is
+  the first server's by its name, are down when that server is.
+- Each server fetches a certificate of its own for the domain. The
+  certificate authority checks a name at whichever server the DNS hands
+  it, so a server passes a check that is not its own on to the others,
+  over port 80, which they have open for this anyway.
+- With the first server down, what is only there is down too: a
+  [database](#databases) merkeb made for the app, a service
+  [mounted](#projects-with-several-services) under the app's address
+  that does not name the other servers in its own `also_on`, the jobs
+  and previews. When your control server is on that machine, nothing
+  can be deployed until it is back; the apps on the other servers go on
+  as they are, also over a restart.
+- The servers ask each other on port 443, which they have open anyway.
+  Each proves itself to the other with a certificate signed by your
+  control server, so an instance answers the app's servers and nobody
+  else. The app is asked under its own address, and `X-Forwarded-For`
+  begins with whoever asked first.
 - A release goes to the first server alone. Once it runs there, the
   others fetch it, build it and start it, each beside the one that
   answers until the new one does. One that fails on the first server
@@ -1346,8 +1371,12 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   the agent run by hand. Its container shares the server's network, so
   it listens on `$PORT` or on the `port` in `merkeb.toml`.
 - One process of an app on each server it runs on. An app on
-  [several servers](#one-app-on-several-servers) is reached through its
-  first one.
+  [several servers](#one-app-on-several-servers) answers at each of
+  them, but its database, when merkeb made it, is on the first server
+  alone: merkeb does not copy a database between servers. The domains
+  of such an app get their certificates from Let's Encrypt only, and
+  every one of its servers has to run this merkeb: `merkeb server
+  upgrade user@host` brings one up to date.
 - An app with a fixed `port` is stopped before its new release starts.
 - A job runs on the app's first server.
 - App logs are kept for 7 days, and the newest 5000 lines per app.

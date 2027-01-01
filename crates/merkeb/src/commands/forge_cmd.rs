@@ -139,6 +139,24 @@ fn remote_parts(remote: &str) -> Option<(String, String)> {
 /// What the pipeline runs, one command to a line. A command of several
 /// lines is one entry.
 fn commands(dir: &str, server: &str, certificate: Option<&str>) -> Vec<String> {
+    steps(
+        dir,
+        server,
+        certificate,
+        &[],
+        &["merkeb deploy".to_string()],
+    )
+}
+
+/// The commands of a job: merkeb installed and told where the server is,
+/// `first` run where the job starts, and `run` in the project's directory.
+fn steps(
+    dir: &str,
+    server: &str,
+    certificate: Option<&str>,
+    first: &[String],
+    run: &[String],
+) -> Vec<String> {
     let mut commands = vec![
         "apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null".to_string(),
         format!("curl -fsSL {INSTALLER} | MERKEB_INSTALL_DIR=/usr/local/bin sh"),
@@ -156,10 +174,11 @@ fn commands(dir: &str, server: &str, certificate: Option<&str>) -> Vec<String> {
         commands.push(written);
         commands.push("export MERKEB_CA_CERT=/tmp/merkeb-server.pem".to_string());
     }
+    commands.extend(first.iter().cloned());
     if !dir.is_empty() {
         commands.push(format!("cd {}", shell(dir)));
     }
-    commands.push("merkeb deploy".to_string());
+    commands.extend(run.iter().cloned());
     commands
 }
 
@@ -203,13 +222,14 @@ fn gitlab_stage(main: Option<&str>) -> String {
 }
 
 /// The file with the job that deploys the project in `dir` on every push
-/// to `branch`.
+/// to `branch`, and with `previews` the jobs for merge requests.
 fn gitlab_job(
     branch: &str,
     stage: &str,
     dir: &str,
     server: &str,
     certificate: Option<&str>,
+    previews: bool,
 ) -> String {
     let rule = format!(
         "$CI_COMMIT_BRANCH == \"{branch}\" && ($CI_PIPELINE_SOURCE == \"push\" || $CI_PIPELINE_SOURCE == \"web\")"
@@ -231,7 +251,123 @@ fn gitlab_job(
     lines.extend(listed(&commands(dir, server, certificate), 4));
     let mut text = lines.join("\n");
     text.push('\n');
+    if previews {
+        text.push_str(&gitlab_preview_jobs(stage, dir, server, certificate));
+    }
     text
+}
+
+/// The rule of the jobs for merge requests: those from a branch of the
+/// project itself. One from a copy of the project (a fork) is somebody
+/// else's code, and is given neither the token nor a preview.
+const GITLAB_MERGE_REQUEST: &str = "$CI_PIPELINE_SOURCE == \"merge_request_event\" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID";
+/// What a preview of a merge request is called.
+const GITLAB_PREVIEW: &str = "mr-$CI_MERGE_REQUEST_IID";
+const GITLAB_PREVIEW_JOB: &str = "merkeb-preview";
+const GITLAB_PREVIEW_STOP: &str = "merkeb-preview-stop";
+/// Where the job is told the address of the preview, for GitLab to show
+/// on the merge request.
+const GITLAB_PREVIEW_ENV: &str = "merkeb-preview.env";
+
+/// Whether a job file that is there deploys previews.
+fn gitlab_has_previews(job_file: &str) -> bool {
+    job_file
+        .lines()
+        .any(|line| line == format!("{GITLAB_PREVIEW_JOB}:"))
+}
+
+/// The two jobs for merge requests: one deploys a preview of each, and
+/// one deletes it, which GitLab runs when the merge request is merged or
+/// closed.
+fn gitlab_preview_jobs(stage: &str, dir: &str, server: &str, certificate: Option<&str>) -> String {
+    let group = format!("merkeb-preview-{GITLAB_PREVIEW}");
+    let environment = format!("merkeb-preview/{GITLAB_PREVIEW}");
+    let head = |name: &str| {
+        vec![
+            format!("{name}:"),
+            format!("  stage: {}", single(stage)),
+            format!("  image: {IMAGE}"),
+            "  rules:".to_string(),
+        ]
+    };
+    let mut lines = vec![
+        String::new(),
+        "# Every merge request from a branch of this project is deployed as a preview".to_string(),
+        "# of its own, with its address on the merge request, and deleted when the".to_string(),
+        "# merge request is merged or closed. One from a fork is somebody else's".to_string(),
+        "# code: it is not deployed.".to_string(),
+    ];
+    lines.extend(head(GITLAB_PREVIEW_JOB));
+    lines.extend([
+        format!("    - if: {}", single(GITLAB_MERGE_REQUEST)),
+        "  # One at a time for a merge request: its last push is what is shown.".to_string(),
+        format!("  resource_group: {}", single(&group)),
+        "  environment:".to_string(),
+        format!("    name: {}", single(&environment)),
+        "    url: '$MERKEB_PREVIEW_URL'".to_string(),
+        format!("    on_stop: {GITLAB_PREVIEW_STOP}"),
+        "  artifacts:".to_string(),
+        "    reports:".to_string(),
+        format!("      dotenv: {GITLAB_PREVIEW_ENV}"),
+        "  script:".to_string(),
+    ]);
+    let told = format!("\"$CI_PROJECT_DIR/{GITLAB_PREVIEW_ENV}\"");
+    lines.extend(listed(
+        &steps(
+            dir,
+            server,
+            certificate,
+            &[format!("export MERKEB_PREVIEW_ENV={told}")],
+            &[
+                format!("merkeb deploy --preview \"{GITLAB_PREVIEW}\""),
+                // A preview without an address of its own: the merge
+                // request is where to read about it.
+                format!(
+                    "[ -s {told} ] || echo \"MERKEB_PREVIEW_URL=$CI_MERGE_REQUEST_PROJECT_URL/-/merge_requests/$CI_MERGE_REQUEST_IID\" > {told}"
+                ),
+            ],
+        ),
+        4,
+    ));
+    lines.push(String::new());
+    lines.extend(head(GITLAB_PREVIEW_STOP));
+    lines.extend([
+        format!("    - if: {}", single(GITLAB_MERGE_REQUEST)),
+        "      # Run by GitLab when the merge request is merged or closed, or by hand.".to_string(),
+        "      when: manual".to_string(),
+        "      allow_failure: true".to_string(),
+        format!("  resource_group: {}", single(&group)),
+        "  environment:".to_string(),
+        format!("    name: {}", single(&environment)),
+        "    action: stop".to_string(),
+        "  script:".to_string(),
+    ]);
+    lines.extend(listed(
+        &steps(
+            dir,
+            server,
+            certificate,
+            &[],
+            &[format!("merkeb preview delete \"{GITLAB_PREVIEW}\" --yes")],
+        ),
+        4,
+    ));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+/// Whether the pipelines of a project are kept from running for merge
+/// requests by the `workflow` of its own file.
+fn gitlab_shuts_merge_requests_out(main: Option<&str>) -> bool {
+    let Some(workflow) = main
+        .and_then(|main| serde_yaml::from_str::<Value>(main).ok())
+        .and_then(|main| main.get("workflow").cloned())
+    else {
+        return false;
+    };
+    let rules = serde_yaml::to_string(&workflow).unwrap_or_default();
+    workflow.get("rules").is_some() && !rules.contains("merge_request")
 }
 
 fn include_line(pad: &str) -> String {
@@ -733,7 +869,7 @@ fn say_to_commit(branch: &str, files: &[String]) {
 }
 
 /// `merkeb gitlab [--branch name]`
-pub async fn gitlab(branch: Option<String>) -> Result<()> {
+pub async fn gitlab(branch: Option<String>, previews: bool) -> Result<()> {
     let here = std::env::current_dir()?;
     let ready = ready(&here, "gitlab", "GitLab", true)?;
     let (client, certificate) = login("GitLab")?;
@@ -742,6 +878,10 @@ pub async fn gitlab(branch: Option<String>) -> Result<()> {
     let main_path = ready.root.join(GITLAB_MAIN);
     let main = std::fs::read_to_string(&main_path).ok();
     let stage = gitlab_stage(main.as_deref());
+    // Previews that are there are kept up to date with the server and the place.
+    let previews = previews
+        || std::fs::read_to_string(ready.root.join(GITLAB_JOB))
+            .is_ok_and(|job| gitlab_has_previews(&job));
     write(
         &ready.root,
         GITLAB_JOB,
@@ -751,6 +891,7 @@ pub async fn gitlab(branch: Option<String>) -> Result<()> {
             &ready.dir,
             client.server(),
             certificate.as_deref(),
+            previews,
         ),
     )?;
     output::success(&format!("Wrote {GITLAB_JOB}"));
@@ -787,13 +928,30 @@ pub async fn gitlab(branch: Option<String>) -> Result<()> {
     } else {
         show_token(&name, &token);
         output::warn(&format!(
-            "It is shown this once, and could not be stored for you (that takes the GitLab CLI, `glab`, logged in). Add it as a CI/CD variable named {VARIABLE}, masked, and not protected unless '{branch}' is a protected branch:"
+            "It is shown this once, and could not be stored for you (that takes the GitLab CLI, `glab`, logged in). Add it as a CI/CD variable named {VARIABLE}, masked, and {}:",
+            match previews {
+                true => "not protected, since merge requests are not".to_string(),
+                false => format!("not protected unless '{branch}' is a protected branch"),
+            }
         ));
         output::hint(&format!("  {pages}/-/settings/ci_cd"));
     }
 
     to_commit.extend(ready.files.iter().cloned());
     say_to_commit(&branch, &to_commit);
+    if previews {
+        output::info(
+            "And every merge request from a branch of this project is deployed as a preview of its own, with its address on the merge request, until it is merged or closed.",
+        );
+        output::hint(
+            "A preview has the app's secrets as they are when it is made, databases of its own that start empty, and no scheduled jobs.",
+        );
+        if gitlab_shuts_merge_requests_out(main.as_deref()) {
+            output::warn(&format!(
+                "The `workflow` rules of {GITLAB_MAIN} let no pipeline run for merge requests, so no preview would be made. Add a rule to them: - if: '$CI_PIPELINE_SOURCE == \"merge_request_event\"'"
+            ));
+        }
+    }
     output::hint(&format!(
         "Each deploy and its output is on {pages}/-/pipelines"
     ));
@@ -1085,7 +1243,10 @@ mod tests {
             "apps/shop",
             "https://203.0.113.10:8443",
             Some(CERT),
+            false,
         );
+        assert!(!gitlab_has_previews(&text));
+        assert_eq!(yaml(&text).as_mapping().unwrap().len(), 1);
         let job = &yaml(&text)["merkeb-deploy"];
         assert_eq!(job["stage"].as_str(), Some("deploy"));
         assert_eq!(job["image"].as_str(), Some(IMAGE));
@@ -1105,6 +1266,130 @@ mod tests {
             commands("apps/shop", "https://203.0.113.10:8443", Some(CERT))
         );
         assert!(!text.contains('\t'));
+    }
+
+    #[test]
+    fn merge_requests_get_a_preview_and_a_job_that_deletes_it() {
+        let server = "https://203.0.113.10:8443";
+        let text = gitlab_job("main", "deploy", "apps/shop", server, Some(CERT), true);
+        assert!(gitlab_has_previews(&text));
+        assert!(!text.contains('\t'));
+        // The job for pushes is what it is without previews.
+        assert!(text.starts_with(&gitlab_job(
+            "main",
+            "deploy",
+            "apps/shop",
+            server,
+            Some(CERT),
+            false
+        )));
+        let all = yaml(&text);
+        assert_eq!(all.as_mapping().unwrap().len(), 3);
+        let rule = "$CI_PIPELINE_SOURCE == \"merge_request_event\" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID";
+        let run = |job: &Value| -> Vec<String> {
+            script(&job["script"])
+                .iter()
+                .map(|line| line.trim_end_matches('\n').to_string())
+                .collect()
+        };
+        let deploy = commands("apps/shop", server, Some(CERT));
+        let common = &deploy[..deploy.len() - 2];
+
+        let preview = &all["merkeb-preview"];
+        assert_eq!(preview["stage"].as_str(), Some("deploy"));
+        assert_eq!(preview["image"].as_str(), Some(IMAGE));
+        assert_eq!(preview["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(preview["rules"][0]["if"].as_str(), Some(rule));
+        assert!(preview["rules"][0].get("when").is_none());
+        assert_eq!(
+            preview["resource_group"].as_str(),
+            Some("merkeb-preview-mr-$CI_MERGE_REQUEST_IID")
+        );
+        assert_eq!(
+            preview["environment"]["name"].as_str(),
+            Some("merkeb-preview/mr-$CI_MERGE_REQUEST_IID")
+        );
+        assert_eq!(
+            preview["environment"]["url"].as_str(),
+            Some("$MERKEB_PREVIEW_URL")
+        );
+        assert_eq!(
+            preview["environment"]["on_stop"].as_str(),
+            Some("merkeb-preview-stop")
+        );
+        assert_eq!(
+            preview["artifacts"]["reports"]["dotenv"].as_str(),
+            Some("merkeb-preview.env")
+        );
+        let ran = run(preview);
+        assert_eq!(&ran[..common.len()], common);
+        assert_eq!(
+            &ran[common.len()..],
+            [
+                "export MERKEB_PREVIEW_ENV=\"$CI_PROJECT_DIR/merkeb-preview.env\"",
+                "cd 'apps/shop'",
+                "merkeb deploy --preview \"mr-$CI_MERGE_REQUEST_IID\"",
+                "[ -s \"$CI_PROJECT_DIR/merkeb-preview.env\" ] || echo \"MERKEB_PREVIEW_URL=$CI_MERGE_REQUEST_PROJECT_URL/-/merge_requests/$CI_MERGE_REQUEST_IID\" > \"$CI_PROJECT_DIR/merkeb-preview.env\"",
+            ]
+        );
+
+        let stop = &all["merkeb-preview-stop"];
+        assert_eq!(stop["stage"].as_str(), Some("deploy"));
+        assert_eq!(stop["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(stop["rules"][0]["if"].as_str(), Some(rule));
+        assert_eq!(stop["rules"][0]["when"].as_str(), Some("manual"));
+        assert_eq!(stop["rules"][0]["allow_failure"].as_bool(), Some(true));
+        assert_eq!(stop["resource_group"], preview["resource_group"]);
+        assert_eq!(stop["environment"]["name"], preview["environment"]["name"]);
+        assert_eq!(stop["environment"]["action"].as_str(), Some("stop"));
+        let ran = run(stop);
+        assert_eq!(&ran[..common.len()], common);
+        assert_eq!(
+            &ran[common.len()..],
+            [
+                "cd 'apps/shop'",
+                "merkeb preview delete \"mr-$CI_MERGE_REQUEST_IID\" --yes",
+            ]
+        );
+        // What a merge request is called is a name a preview may have.
+        assert!(shared::preview_label_ok("mr-1"));
+        assert!(shared::preview_label_ok("mr-12345678901234567"));
+
+        // In the root of a repository, in a stage of its own naming.
+        let text = gitlab_job("main", "ship it", "", server, None, true);
+        let all = yaml(&text);
+        assert_eq!(all["merkeb-preview"]["stage"].as_str(), Some("ship it"));
+        assert_eq!(
+            all["merkeb-preview-stop"]["stage"].as_str(),
+            Some("ship it")
+        );
+        assert_eq!(
+            run(&all["merkeb-preview-stop"]).last().map(String::as_str),
+            Some("merkeb preview delete \"mr-$CI_MERGE_REQUEST_IID\" --yes")
+        );
+        assert!(
+            !run(&all["merkeb-preview"])
+                .iter()
+                .any(|line| line.starts_with("cd "))
+        );
+    }
+
+    #[test]
+    fn a_workflow_that_lets_no_merge_request_through_is_noticed() {
+        assert!(!gitlab_shuts_merge_requests_out(None));
+        assert!(!gitlab_shuts_merge_requests_out(Some(
+            "check:\n  script:\n    - \"true\"\n"
+        )));
+        assert!(gitlab_shuts_merge_requests_out(Some(
+            "workflow:\n  rules:\n    - if: $CI_COMMIT_BRANCH\ncheck:\n  script:\n    - \"true\"\n"
+        )));
+        assert!(!gitlab_shuts_merge_requests_out(Some(
+            "workflow:\n  rules:\n    - if: '$CI_PIPELINE_SOURCE == \"merge_request_event\"'\n    - if: $CI_COMMIT_BRANCH\n"
+        )));
+        // A workflow that only names the pipelines shuts nothing out.
+        assert!(!gitlab_shuts_merge_requests_out(Some(
+            "workflow:\n  name: 'Pipeline for $CI_COMMIT_BRANCH'\n"
+        )));
     }
 
     #[test]

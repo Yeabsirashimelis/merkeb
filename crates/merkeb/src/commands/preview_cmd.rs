@@ -131,6 +131,15 @@ pub async fn delete(label: String, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// The address a preview is looked at under: that of the first of its
+/// apps that runs and has one.
+fn address_of(found: &[&AppInfo]) -> Option<String> {
+    found
+        .iter()
+        .filter(|app| app.status == shared::AppStatus::RUNNING)
+        .find_map(|app| public_url(app))
+}
+
 /// Say where the previews of this run are, and write the same where a
 /// workflow asked for it (`MERKEB_PREVIEW_SUMMARY`), to put under the
 /// pull request.
@@ -163,6 +172,12 @@ pub async fn report(client: &ApiClient, label: &str, of: &[Uuid]) -> Result<()> 
     if let Some(path) = std::env::var_os("MERKEB_PREVIEW_SUMMARY").filter(|path| !path.is_empty()) {
         std::fs::write(&path, &text)?;
     }
+    // Where a pipeline asked for it: the address, for the merge request.
+    if let Some(path) = std::env::var_os("MERKEB_PREVIEW_ENV").filter(|path| !path.is_empty())
+        && let Some(url) = address_of(&found)
+    {
+        std::fs::write(&path, format!("MERKEB_PREVIEW_URL={url}\n"))?;
+    }
     println!();
     output::info(&format!("Preview '{label}':"));
     for app in &found {
@@ -173,4 +188,58 @@ pub async fn report(client: &ApiClient, label: &str, of: &[Uuid]) -> Result<()> 
         "`merkeb preview delete {label}` removes it, with the databases made for it."
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, status: &str, domains: &[&str]) -> AppInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(),
+            "name": name,
+            "server": "main",
+            "server_online": true,
+            "desired": "RUNNING",
+            "status": status,
+            "message": null,
+            "pid": null,
+            "port": 20001,
+            "command": "x",
+            "release": 1,
+            "restarts": 0,
+            "health": null,
+            "domains": domains,
+            "created_at": "2030-01-01T00:00:00Z",
+            "updated_at": "2030-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_preview_is_looked_at_where_its_first_running_app_with_an_address_is() {
+        let down = app("shop-api-mr-7", "CRASHED", &["api-mr-7.example.com"]);
+        let bare = app("shop-worker-mr-7", "RUNNING", &[]);
+        let web = app(
+            "shop-web-mr-7",
+            "RUNNING",
+            &["shop-web-mr-7.203.0.113.10.sslip.io", "mr-7.example.com"],
+        );
+        let auto = app(
+            "shop-admin-mr-7",
+            "RUNNING",
+            &["shop-admin-mr-7.203.0.113.10.sslip.io"],
+        );
+        assert_eq!(
+            address_of(&[&down, &bare, &web, &auto]).as_deref(),
+            Some("https://mr-7.example.com")
+        );
+        assert_eq!(
+            address_of(&[&bare, &auto]).as_deref(),
+            Some("https://shop-admin-mr-7.203.0.113.10.sslip.io")
+        );
+        // None that runs has an address: nothing to show.
+        assert_eq!(address_of(&[&down, &bare]), None);
+        assert_eq!(address_of(&[]), None);
+    }
 }

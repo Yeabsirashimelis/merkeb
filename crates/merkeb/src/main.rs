@@ -118,7 +118,9 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             branch, previews, ..
         } => github_cmd::connect(branch, previews).await,
         Commands::Gitlab { remove: true, .. } => forge_cmd::gitlab_remove().await,
-        Commands::Gitlab { branch, .. } => forge_cmd::gitlab(branch).await,
+        Commands::Gitlab {
+            branch, previews, ..
+        } => forge_cmd::gitlab(branch, previews).await,
         Commands::Bitbucket { remove: true, .. } => forge_cmd::bitbucket_remove().await,
         Commands::Bitbucket { branch, .. } => forge_cmd::bitbucket(branch).await,
         Commands::Team { action } => match action {

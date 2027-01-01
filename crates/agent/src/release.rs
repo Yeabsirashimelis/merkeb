@@ -95,6 +95,16 @@ pub struct Saved {
     pub unit: Option<String>,
 }
 
+impl Saved {
+    /// As it is written to the disk: without the logins at registries,
+    /// which only a build needs. What runs was built already.
+    fn remembered(&self) -> serde_json::Result<Vec<u8>> {
+        let mut kept = self.clone();
+        kept.spec.registries.clear();
+        serde_json::to_vec(&kept)
+    }
+}
+
 impl Releases {
     pub fn new(
         root: PathBuf,
@@ -956,7 +966,7 @@ impl Releases {
     /// Remember what is serving the app.
     pub async fn save(&self, saved: &Saved) {
         let path = self.state_file(saved.spec.app_id);
-        let Ok(content) = serde_json::to_vec(saved) else {
+        let Ok(content) = saved.remembered() else {
             return;
         };
         let written =
@@ -1427,6 +1437,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("merkeb-agent-test-{name}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn what_is_remembered_of_a_running_app_has_no_logins() {
+        let spec: AppSpec = serde_json::from_value(serde_json::json!({
+            "app_id": Uuid::new_v4(),
+            "name": "web",
+            "desired": "RUNNING",
+            "generation": 1,
+            "release_id": Uuid::new_v4(),
+            "release_version": 1,
+            "config": { "command": "node server.js", "port": 3000 },
+            "registries": [{ "host": "ghcr.io", "username": "ada", "password": "s3cret" }],
+        }))
+        .unwrap();
+        assert_eq!(spec.registries.len(), 1);
+        let saved = Saved {
+            spec,
+            port: 20001,
+            unit: Some("merkeb-app-web".to_string()),
+        };
+        let written = String::from_utf8(saved.remembered().unwrap()).unwrap();
+        assert!(
+            !written.contains("s3cret") && !written.contains("ghcr.io"),
+            "{written}"
+        );
+        let read: Saved = serde_json::from_str(&written).unwrap();
+        assert_eq!((read.port, read.spec.name.as_str()), (20001, "web"));
+        assert!(read.spec.registries.is_empty());
+        // What was given is not changed by remembering it.
+        assert_eq!(saved.spec.registries.len(), 1);
     }
 
     #[test]

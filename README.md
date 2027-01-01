@@ -356,6 +356,7 @@ command = "node scripts/cleanup.js"
 schedule = "*/15 9-17 * * mon-fri"
 command = "python manage.py send_reminders"
 timeout = 600                   # optional: seconds a run may take; an hour when left out
+timezone = "Europe/Berlin"      # optional: the clock this job's schedule is read on
 ```
 
 A job is a command that the app's server runs when its time comes. It
@@ -365,8 +366,13 @@ app's environment (`[env]`, the secrets, `DATABASE_URL`) and
 rows, send mail, build a report. What it writes goes to the app's log.
 Jobs take effect with the next `merkeb deploy`.
 
-The schedule is the five fields of cron, in UTC: minute, hour, day of the
-month, month, day of the week. Each is `*`, a number, a range `1-5`, a
+The schedule is the five fields of cron: minute, hour, day of the
+month, month, day of the week. It is read in UTC unless a time zone is
+named: `timezone = "Africa/Addis_Ababa"` at the top of `merkeb.toml`
+for all the jobs of the app, or in a job for that one. Where clocks are
+put forward and back, a job of a certain hour still runs once a day: at
+the first of two times that come twice, and right after an hour that is
+skipped. A job of every hour runs by the time that passes. Each is `*`, a number, a range `1-5`, a
 list `0,30`, or any of those with a step `*/15`; months and weekdays may
 be named. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` work
 too. A schedule that means nothing is refused when you deploy, with the
@@ -1304,9 +1310,9 @@ Agent settings are in [agent.toml.example](agent.toml.example).
   registry that asks for a login cannot be fetched yet.
 - One process of an app on each server it runs on. An app on
   [several servers](#one-app-on-several-servers) is reached through its
-  first one, and cannot use a database made by merkeb.
+  first one.
 - An app with a fixed `port` is stopped before its new release starts.
-- Job schedules are in UTC, and a job runs on the app's first server.
+- A job runs on the app's first server.
 - App logs are kept for 7 days, and the newest 5000 lines per app.
 - The automatic addresses depend on sslip.io and share its certificate
   allowance; use your own domain for anything that matters.

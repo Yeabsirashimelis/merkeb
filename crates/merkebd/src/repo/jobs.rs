@@ -219,6 +219,7 @@ mod tests {
             schedule: "0 3 * * *".to_string(),
             command: format!("node {name}.js"),
             timeout: Some(90),
+            timezone: None,
         }
     }
 

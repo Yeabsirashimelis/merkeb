@@ -222,6 +222,7 @@ mod tests {
                 schedule: "0 3 * * *".to_string(),
                 command: "clean".to_string(),
                 timeout: None,
+                timezone: None,
             }],
             ..ReleaseConfig::default()
         }

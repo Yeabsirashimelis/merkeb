@@ -11,7 +11,6 @@ use crate::sandbox;
 use crate::supervisor::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use shared::schedule::Schedule;
 use shared::{AppSpec, JobRequest, JobRunReport, JobSpec};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -243,7 +242,7 @@ fn save(path: &Path, marker: &Marker) {
 pub fn due(jobs: &[JobSpec], checked: DateTime<Utc>, now: DateTime<Utc>) -> Vec<&JobSpec> {
     jobs.iter()
         .filter(|job| {
-            Schedule::parse(&job.schedule)
+            job.when()
                 .ok()
                 .and_then(|schedule| schedule.next_after(checked))
                 .is_some_and(|at| at <= now)
@@ -254,7 +253,7 @@ pub fn due(jobs: &[JobSpec], checked: DateTime<Utc>, now: DateTime<Utc>) -> Vec<
 /// When the next of the jobs is due.
 fn soonest(jobs: &[JobSpec], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     jobs.iter()
-        .filter_map(|job| Schedule::parse(&job.schedule).ok()?.next_after(now))
+        .filter_map(|job| job.when().ok()?.next_after(now))
         .min()
 }
 
@@ -522,6 +521,7 @@ mod tests {
             schedule: schedule.to_string(),
             command: command.to_string(),
             timeout: None,
+            timezone: None,
         }
     }
 

@@ -536,12 +536,25 @@ pub const JOB_TIMEOUT_SECS: i64 = 3600;
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct JobSpec {
     pub name: String,
-    /// Five cron fields, in UTC. See [`schedule`].
+    /// Five cron fields. See [`schedule`].
     pub schedule: String,
     pub command: String,
     /// Seconds after which a run is stopped.
     #[serde(default)]
     pub timeout: Option<i64>,
+    /// The time zone whose clock the schedule is read on, by its name in
+    /// the tz database. UTC without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+/// What an agent can do that one before it could not, as it says in its
+/// report. The control server refuses what a server cannot do.
+pub mod knows {
+    /// Read a job's schedule on the clock of a time zone.
+    pub const TIMEZONES: &str = "timezones";
+    /// All of them, for an agent of this version to report.
+    pub const ALL: &[&str] = &[TIMEZONES];
 }
 
 /// Whether a job can be called this: it is written in commands, in the
@@ -557,6 +570,11 @@ pub fn job_name_ok(name: &str) -> bool {
 impl JobSpec {
     pub fn timeout_secs(&self) -> i64 {
         self.timeout.unwrap_or(JOB_TIMEOUT_SECS)
+    }
+
+    /// When it runs, or why its schedule cannot be read.
+    pub fn when(&self) -> Result<schedule::Schedule, String> {
+        schedule::Schedule::parse_in(&self.schedule, self.timezone.as_deref())
     }
 }
 
@@ -600,6 +618,9 @@ pub struct JobRun {
 pub struct JobInfo {
     pub name: String,
     pub schedule: String,
+    /// The time zone of the schedule. UTC without one.
+    #[serde(default)]
+    pub timezone: Option<String>,
     pub command: String,
     pub timeout: i64,
     /// When it runs next; `None` while the app is stopped.
@@ -904,6 +925,9 @@ pub struct AgentReport {
     /// take its requests from them, or share them out to them.
     #[serde(default)]
     pub shares: bool,
+    /// What else it can do: see [`knows`].
+    #[serde(default)]
+    pub knows: Vec<String>,
     pub apps: Vec<AppReport>,
     /// What the apps use, of those it can be read for.
     #[serde(default)]

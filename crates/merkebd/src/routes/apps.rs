@@ -568,6 +568,20 @@ pub async fn create_release(
         }
     }
 
+    // An agent from before time zones would run the job by UTC, hours off.
+    if let Some(job) = body.jobs.iter().find(|job| {
+        job.timezone
+            .as_deref()
+            .is_some_and(|zone| !zone.trim().is_empty() && !zone.eq_ignore_ascii_case("utc"))
+    }) && let Some(server) =
+        crate::repo::agents::lacks(&state.db, agent_id, shared::knows::TIMEZONES).await?
+    {
+        return Err(ApiError::conflict(format!(
+            "The job `{}` has a `timezone`, and the server '{server}' runs an older merkeb that reads every schedule in UTC. Upgrade it with `merkeb server upgrade user@host`.",
+            job.name
+        )));
+    }
+
     // One at a time from choosing a port to recording it: two first
     // deploys at once would otherwise be given the same one.
     let _changing = state.changes.lock().await;

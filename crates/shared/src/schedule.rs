@@ -1,4 +1,5 @@
-//! When a scheduled job runs: the five fields of cron, in UTC.
+//! When a scheduled job runs: the five fields of cron, in UTC or on the
+//! clock of a time zone.
 //!
 //! `minute hour day-of-month month day-of-week`, each a `*`, a number, a
 //! range `a-b`, a list `a,b,c`, or any of those with a step `/n`. Months
@@ -7,7 +8,9 @@
 //! matching is enough. `@hourly`, `@daily`, `@weekly`, `@monthly` and
 //! `@yearly` stand for the usual five fields.
 
-use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
+use chrono::offset::LocalResult;
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 
 /// A parsed schedule. Each field is a set of the values it allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub struct Schedule {
     /// Whether the field was something other than `*`.
     days_given: bool,
     weekdays_given: bool,
+    /// The time zone whose clock the fields are read on. UTC without one.
+    zone: Option<Tz>,
 }
 
 const MONTHS: [&str; 12] = [
@@ -131,6 +136,14 @@ impl Field {
 }
 
 impl Schedule {
+    /// A schedule on the clock of a time zone, named as the tz database
+    /// names it (`Africa/Addis_Ababa`). Without one, or with `UTC`, in UTC.
+    pub fn parse_in(text: &str, timezone: Option<&str>) -> Result<Self, String> {
+        let mut schedule = Self::parse(text)?;
+        schedule.zone = zone(timezone)?;
+        Ok(schedule)
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         let text = match text.to_ascii_lowercase().as_str() {
@@ -165,10 +178,11 @@ impl Schedule {
             weekdays: weekdays as u8,
             days_given: parts[2] != "*",
             weekdays_given: parts[4] != "*",
+            zone: None,
         };
         // A day no month has, like the 31st of February: it would never run.
         if schedule
-            .next_after(Utc.timestamp_opt(0, 0).single().unwrap_or_default())
+            .next_on_clock(DateTime::UNIX_EPOCH.naive_utc())
             .is_none()
         {
             return Err("that day never comes".to_string());
@@ -176,7 +190,7 @@ impl Schedule {
         Ok(schedule)
     }
 
-    fn day_matches(&self, at: &DateTime<Utc>) -> bool {
+    fn day_matches<T: Datelike>(&self, at: &T) -> bool {
         let day = self.days & (1 << at.day()) != 0;
         let weekday = self.weekdays & (1 << at.weekday().num_days_from_sunday()) != 0;
         match (self.days_given, self.weekdays_given) {
@@ -185,16 +199,24 @@ impl Schedule {
         }
     }
 
-    /// Whether the job runs in the minute `at` lies in.
-    pub fn matches(&self, at: DateTime<Utc>) -> bool {
+    fn matches_clock<T: Datelike + Timelike>(&self, at: &T) -> bool {
         self.minutes & (1 << at.minute()) != 0
             && self.hours & (1 << at.hour()) != 0
             && self.months & (1 << at.month()) != 0
-            && self.day_matches(&at)
+            && self.day_matches(at)
     }
 
-    /// The start of the next minute after `at` in which the job runs.
-    pub fn next_after(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    /// Whether the job runs in the minute `at` lies in.
+    pub fn matches(&self, at: DateTime<Utc>) -> bool {
+        match self.zone {
+            Some(zone) => self.matches_clock(&at.with_timezone(&zone)),
+            None => self.matches_clock(&at),
+        }
+    }
+
+    /// The next minute after `at` the schedule names, on a clock that
+    /// knows no time zone.
+    fn next_on_clock(&self, at: NaiveDateTime) -> Option<NaiveDateTime> {
         let mut at = at
             .with_second(0)
             .and_then(|at| at.with_nanosecond(0))
@@ -218,6 +240,77 @@ impl Schedule {
             }
         }
         None
+    }
+
+    /// The start of the next minute after `at` in which the job runs.
+    pub fn next_after(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self.zone {
+            Some(zone) => self.next_in(zone, at),
+            None => self
+                .next_on_clock(at.naive_utc())
+                .map(|next| next.and_utc()),
+        }
+    }
+
+    /// The same where clocks are put forward and back. A job of a certain
+    /// hour runs once a day whatever the clocks do: when its time comes
+    /// twice it runs the first time, and when its time is skipped it runs
+    /// as soon as the skipped hour is over. A job of every hour runs by
+    /// the time that really passes.
+    fn next_in(&self, zone: Tz, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let every_hour = self.hours == (1 << 24) - 1;
+        // From a little before: a time on the clock may lie later than
+        // one that follows it, where the clock was put back.
+        let mut clock = at.with_timezone(&zone).naive_local() - Duration::hours(3);
+        let mut best: Option<DateTime<Utc>> = None;
+        let mut until: Option<NaiveDateTime> = None;
+        for _ in 0..1000 {
+            let Some(candidate) = self.next_on_clock(clock) else {
+                break;
+            };
+            if until.is_some_and(|until| candidate > until) {
+                break;
+            }
+            clock = candidate;
+            let (first, second) = match zone.from_local_datetime(&candidate) {
+                LocalResult::Single(when) => (Some(when.with_timezone(&Utc)), None),
+                LocalResult::Ambiguous(first, second) => (
+                    Some(first.with_timezone(&Utc)),
+                    every_hour.then(|| second.with_timezone(&Utc)),
+                ),
+                LocalResult::None if every_hour => (None, None),
+                LocalResult::None => (after_gap(zone, candidate), None),
+            };
+            for when in [first, second].into_iter().flatten() {
+                if when > at && best.is_none_or(|best| when < best) {
+                    best = Some(when);
+                    until.get_or_insert(candidate + Duration::hours(3));
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The first moment after a time the clocks skipped.
+fn after_gap(zone: Tz, skipped: NaiveDateTime) -> Option<DateTime<Utc>> {
+    (1..=240).find_map(|minutes| {
+        zone.from_local_datetime(&(skipped + Duration::minutes(minutes)))
+            .earliest()
+            .map(|when| when.with_timezone(&Utc))
+    })
+}
+
+/// A time zone by its name, as the tz database has it. `None` for UTC.
+pub fn zone(name: Option<&str>) -> Result<Option<Tz>, String> {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        None => Ok(None),
+        Some(name) if name.eq_ignore_ascii_case("utc") => Ok(None),
+        Some(name) => name.parse::<Tz>().map(Some).map_err(|_| {
+            format!(
+                "`{name}` is not a time zone. They are named after a region and a city, like `Africa/Addis_Ababa` or `Europe/Berlin`"
+            )
+        }),
     }
 }
 
@@ -372,5 +465,131 @@ mod tests {
             let error = Schedule::parse(text).unwrap_err();
             assert!(error.contains(why), "{text:?}: {error}");
         }
+    }
+
+    fn next_in(schedule: &str, zone: &str, after: &str) -> String {
+        Schedule::parse_in(schedule, Some(zone))
+            .unwrap()
+            .next_after(at(after))
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M")
+            .to_string()
+    }
+
+    #[test]
+    fn a_schedule_is_read_on_the_clock_of_its_time_zone() {
+        // Three hours ahead of UTC all year.
+        assert_eq!(
+            next_in("0 3 * * *", "Africa/Addis_Ababa", "2029-12-31T23:00"),
+            "2030-01-01T00:00"
+        );
+        assert_eq!(
+            next_in("0 3 * * *", "Africa/Addis_Ababa", "2030-01-01T00:00"),
+            "2030-01-02T00:00"
+        );
+        // A zone of a quarter to an hour.
+        assert_eq!(
+            next_in("0 9 * * *", "Asia/Kathmandu", "2030-01-01T00:00"),
+            "2030-01-01T03:15"
+        );
+        // The day of the week is the one there: Monday begins in Auckland
+        // while it is Sunday morning in UTC.
+        assert_eq!(
+            next_in("0 0 * * mon", "Pacific/Auckland", "2030-01-05T00:00"),
+            "2030-01-06T11:00"
+        );
+        // UTC by name is UTC, and no name is.
+        assert_eq!(
+            next_in("0 3 * * *", "UTC", "2030-01-01T00:00"),
+            "2030-01-01T03:00"
+        );
+        assert_eq!(
+            Schedule::parse_in("0 3 * * *", None).unwrap(),
+            Schedule::parse("0 3 * * *").unwrap()
+        );
+        let zoned = Schedule::parse_in("0 3 * * *", Some("Africa/Addis_Ababa")).unwrap();
+        assert!(zoned.matches(at("2030-01-01T00:00")));
+        assert!(!zoned.matches(at("2030-01-01T03:00")));
+
+        let wrong = Schedule::parse_in("0 3 * * *", Some("Addis")).unwrap_err();
+        assert!(wrong.contains("`Addis` is not a time zone"), "{wrong}");
+    }
+
+    #[test]
+    fn a_job_of_a_certain_hour_runs_once_a_day_when_the_clocks_change() {
+        // Berlin, 31 March 2030: 02:00 becomes 03:00. A job at 02:30 has
+        // no 02:30 that day, and runs when the skipped hour is over.
+        assert_eq!(
+            next_in("30 2 * * *", "Europe/Berlin", "2030-03-30T12:00"),
+            "2030-03-31T01:00"
+        );
+        assert_eq!(
+            next_in("30 2 * * *", "Europe/Berlin", "2030-03-31T01:00"),
+            "2030-04-01T00:30"
+        );
+        // Two times in the skipped hour are one run.
+        assert_eq!(
+            next_in("15,45 2 * * *", "Europe/Berlin", "2030-03-31T01:00"),
+            "2030-04-01T00:15"
+        );
+        // 27 October 2030: 03:00 becomes 02:00, and 02:30 comes twice.
+        // It runs the first time only.
+        assert_eq!(
+            next_in("30 2 * * *", "Europe/Berlin", "2030-10-26T12:00"),
+            "2030-10-27T00:30"
+        );
+        assert_eq!(
+            next_in("30 2 * * *", "Europe/Berlin", "2030-10-27T00:30"),
+            "2030-10-28T01:30"
+        );
+        // Before and after, the same time on the clock is another in UTC.
+        assert_eq!(
+            next_in("0 9 * * *", "Europe/Berlin", "2030-03-30T00:00"),
+            "2030-03-30T08:00"
+        );
+        assert_eq!(
+            next_in("0 9 * * *", "Europe/Berlin", "2030-03-31T00:00"),
+            "2030-03-31T07:00"
+        );
+    }
+
+    #[test]
+    fn a_job_of_every_hour_runs_by_the_time_that_passes() {
+        // Every half hour through the night the clocks go back: no hour
+        // without a run, and none run twice as often.
+        let mut when = "2030-10-26T23:00".to_string();
+        let mut ran = Vec::new();
+        for _ in 0..7 {
+            when = next_in("*/30 * * * *", "Europe/Berlin", &when);
+            ran.push(when.clone());
+        }
+        assert_eq!(
+            ran,
+            [
+                "2030-10-26T23:30",
+                "2030-10-27T00:00",
+                "2030-10-27T00:30",
+                "2030-10-27T01:00",
+                "2030-10-27T01:30",
+                "2030-10-27T02:00",
+                "2030-10-27T02:30",
+            ]
+        );
+        // And through the night they go forward.
+        let mut when = "2030-03-31T00:00".to_string();
+        let mut ran = Vec::new();
+        for _ in 0..4 {
+            when = next_in("*/30 * * * *", "Europe/Berlin", &when);
+            ran.push(when.clone());
+        }
+        assert_eq!(
+            ran,
+            [
+                "2030-03-31T00:30",
+                "2030-03-31T01:00",
+                "2030-03-31T01:30",
+                "2030-03-31T02:00",
+            ]
+        );
     }
 }
